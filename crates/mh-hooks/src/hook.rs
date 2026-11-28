@@ -95,6 +95,41 @@ fn inbox_lines(deps: &Deps) -> Vec<String> {
         .collect()
 }
 
+/// Stop and SubagentStop: feed the agent's new requests to Libellus, only
+/// where the project's Libellus store already exists (contract C10).
+fn feed_spend(cfg: &Config, project: &Path, stdin: &str, subagent: bool, deps: &Deps) {
+    if !cfg.brief.feed_spend {
+        return;
+    }
+    let has_store = cfg
+        .stores
+        .iter()
+        .any(|s| s.tool == "libellus" && crate::stores::exists(project, s));
+    if !has_store {
+        return;
+    }
+    let Ok(v) = mh_json::parse(stdin.trim()) else {
+        return;
+    };
+    let field = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").trim();
+    let session = field("session_id");
+    let (agent_id, kind) = (field("agent_id"), field("agent_type"));
+    if session.is_empty() || (subagent && agent_id.is_empty()) {
+        return;
+    }
+    let Some(record) = crate::context::record_of(&v) else {
+        return;
+    };
+    let (who, name) = if subagent {
+        (agent_id, subagent_name(kind, agent_id))
+    } else {
+        ("", cfg.main_agent.clone())
+    };
+    let cursor = crate::spend::cursor_file(&deps.state, session, who);
+    let timeout = Duration::from_secs(cfg.brief.command_timeout_s.max(1));
+    crate::spend::feed(&record, &cursor, &name, project, timeout, deps.feed);
+}
+
 /// Jobs that ended, as one block for the main agent; `None` when none.
 fn jobs_text(deps: &Deps) -> Option<String> {
     let lines = inbox_lines(deps);
@@ -259,10 +294,14 @@ pub fn run_hook_with(
             Ok("{}".to_string())
         }
         "stop" => {
+            feed_spend(cfg, project, stdin, false, deps);
             let out = crate::memory::stop_with(cfg, project, stdin, false, deps.run)?;
             Ok(with_jobs(out, stdin, deps))
         }
-        "subagent-stop" => crate::memory::stop_with(cfg, project, stdin, true, deps.run),
+        "subagent-stop" => {
+            feed_spend(cfg, project, stdin, true, deps);
+            crate::memory::stop_with(cfg, project, stdin, true, deps.run)
+        }
         other => Err(format!("unknown hook event \"{other}\"; use {EVENTS}")),
     }
 }
@@ -529,6 +568,72 @@ mod tests {
         // And the next prompt carries it.
         let t = context_of(&run_hook(&cfg, &dir, "prompt-submit", "{}").unwrap());
         assert!(t.contains("stele job j1"), "{t}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Spend goes to Libellus only where its store exists, under the
+    /// sub-agent's own name, from the sub-agent's own record.
+    #[test]
+    fn spend_is_fed_only_into_an_existing_libellus_store() {
+        let (mut cfg, _) = cfg_project();
+        for s in &mut cfg.stores {
+            s.env = format!("MH_TEST_UNSET_{}", s.tool.to_uppercase());
+        }
+        let dir = std::env::temp_dir().join(format!("mh-hooks-{}-spend", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("s1").join("subagents")).unwrap();
+        let main = dir.join("s1.jsonl");
+        std::fs::write(&main, reply("main-1", 5) + "\n").unwrap();
+        std::fs::write(
+            dir.join("s1")
+                .join("subagents")
+                .join("agent-a9b8c7d6e5.jsonl"),
+            reply("sub-1", 7) + "\n",
+        )
+        .unwrap();
+        let sent = std::sync::Mutex::new(Vec::<String>::new());
+        let feed = |input: &str, _: &Path, _: Duration| -> Result<crate::CmdOut, String> {
+            sent.lock().unwrap().push(input.to_string());
+            Ok(crate::CmdOut {
+                code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        };
+        let ready = |_: &Config, _: &Path| Vec::new();
+        let deps = Deps {
+            run: &no_cmd,
+            ready: &ready,
+            harness: Some(dir.join("_harness")),
+            state: dir.join("_state"),
+            feed: &feed,
+        };
+        let input = format!(
+            r#"{{"session_id":"s1","transcript_path":{:?},"agent_id":"a9b8c7d6e5","agent_type":"Explore"}}"#,
+            main.display().to_string()
+        );
+        run_hook_with(&cfg, &dir, "subagent-stop", &input, &deps).unwrap();
+        assert!(sent.lock().unwrap().is_empty(), "no .libellus, nothing fed");
+        assert!(!dir.join(".libellus").exists());
+        std::fs::create_dir_all(dir.join(".libellus")).unwrap();
+        run_hook_with(&cfg, &dir, "subagent-stop", &input, &deps).unwrap();
+        let main_in = format!(
+            r#"{{"session_id":"s1","transcript_path":{:?}}}"#,
+            main.display().to_string()
+        );
+        run_hook_with(&cfg, &dir, "stop", &main_in, &deps).unwrap();
+        let got = sent.lock().unwrap().clone();
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(
+            got[0].contains(r#""agent":"explore-b8c7d6e5""#) && got[0].contains(r#""key":"sub-1""#),
+            "{}",
+            got[0]
+        );
+        assert!(
+            got[1].contains(r#""agent":"main""#) && got[1].contains(r#""key":"main-1""#),
+            "{}",
+            got[1]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

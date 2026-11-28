@@ -414,6 +414,9 @@ fn cmd_doctor(rest: &[String]) -> ExitCode {
             "warn"
         };
         println!("{tag} ready     {}", r.line());
+        if let Some(line) = spend_feed_warning(&r) {
+            println!("{line}");
+        }
     }
     // Annotations: the read-only subset needs them (contract C4).
     let lists = list_backends(&cfg, &root);
@@ -431,7 +434,7 @@ fn cmd_doctor(rest: &[String]) -> ExitCode {
     // them elsewhere (the opt-in memory stores are meant to be here).
     for name in &cfg.git_exclude {
         let name = name.trim_end_matches('/');
-        let wanted = cfg.stores.iter().any(|st| st.dir == name);
+        let wanted = cfg.stores.iter().any(|st| st.dir == name) || NOT_OLD_STORES.contains(&name);
         if !wanted && root.join(name).exists() {
             println!(
                 "warn old store {} is no longer used (its store is kept outside the project now); delete it when you no longer need it",
@@ -444,6 +447,27 @@ fn cmd_doctor(rest: &[String]) -> ExitCode {
     } else {
         ExitCode::FAILURE
     }
+}
+
+/// Folders in `git_exclude` that are meant to be in the project: the
+/// scratch folder the brief names, and Probatio's own run output.
+const NOT_OLD_STORES: &[&str] = &[".swarmwork", ".probatio"];
+
+/// Libellus feeds spend from 1.5.0 (`spend --stdin`); an older one is
+/// skipped by the stop hooks, said once here.
+const SPEND_SINCE: (u64, u64, u64) = (1, 5, 0);
+
+fn spend_feed_warning(r: &mh_hooks::ready::Readiness) -> Option<String> {
+    if r.backend != "libellus" {
+        return None;
+    }
+    let v = mh_hooks::ready::parse_version(r.version.as_deref()?)?;
+    (v < SPEND_SINCE).then(|| {
+        format!(
+            "warn spend     libellus {}.{}.{} has no `spend --stdin`: token use is not fed to its ledger until it is 1.5.0 or later",
+            v.0, v.1, v.2
+        )
+    })
 }
 
 /// Start every backend as the MCP server would (same command, store and
@@ -687,6 +711,41 @@ fn ps_quote(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doctor_names_an_old_libellus_once_and_keeps_scratch_folders() {
+        let r = |backend: &str, v: Option<&str>| mh_hooks::ready::Readiness {
+            backend: backend.into(),
+            cli: backend.into(),
+            ready: None,
+            state: "unknown".into(),
+            summary: String::new(),
+            fix: None,
+            version: v.map(str::to_string),
+        };
+        assert!(spend_feed_warning(&r("libellus", Some("1.4.1")))
+            .unwrap()
+            .contains("spend --stdin"));
+        assert!(spend_feed_warning(&r("libellus", Some("1.5.0"))).is_none());
+        assert!(spend_feed_warning(&r("libellus", None)).is_none());
+        assert!(spend_feed_warning(&r("adsertio", Some("1.0.0"))).is_none());
+        let cfg = Config::builtin();
+        for dir in NOT_OLD_STORES {
+            assert!(cfg.git_exclude.iter().any(|g| g == dir), "{dir}");
+        }
+    }
+
+    #[test]
+    fn hooks_install_wires_every_event() {
+        let events: Vec<&str> = HOOKS.iter().map(|(_, _, e)| *e).collect();
+        for e in mh_hooks::hook::EVENTS
+            .split([',', ' '])
+            .filter(|w| !w.is_empty() && *w != "or")
+        {
+            assert!(events.contains(&e), "{e} is not wired by install");
+        }
+        assert!(HOOKS.iter().any(|(k, _, _)| *k == "PostToolUse"));
+    }
 
     #[test]
     fn quoting_survives_quotes_and_spaces() {
