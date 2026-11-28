@@ -79,11 +79,14 @@ cd your-project            # a git repository
 mem-harness init           # creates .swarmnotes, .libellus, .adsertio if missing
 ```
 
-Or let the agent call `harness_init`. The brief says when a store is missing.
-Then use Claude Code as usual. Tools appear as `mcp__mem-harness__<backend>_<tool>`,
-for example `relatum_new`, `stele_find_references`, `chisel_diff_impact`,
-`hub_acquire_lock`. Useful first calls in a new repository are `stele_index` and
-`chisel_analyze`, which build the indexes.
+Current tools create their store on their first write, so `init` is only
+needed for an older one that refuses a write without it; the agent can call
+`harness_init` instead, and a store tool that fails for want of its store
+names it. Then use Claude Code as usual. Tools appear as
+`mcp__mem-harness__<backend>_<tool>`, for example `relatum_new`,
+`stele_find_references`, `chisel_diff_impact`, `hub_acquire_lock`.
+`harness_status` says per backend whether it can answer for this project and
+what to call if not (for example `stele_index` on an empty index).
 
 ## Everyday commands
 
@@ -91,11 +94,46 @@ for example `relatum_new`, `stele_find_references`, `chisel_diff_impact`,
 |---|---|
 | `mem-harness brief [--agent NAME]` | Print the brief the hooks inject |
 | `mem-harness ownership` | Which tool owns each feature, and what is hidden where |
-| `mem-harness doctor` | Config, project, every backend binary |
+| `mem-harness doctor` | Config, project, every backend binary, each backend's readiness, tools without annotations |
+| `mem-harness read-only-tools [--json]` | The allow-list line of read-only tools, to paste into an agent definition |
 | `mem-harness print-config` | The built-in `harness.json` |
 
-In a session, `harness_status` shows each backend's state and errors, and
-`harness_brief` re-reads the brief on demand.
+In a session:
+
+| Tool | Answers |
+|---|---|
+| `harness_status` | Per backend: `ready` (true, false, or null when it cannot be asked), `state`, `summary`, `fix`; whether its server is up; `read_only_tools` and `allow_list`; jobs the harness is waiting on; calls this session |
+| `harness_ask` | "Which tool answers this?" in your own words; up to three tools, each with its input schema |
+| `harness_template` | Role cards (`builder`, `reviewer`, `finisher`, `checker`), a builder's `handback`, a narrowed `review` brief, the `lead`'s loop, with this session's tool names |
+| `harness_lint_brief` | How much a brief makes an agent read: the files it names, about how many tokens (bytes / 4), the largest |
+| `harness_brief` | The brief, read fresh |
+| `harness_init` | Every missing note, board and claim store at once |
+
+**Readiness, not liveness.** A server that is up may still hold an empty
+index. Each backend's `ready` command (`<cli> ready --json`) is run in the
+project with the server's environment, all at once, each within its
+`timeout_s`. A tool older than the version in its `ready` setting is asked
+`--version` first and never sent `ready`; it shows as
+`unknown: upgrade <tool> to <version> or later`, never as ready.
+
+**A reviewer's allow-list.** An agent definition's `tools:` line admits only
+what it names, and the whole-server wildcard (`mcp__mem-harness__*`) is
+refused by the permission system. `allow_list` (and `mem-harness
+read-only-tools`) is the line to paste instead: `Read, Glob, Grep` and every
+tool marked `readOnlyHint: true`, by full name.
+
+**Jobs that end on their own.** A long call that answers early with a
+`job_id` is waited on by the harness (through that backend's `job_status`).
+When the job ends, one record is written to the project's inbox, and the
+next hook shows it; a failed or lost job comes first. A job the agent read
+or cancelled itself is not announced.
+
+**What runs behind the harness.** Every server and command the harness
+starts gets `MEM_HARNESS=1` and `MEM_HARNESS_TOOL_PREFIX` (what the agent
+sees before the tool's own name, for example `stele_`; empty for `relatum_get`),
+so a tool's hints name its tools as the agent sees them. Every server also
+gets every backend's store variable, so Adsertio finds the Trammel and Chisel
+stores that `trammel:` and `chisel:` evidence points into.
 
 ## Configure
 
@@ -122,6 +160,21 @@ effect, or would hide one of those, is an error: for example a trim on a
 backend with no `disable_env`, or `locks` on the hub. A trim is one group or
 tool name (letters, digits, `_`, `-`). Unknown keys are errors at every
 level, so a typo such as `env_passs` cannot silently turn a setting off.
+
+Settings added in 0.6.0 (all in your own layer):
+
+| Key | Default | Does |
+|---|---|---|
+| `backends[].ready` | `{"command": ["<cli>", "ready", "--json"], "since": "<version>", "timeout_s": 5}` | How to ask the tool whether it can answer here; `since` is the first version that has it, named in the upgrade message |
+| `routes[].also`, `routes[].phrases` | see `print-config` | More tools for a question, and the other ways agents put it; `harness_ask` matches both, the instructions show only `question` |
+| `templates` | `plan_tokens` 300000, `handback_tokens` 350000, `texts` | What `harness_template` returns. `{tool_name}` is filled in, and a line naming a tool that is off is left out; `{plan_tokens}` and `{handback_tokens}` are the context numbers |
+| `server_name` | `mem-harness` | The name you gave the server in `claude mcp add`, for `mcp__<server>__<tool>` in the allow-list line |
+
+The harness's own files for a project are under
+`~/.mem-harness/projects/<project>/_harness/`: `inbox/` (finished jobs, one
+JSON file each) and `usage/` (calls per backend and tool, one file per
+session, the last 20 kept). The counts are per session: MCP does not say
+which agent made a call.
 
 ### Where the tools keep their data
 
@@ -157,7 +210,9 @@ The memory stores you create on purpose (`.swarmnotes`, `.libellus`,
 their tools look for them.
 
 As a safety net, the harness lists every store folder name (`git_exclude` in
-the config) in the repository's `.git/info/exclude`. That file belongs to your
+the config, which also names Probatio's `.probatio` and `.swarmwork`, the
+scratch folder beside the notes store for working files that are not notes)
+in the repository's `.git/info/exclude`. That file belongs to your
 clone and is never committed, so a store folder a tool writes anyway still
 cannot be committed by accident.
 

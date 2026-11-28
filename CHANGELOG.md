@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.6.0
+
+From the field report on Specula (`HARNESS_LOG_REPORT.md`). The MCP server, its native tools and the config:
+
+- **Readiness, not liveness.** `harness_status` now says per backend whether it can answer for this project: `ready`, `state`, `summary` and the `fix` to call, from each tool's `<cli> ready --json` (new `backends[].ready` setting), run at once, in the project, with the server's environment. A tool too old for `ready` is `unknown: upgrade <tool> to <version> or later`; it is asked `--version` first and never sent `ready` (Trammel 4.5.1 runs `ready` as a plan goal). `mem-harness doctor` shows the same.
+- **Tools learn they run behind the harness.** Every server and command gets `MEM_HARNESS=1` and `MEM_HARNESS_TOOL_PREFIX`, so a tool can name its tools as the agent sees them and leave out standalone advice.
+- **A reviewer's allow-list.** `harness_status` lists `read_only_tools` (tools marked `readOnlyHint: true`) and the `allow_list` line to paste into an agent definition; `mem-harness read-only-tools` prints it. Backends without annotations are named with the version to get.
+- **Evidence still resolves.** Every server, Adsertio's included, gets every backend's store variable, so `trammel:` and `chisel:` evidence finds the stores kept outside the project. `git_exclude` adds `.probatio` and `.swarmwork`.
+- **A finished job reaches the agent.** A reply with a `job_id` still queued or running is waited on by the harness through the backend's `job_status`; when the job ends, one record goes into the project's inbox (`_harness/inbox`), failed and lost jobs marked. A job the agent read or cancelled itself is not announced; a backend exit or the session's end records its jobs as lost.
+- **Use is counted.** Calls per backend and per tool, saved per session in `_harness/usage`, so the next brief can say which tools went unused. Counts are per session: MCP does not say which agent called.
+- **New tools.** `harness_ask` (which tool answers this question, schema included), `harness_template` (role cards for builder, reviewer, finisher and checker, a hand-back, a review brief and the lead's loop, with this session's tool names; text from the user's config only), `harness_lint_brief` (how much reading a brief asks for, as bytes / 4).
+- **Routes in the agents' words.** "seeded faults", "does a test hold this fix", "take nothing on its word", "who breaks if I change this file", "what is waiting, running, blocked", "check the commit before a push", "hand back so it survives a restart", "which agent has gone quiet"; `routes[].also` and `routes[].phrases`. The instructions say when the hub's locks apply.
+- **Set-up on first use.** `harness_init`'s text says the stores are made by their first write; a store tool that still fails for want of its store gets the line naming `harness_init`.
+- Proxy tests wait up to 30 s (a loaded machine needed more than 10 s for the 64 MB line test).
+
 ## 0.5.2
 
 macOS test fixes. No change to the harness itself.
