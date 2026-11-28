@@ -278,8 +278,19 @@ pub fn run_hook_with(
                 ready: saved.as_ref().map(|_| &f as &crate::brief::ReadyFn),
                 news: Vec::new(),
             };
+            let kind = mh_json::parse(stdin.trim())
+                .ok()
+                .and_then(|v| {
+                    v.get("agent_type")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or_default();
+            let card = crate::start::role_card(cfg, &kind)
+                .map(|c| format!("{c}\n\n"))
+                .unwrap_or_default();
             let text = format!(
-                "{}\n\n{}",
+                "{}\n\n{card}{}",
                 identity_line(&name),
                 compose_brief_extras(cfg, project, &name, deps.run, &extras)
             );

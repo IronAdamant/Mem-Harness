@@ -3,7 +3,6 @@
 //! (role cards and briefs with this session's tool names) and
 //! `harness_lint_brief` (how much reading a brief asks for).
 
-use mh_core::config::{placeholders, TEMPLATE_VARS};
 use mh_core::Config;
 use mh_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -130,42 +129,11 @@ pub fn ask(cfg: &Config, tools: &HashMap<String, Value>, question: &str) -> Valu
 /// numbers filled in. A line naming a tool that is not on in this session
 /// is left out, so the text never points at a missing tool.
 pub fn template(cfg: &Config, on: &dyn Fn(&str) -> bool, kind: &str) -> Result<String, String> {
-    let Some(lines) = cfg.templates.texts.get(kind) else {
-        let kinds: Vec<&str> = cfg.templates.texts.keys().map(String::as_str).collect();
-        return Err(format!(
-            "unknown template {kind:?}; kinds: {}",
-            kinds.join(", ")
-        ));
-    };
-    let mut out = Vec::new();
-    'lines: for line in lines {
-        let mut text = line.clone();
-        for name in placeholders(line) {
-            let value = match name {
-                "plan_tokens" => group(cfg.templates.plan_tokens),
-                "handback_tokens" => group(cfg.templates.handback_tokens),
-                _ if TEMPLATE_VARS.contains(&name) => continue,
-                tool if on(tool) => tool.to_string(),
-                _ => continue 'lines,
-            };
-            text = text.replace(&format!("{{{name}}}"), &value);
-        }
-        out.push(text);
-    }
-    Ok(out.join("\n"))
+    cfg.templates.fill(kind, on)
 }
 
-/// 300000 -> "300,000".
 fn group(n: u64) -> String {
-    let s = n.to_string();
-    let mut out = String::new();
-    for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
+    mh_core::config::group_digits(n)
 }
 
 /// Bytes per token in the estimate: about right for code and English prose.

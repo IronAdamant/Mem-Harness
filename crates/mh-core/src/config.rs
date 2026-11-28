@@ -266,7 +266,50 @@ pub const ROLE_WORDS: &[(&str, &str)] = &[
     ("coder", "builder"),
 ];
 
+/// 300000 -> "300,000".
+pub fn group_digits(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 impl Templates {
+    /// The text of template `kind`: `{plan_tokens}` and `{handback_tokens}`
+    /// filled in, `{<tool>}` replaced by the tool's name when `on(tool)`,
+    /// and a line naming a tool that is not on left out. Used by
+    /// `harness_template` (with the live catalog) and SubagentStart.
+    pub fn fill(&self, kind: &str, on: &dyn Fn(&str) -> bool) -> Result<String, String> {
+        let Some(lines) = self.texts.get(kind) else {
+            let kinds: Vec<&str> = self.texts.keys().map(String::as_str).collect();
+            return Err(format!(
+                "unknown template {kind:?}; kinds: {}",
+                kinds.join(", ")
+            ));
+        };
+        let mut out = Vec::new();
+        'lines: for line in lines {
+            let mut text = line.clone();
+            for name in placeholders(line) {
+                let value = match name {
+                    "plan_tokens" => group_digits(self.plan_tokens),
+                    "handback_tokens" => group_digits(self.handback_tokens),
+                    _ if TEMPLATE_VARS.contains(&name) => continue,
+                    tool if on(tool) => tool.to_string(),
+                    _ => continue 'lines,
+                };
+                text = text.replace(&format!("{{{name}}}"), &value);
+            }
+            out.push(text);
+        }
+        Ok(out.join("\n"))
+    }
+
     /// The role card kind for a sub-agent type: `roles` first (exact, any
     /// case), then [`ROLE_WORDS`] in the type, else `general`. Only a kind
     /// that has a text is returned.

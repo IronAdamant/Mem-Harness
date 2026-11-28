@@ -180,6 +180,37 @@ pub fn usage_line(s: &usage::Session) -> Option<String> {
     ))
 }
 
+/// Whether an exposed tool name is on, as far as the hook can tell without
+/// the servers' tool lists: its backend is configured and the tool's own
+/// name is not in the backend's disabled set. (A tool switched off by its
+/// group is not seen here; `harness_template` checks the live catalog.)
+pub fn tool_on(cfg: &Config, exposed: &str) -> bool {
+    if exposed.starts_with("harness_") {
+        return true;
+    }
+    cfg.backends.iter().any(|b| {
+        exposed
+            .strip_prefix(&format!("{}_", b.name))
+            .is_some_and(|own| {
+                !cfg.disabled_in(&b.name)
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(own))
+            })
+    })
+}
+
+/// The role card SubagentStart gives a sub-agent of `agent_type`
+/// (`templates.roles`, then words in the type, else the general card), or
+/// `None` when the config has no card for it.
+pub fn role_card(cfg: &Config, agent_type: &str) -> Option<String> {
+    let kind = cfg.templates.role_for(agent_type)?;
+    let text = cfg.templates.fill(kind, &|t| tool_on(cfg, t)).ok()?;
+    if text.trim().is_empty() {
+        return None;
+    }
+    Some(format!("## Role card ({kind})\n{text}"))
+}
+
 /// Lines every brief carries about where things go: the scratch folder
 /// beside the notes store, and when the hub's locks matter.
 pub fn place_lines(cfg: &Config) -> Vec<String> {
@@ -302,6 +333,39 @@ mod tests {
             usage_line(&s).unwrap(),
             "- Last session's calls (all agents together): 0 calls: adsertio, probatio; stele 41, chisel 3"
         );
+    }
+
+    #[test]
+    fn role_cards_state_the_figures_and_skip_tools_that_are_off() {
+        let mut cfg = Config::builtin();
+        let card = role_card(&cfg, "mesh-builder").unwrap();
+        assert!(
+            card.starts_with("## Role card (builder)\nYou are a BUILDER"),
+            "{card}"
+        );
+        assert!(
+            card.contains("plan to end by 300,000 tokens; hand back at 350,000"),
+            "{card}"
+        );
+        assert!(
+            card.contains("The harness tells you when you pass each."),
+            "{card}"
+        );
+        let general = role_card(&cfg, "Explore").unwrap();
+        assert!(general.starts_with("## Role card (general)"), "{general}");
+        assert!(!general.contains("BUILDER"), "{general}");
+        assert!(general.len() < 500, "{}", general.len());
+        cfg.templates
+            .roles
+            .insert("Explore".into(), "checker".into());
+        assert!(role_card(&cfg, "explore").unwrap().contains("CHECKER"));
+        cfg.backends.retain(|b| b.name != "probatio");
+        let card = role_card(&cfg, "builder").unwrap();
+        assert!(!card.contains("probatio"), "{card}");
+        assert!(tool_on(&cfg, "relatum_get") && tool_on(&cfg, "harness_ask"));
+        assert!(!tool_on(&cfg, "probatio_mutate_diff"));
+        cfg.templates.texts.clear();
+        assert!(role_card(&cfg, "builder").is_none());
     }
 
     #[test]
