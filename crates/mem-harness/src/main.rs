@@ -450,8 +450,10 @@ fn cmd_doctor(rest: &[String]) -> ExitCode {
 }
 
 /// Folders in `git_exclude` that are meant to be in the project: the
-/// scratch folder the brief names, and Probatio's own run output.
-const NOT_OLD_STORES: &[&str] = &[".swarmwork", ".probatio"];
+/// scratch folder the brief names, Probatio's own run output, and
+/// Wikifier's map, which has no `storage` setting and is still kept in the
+/// project (telling the user to delete it would delete the live map).
+const NOT_OLD_STORES: &[&str] = &[".swarmwork", ".probatio", ".wikifier_staging"];
 
 /// Libellus feeds spend from 1.5.0 (`spend --stdin`); an older one is
 /// skipped by the stop hooks, said once here.
@@ -733,6 +735,10 @@ mod tests {
         for dir in NOT_OLD_STORES {
             assert!(cfg.git_exclude.iter().any(|g| g == dir), "{dir}");
         }
+        // Wikifier builds its map in the project on first use, so doctor
+        // must not call that folder an old store.
+        assert!(NOT_OLD_STORES.contains(&".wikifier_staging"));
+        assert!(cfg.backend("wikifier").is_some_and(|b| b.storage.is_none()));
     }
 
     #[test]
