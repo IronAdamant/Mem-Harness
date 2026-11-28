@@ -40,9 +40,10 @@ In order, they:
    per-tool servers it replaces;
 2. give the `hooks` block to merge into `~/.claude/settings.json`, in place
    of the Libellus and Adsertio hooks. It wires SessionStart,
-   UserPromptSubmit, SubagentStart, PreCompact, PostCompact, Stop and
-   SubagentStop to `mem-harness hook <event>`. If you installed an earlier
-   version, run it again and add the new `UserPromptSubmit` entry.
+   UserPromptSubmit, PostToolUse, SubagentStart, PreCompact, PostCompact,
+   Stop and SubagentStop to `mem-harness hook <event>`. If you installed an
+   earlier version, run it again and add the entries you lack (0.6.0 adds
+   `PostToolUse`).
 
 Restart Claude Code, and `/mcp` should show `mem-harness` connected. Old
 servers or hooks left in place show every tool and the brief twice.
@@ -58,8 +59,11 @@ Two hooks cover what was not saved:
   Libellus notes tagged `from-compact`, so they also reach later sessions.
   A line saved by an earlier compact is not saved again, and one line
   Libellus refuses does not lose the others.
-- **When a turn edits files but saves nothing**, the agent is asked once to
-  save its decisions, rules or results before it stops. In a git
+- **When a turn changes configuration, rules or agent definitions, or its
+  last message states a decision, and saves nothing**, the agent is asked once to
+  save its decisions, rules or results before it stops. Plain code edits stay
+  quiet (`brief.nudge_paths` and `brief.decision_words` say what counts;
+  `"nudge_when": "edits"` asks after any edit, as 0.5 did). In a git
   repository, edits made with shell commands count too: the hook compares
   the working tree (as `git status` sees it) with where it stood when the
   turn began, and counts the change only when the turn ran an edit or shell
@@ -71,6 +75,29 @@ Two hooks cover what was not saved:
 
 Hooks run as programs, not as the model, so nothing is saved that the model
 neither wrote down nor put in the summary.
+
+## What the harness tells agents by itself
+
+- **At session start**: which backends can answer now (`ready: stele, hub`,
+  then one line per backend that is not ready, with the call that fixes
+  it), the jobs that ended since (failed first), and last session's calls
+  per backend, unused ones first. Working files go in `.swarmwork/`, never
+  in `.swarmnotes/`; files in `brief.protected` are never to be edited.
+- **When a long job ends** (an index, an analysis, a mutation run that
+  answered early): the main agent hears it at its next tool call, prompt
+  or stop, once.
+- **When an agent's context passes 300,000 tokens** (`templates.plan_tokens`)
+  it is told to finish its step and plan its hand-back; at 350,000
+  (`templates.handback_tokens`) to hand back now. Sub-agents too, each
+  once per figure.
+- **At a sub-agent's start**: its role card (builder, reviewer, finisher,
+  checker, or a short general one), picked by `templates.roles`
+  (`{"lane-reviewer": "reviewer"}`) or words in the agent type.
+- **At a builder's hand-back**: if it has neither a `Claims:` nor an
+  `Untested:` line, it is asked once for them.
+- **Spend**: each agent's token use is fed to the Libellus ledger
+  (`libellus spend --stdin`) at every stop, where the project has a
+  Libellus store.
 
 ## Start in a project
 
@@ -169,6 +196,19 @@ Settings added in 0.6.0 (all in your own layer):
 | `routes[].also`, `routes[].phrases` | see `print-config` | More tools for a question, and the other ways agents put it; `harness_ask` matches both, the instructions show only `question` |
 | `templates` | `plan_tokens` 300000, `handback_tokens` 350000, `texts` | What `harness_template` returns. `{tool_name}` is filled in, and a line naming a tool that is off is left out; `{plan_tokens}` and `{handback_tokens}` are the context numbers |
 | `server_name` | `mem-harness` | The name you gave the server in `claude mcp add`, for `mcp__<server>__<tool>` in the allow-list line |
+| `templates.roles` | `{}` | Sub-agent type -> role card (`builder`, `reviewer`, `finisher`, `checker`, `general`) for SubagentStart; types not named are matched by words (review, audit, check, finish, build, ...), else `general` |
+
+Brief settings added in 0.6.0 (a project's `.mem-harness/harness.json` may set these too):
+
+| Key under `brief` | Default | Does |
+|---|---|---|
+| `nudge_when` | `"rules"` | `rules`: the stop check asks only after a turn that edited a file in `nudge_paths` or whose last message states a decision; `edits`: after any turn that changed files (0.5) |
+| `nudge_paths` | `.claude/*`, `AGENTS.md`, `CLAUDE.md`, `.mem-harness/*`, `.swarmnotes/*`, `.github/workflows/*`, ... | Path patterns of configuration, rules and agent definitions; `*` matches anything, `/` included |
+| `decision_words` | `decided`, `decision`, `we chose`, `from now on`, `ruled out`, `dead end`, `do not use`, ... | Whole words or phrases, any case, that make a final message "state a decision" |
+| `protected` | `[]` | Files a lead must never brief an edit to (guards, allow-lists, a gate's tables), as path patterns; listed in the brief |
+| `context_check` | `true` | Tell each agent once at `templates.plan_tokens` and once at `handback_tokens` |
+| `feed_spend` | `true` | Feed token use to `libellus spend --stdin` at each stop (only where `.libellus` exists) |
+| `ask_handback` | `true` | Ask a builder once for its `Claims:` and `Untested:` lines at its hand-back |
 
 The harness's own files for a project are under
 `~/.mem-harness/projects/<project>/_harness/`: `inbox/` (finished jobs, one

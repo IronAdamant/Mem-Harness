@@ -397,14 +397,12 @@ pub const DEFAULT_DECISION_WORDS: &[&str] = &[
     "we chose",
     "i chose",
     "from now on",
-    "convention",
-    "rule:",
+    "going forward",
     "dead end",
     "ruled out",
     "do not use",
     "never use",
     "always use",
-    "instead of",
 ];
 
 /// Whether `path` (relative, `/`-separated) matches `pattern`: `*` matches

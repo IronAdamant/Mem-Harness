@@ -259,12 +259,69 @@ model knows. Each event does what a hook can do (`mh_hooks::memory`):
 
 | Event | `mem-harness hook` | Does |
 |---|---|---|
-| SessionStart (startup, resume, clear, compact) | `session-start` | injects the brief |
-| UserPromptSubmit | `prompt-submit` | records the working tree's snapshot as the main agent's baseline; prints `{}` and never fails |
-| SubagentStart | `subagent-start` | injects the sub-agent's name and its brief; records the sub-agent's baseline snapshot |
+| SessionStart (startup, resume, clear, compact) | `session-start` | injects the brief, with a fresh readiness check (saved to `_harness/ready.json`), the jobs that ended and last session's calls |
+| UserPromptSubmit | `prompt-submit` | records the working tree's snapshot as the main agent's baseline; prints the jobs that ended, else `{}`; never fails |
+| PostToolUse | `post-tool` | the main agent: jobs that ended; every agent: the context figures, once each; `{}` otherwise; no command, no `prepare` |
+| SubagentStart | `subagent-start` | injects the sub-agent's name, its role card and its brief (saved readiness); records the sub-agent's baseline snapshot |
 | PreCompact | `pre-compact` | prints instructions for the summary: end with `## Not yet recorded`, one `- <kind>: ...` line per unsaved decision, dead end, question or result |
 | PostCompact | `post-compact` | saves those lines as Libellus notes for `main`, tagged `from-compact` (`brief.save_unrecorded_on_compact`) |
-| Stop, SubagentStop | `stop`, `subagent-stop` | when the turn edited files and called no save tool, blocks once and asks the agent to save, naming only the save tools whose store exists; `stop_hook_active` lets it stop the second time (`brief.nudge_on_stop`) |
+| Stop, SubagentStop | `stop`, `subagent-stop` | feeds new requests to `libellus spend --stdin`; asks once to save after a turn that changed configuration or rules or stated a decision (or any edit, `nudge_when: edits`); asks a builder for its Claims and Untested lines; the main Stop also delivers ended jobs; `stop_hook_active` lets it stop the second time (`brief.nudge_on_stop`) |
+
+Hook outside reach goes through `hook::Deps` (commands, readiness, the
+harness folder, the state folder, the spend feed), so tests never touch
+`~/.mem-harness` or run a real tool.
+
+**Readiness in the brief** (`mh_hooks::start`). Ready backends share one
+`ready:` line; ready with a missing store is "store made by the first
+write"; not ready with state `missing` is "builds on first use" (Chisel
+0.26: its first call analyses); other states get `Readiness::line()`;
+tools older than `ready.since` share one line. A store whose backend is
+ready is left out of "call harness_init".
+
+**Jobs** reach the main agent only: an inbox record does not say which
+agent started the job, and a sub-agent blocked on its call gets the result
+itself (C6). `inbox::take` returns only the records whose file this
+process removed, so two hooks reading at once never both print one.
+
+**Context figures** (`mh_hooks::context`). The session record has one
+line per content block of a reply, each repeating `requestId`,
+`message.model` and `message.usage`. Context = `input_tokens +
+cache_read_input_tokens + cache_creation_input_tokens` of the latest
+request (what the model was sent; output is not counted). The hook reads
+the last 256 KB (4 MB if no reply is there) of the agent's own record
+(`agent_transcript_path`, else `<transcript without .jsonl>/subagents/agent-<agent_id>.jsonl`).
+The highest figure told is kept in `<temp>/mem-harness/<session>-<agent>.ctx`.
+
+**Spend** (`mh_hooks::spend`, contract C10). A byte cursor per session
+and agent (`.spend` beside it) marks how far the record was fed; only
+complete lines are read, at most 16 MB. Requests are deduplicated by
+`requestId` (the last line wins) and sent as `{agent, task: "session",
+model, tokens_in, tokens_out, cache_read, cache_write, context, key, at}`
+(`at` cut to seconds). The cursor moves on when Libellus answered, and
+stays when it could not run. Nothing is fed without a `.libellus` store.
+
+**Role cards.** `Templates::role_for(agent_type)`: `templates.roles`
+(any case), then `config::ROLE_WORDS` in the type (review, audit ->
+reviewer; skeptic, check, judge -> checker; finish, runner -> finisher;
+build, implement, coder -> builder), else `general`. `Templates::fill`
+leaves out a line naming a tool whose backend is not configured or whose
+own name is disabled (the hook has no catalog; a group switch-off is not
+seen there).
+
+**The stop check's "rules" mode.** Edited files are the edit tools'
+`file_path` / `notebook_path`, made relative to the project and matched
+with `config::path_matches` (`*` matches any run, `/` included; `dir/*`
+also matches `dir`). Edits made through a shell are not seen by name, so
+they count only through a decision word. "States a decision" is a whole-
+word, any-case match of one of `brief.decision_words` in
+`last_assistant_message` (else the record's last assistant text). A
+builder (by `role_for`) whose final message has no line starting
+`Claims:` or `Untested:` is asked for them, naming only tools that are on.
+
+**Protected files** (`brief.protected`) may come from the project file:
+the entries are path patterns (`config::valid_path_pattern`: letters,
+digits, `._-/*@+`, relative, no `..`), shown in back-quotes, so a project
+cannot put prose into the brief through them.
 
 The brief's sections are `brief_sections` in the config, run concurrently
 and kept in order; `parse` picks the reader (`text` puts the command's
