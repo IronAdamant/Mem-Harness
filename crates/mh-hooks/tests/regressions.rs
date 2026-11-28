@@ -95,7 +95,8 @@ fn one_tab_does_not_lose_the_batch() {
     }
     let p = tmp("tab");
     libellus_init(&p);
-    let cfg = Config::builtin();
+    let mut cfg = Config::builtin();
+    cfg.brief.nudge_when = "edits".into(); // the 0.5 stop rule these tests cover
     let summary = "## Not yet recorded\n- decision: keep the cache in src/a.rs\n- finding: col\tseparated output\n";
     let stdin =
         mh_json::Value::obj(vec![("compact_summary", mh_json::Value::str(summary))]).to_json();
@@ -118,7 +119,8 @@ fn repeated_compact_does_not_duplicate_notes() {
     }
     let p = tmp("dup");
     libellus_init(&p);
-    let cfg = Config::builtin();
+    let mut cfg = Config::builtin();
+    cfg.brief.nudge_when = "edits".into(); // the 0.5 stop rule these tests cover
     let stdin = r###"{"compact_summary":"## Not yet recorded\n- decision: keep the cache in src/a.rs\n- decision: keep the cache in src/a.rs\n"}"###;
     let first = post_compact(&cfg, &p, stdin, &run_command).unwrap();
     assert!(first.starts_with("saved 1 "), "{first}");

@@ -53,6 +53,7 @@ impl Session {
     fn new(name: &str) -> Session {
         let dir = repo(name);
         let mut cfg = Config::builtin();
+        cfg.brief.nudge_when = "edits".into(); // the 0.5 stop rule these tests cover
         cfg.brief.command_timeout_s = 20;
         Session {
             cfg,
@@ -202,10 +203,11 @@ fn outside_git_tool_names_decide() {
         ("transcript_path", Value::str(t.display().to_string())),
     ])
     .to_json();
-    let cfg = Config::builtin();
-    // Only meaningful when the temp folder is not inside a git checkout.
+    let mut cfg = Config::builtin();
+    cfg.brief.nudge_when = "edits".into(); // the 0.5 stop rule these tests cover
+                                           // Only meaningful when the temp folder is not inside a git checkout.
     if mh_hooks::snapshot::take(&dir, Duration::from_secs(10), &run_command).is_none() {
-        assert_eq!(stop(&cfg, &dir, &input, false).unwrap(), "{}");
+        assert_eq!(stop(&Config::builtin(), &dir, &input, false).unwrap(), "{}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
