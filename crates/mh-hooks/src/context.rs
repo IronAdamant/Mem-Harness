@@ -149,23 +149,40 @@ pub fn record_of(v: &Value) -> Option<PathBuf> {
 
 /// What the agent is told when it passes a figure, or `None`.
 /// `told` is the highest figure told before (0 none, 1 plan, 2 hand-back);
-/// the answer carries the new one.
-pub fn message(context: u64, plan: u64, handback: u64, told: u8) -> Option<(u8, String)> {
+/// the answer carries the new one. A sub-agent is told to hand back to its
+/// lead. The main agent has no one to hand back to and must not drop the
+/// user's work, so it is told to save what must survive and to tell the
+/// user that a compact or a fresh session is due.
+pub fn message(
+    context: u64,
+    plan: u64,
+    handback: u64,
+    told: u8,
+    main: bool,
+) -> Option<(u8, String)> {
     if context >= handback && told < 2 {
-        return Some((
-            2,
+        let text = if main {
+            format!(
+                "Mem-Harness: your context is {context} tokens, past the hand-back figure ({handback}), and every further turn re-sends all of it. You are the main session: keep the work going, but save what must survive now (decisions, state, what is left) as notes, give long reading and long runs to sub-agents, and tell the user plainly that a compact or a fresh session is due."
+            )
+        } else {
             format!(
                 "Mem-Harness: your context is {context} tokens, past the hand-back figure ({handback}). Write your hand-off now (what is done with commits, what is left, what you decided) and hand back, whatever state the work is in."
-            ),
-        ));
+            )
+        };
+        return Some((2, text));
     }
     if context >= plan && told < 1 {
-        return Some((
-            1,
+        let text = if main {
+            format!(
+                "Mem-Harness: your context is {context} tokens, past the plan figure ({plan}). You are the main session: save decisions and state as notes as you go, and prefer sub-agents for long reading; at {handback} you will be told a compact or a fresh session is due."
+            )
+        } else {
             format!(
                 "Mem-Harness: your context is {context} tokens, past the plan figure ({plan}). Finish the step you are on and plan your hand-back; at {handback} you will be told to hand back."
-            ),
-        ));
+            )
+        };
+        return Some((1, text));
     }
     None
 }
@@ -247,16 +264,37 @@ mod tests {
 
     #[test]
     fn each_figure_is_told_once_and_the_hand_back_wins() {
-        assert!(message(299_999, 300_000, 350_000, 0).is_none());
-        let (l, m) = message(300_000, 300_000, 350_000, 0).unwrap();
+        assert!(message(299_999, 300_000, 350_000, 0, false).is_none());
+        let (l, m) = message(300_000, 300_000, 350_000, 0, false).unwrap();
         assert_eq!(l, 1);
         assert!(m.contains("plan figure (300000)"), "{m}");
-        assert!(message(320_000, 300_000, 350_000, 1).is_none());
-        let (l, m) = message(360_000, 300_000, 350_000, 1).unwrap();
+        assert!(message(320_000, 300_000, 350_000, 1, false).is_none());
+        let (l, m) = message(360_000, 300_000, 350_000, 1, false).unwrap();
         assert_eq!(l, 2);
         assert!(m.contains("hand back"), "{m}");
-        assert_eq!(message(500_000, 300_000, 350_000, 0).unwrap().0, 2);
-        assert!(message(500_000, 300_000, 350_000, 2).is_none());
+        assert_eq!(message(500_000, 300_000, 350_000, 0, false).unwrap().0, 2);
+        assert!(message(500_000, 300_000, 350_000, 2, false).is_none());
+    }
+
+    /// The main session has no one to hand back to: it is told to keep the
+    /// work going, save, and tell the user, never to stop.
+    #[test]
+    fn the_main_session_is_told_to_save_and_tell_the_user_not_to_hand_back() {
+        let (l, m) = message(310_000, 300_000, 350_000, 0, true).unwrap();
+        assert_eq!(l, 1);
+        assert!(
+            m.contains("main session") && !m.contains("plan your hand-back"),
+            "{m}"
+        );
+        let (l, m) = message(360_000, 300_000, 350_000, 1, true).unwrap();
+        assert_eq!(l, 2);
+        assert!(
+            m.contains("keep the work going")
+                && m.contains("tell the user")
+                && !m.contains("and hand back"),
+            "{m}"
+        );
+        assert!(message(360_000, 300_000, 350_000, 2, true).is_none());
     }
 
     #[test]
