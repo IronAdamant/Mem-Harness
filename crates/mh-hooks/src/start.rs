@@ -87,7 +87,9 @@ pub fn ready_lines(cfg: &Config, list: &[Readiness]) -> Vec<String> {
             // C1 ruling: the first write makes the store; nothing to do.
             Some(true) if r.state == "missing" => first_write.push(r.backend.clone()),
             // Never built, and the first call builds it (Chisel 0.26): not a fault.
-            Some(false) if r.state == "missing" => said.push(format!(
+            // Stele, Wikifier and Chisel build an empty or missing index on
+            // their first call (C5).
+            Some(false) if r.state == "missing" || r.state == "empty" => said.push(format!(
                 "- {}: builds on first use{}{}",
                 r.backend,
                 if r.summary.is_empty() {
@@ -270,7 +272,7 @@ mod tests {
         );
         assert_eq!(
             lines[1],
-            "- stele: not ready (empty): 0 documents indexed; fix: stele_index"
+            "- stele: builds on first use (0 documents indexed); to build it now: stele_index"
         );
         assert_eq!(lines[2], "- chisel: ready (stale): 12 files behind");
         assert_eq!(

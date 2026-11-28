@@ -156,12 +156,7 @@ fn check_one(cfg: &Config, b: &BackendSpec, root: &Path, run: &Runner<'_>) -> Re
     // it as a goal), so ask its version first and skip one that is older.
     if let Some(since) = parse_version(&spec.since) {
         if let Ok(out) = run(&argv[0], &["--version"], root, limit, &env) {
-            let found = out
-                .stdout
-                .lines()
-                .chain(out.stderr.lines())
-                .find_map(parse_version);
-            if let Some(v) = found.filter(|v| *v < since) {
+            if let Some(v) = version_of(&out).filter(|v| *v < since) {
                 let mut r = Readiness::unknown(&b.name, &argv[0], upgrade(&b.name, &spec.since));
                 r.version = Some(format!("{}.{}.{}", v.0, v.1, v.2));
                 return r;
@@ -187,6 +182,22 @@ fn clean(s: &str) -> String {
         cut -= 1;
     }
     format!("{}...", &flat[..cut])
+}
+
+/// A tool's version from its `--version` output: the string `version` of
+/// the whole stdout when it is one JSON object (Trammel prints
+/// `{"schema_version":"4.0.0","version":"4.6.0"}`, Probatio pretty JSON
+/// with a `schemaVersion` first), else the first `x.y.z` on a line.
+pub fn version_of(out: &CmdOut) -> Option<(u64, u64, u64)> {
+    if let Ok(v) = mh_json::parse(out.stdout.trim()) {
+        if let Some(s) = v.get("version").and_then(Value::as_str) {
+            return parse_version(s);
+        }
+    }
+    out.stdout
+        .lines()
+        .chain(out.stderr.lines())
+        .find_map(parse_version)
 }
 
 /// The first `x.y.z` (or `x.y`) in a line, as numbers.
@@ -289,6 +300,40 @@ pub fn to_json(list: &[Readiness]) -> Value {
         v.set(&r.backend, r.to_value());
     }
     v
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    /// The nine tools' real `--version` outputs (round 3 builds).
+    #[test]
+    fn versions_are_read_from_json_before_the_first_number() {
+        let out = |s: &str| CmdOut {
+            code: Some(0),
+            stdout: s.into(),
+            stderr: String::new(),
+        };
+        for (text, want) in [
+            ("stele-context 2.6.0\n", (2, 6, 0)),
+            ("wikifier 5.7.0", (5, 7, 0)),
+            ("chisel 0.26.0", (0, 26, 0)),
+            ("coordinationhub 1.4.0", (1, 4, 0)),
+            ("relatum 1.5.0", (1, 5, 0)),
+            (r#"{"name":"libellus","version":"1.5.0"}"#, (1, 5, 0)),
+            (r#"{"name":"adsertio","version":"1.6.0"}"#, (1, 6, 0)),
+            (
+                r#"{"name":"trammel","ok":true,"schema_version":"4.0.0","version":"4.6.0"}"#,
+                (4, 6, 0),
+            ),
+            (
+                "{\n  \"name\": \"probatio\",\n  \"schemaVersion\": 2,\n  \"schema\": \"1.2.0\",\n  \"version\": \"0.10.0\"\n}\n",
+                (0, 10, 0),
+            ),
+        ] {
+            assert_eq!(version_of(&out(text)), Some(want), "{text}");
+        }
+    }
 }
 
 #[cfg(test)]

@@ -447,7 +447,9 @@ mod tests {
             "{t}"
         );
         assert!(
-            t.contains("- stele: not ready (empty): 0 documents indexed; fix: stele_index"),
+            t.contains(
+                "- stele: builds on first use (0 documents indexed); to build it now: stele_index"
+            ),
             "{t}"
         );
         assert!(t.contains("(upgrade to): adsertio 1.6.0"), "{t}");
@@ -478,7 +480,7 @@ mod tests {
             )
             .unwrap(),
         );
-        assert!(sub.contains("- stele: not ready (empty)"), "{sub}");
+        assert!(sub.contains("- stele: builds on first use"), "{sub}");
         assert!(!sub.contains("Since last session"), "{sub}");
         let _ = std::fs::remove_dir_all(&dir);
     }

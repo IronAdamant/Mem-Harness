@@ -16,6 +16,7 @@ The hooks and the brief:
 - **A sharper stop check.** It asks to save after a turn that edited a file matching `brief.nudge_paths` (`.claude/`, `AGENTS.md`, `CLAUDE.md`, `.mem-harness/`, `.swarmnotes/`, CI workflows, ...) or whose last message states a decision (a whole-word match of `brief.decision_words`); plain code edits stay quiet. At SubagentStop a builder that edited files and handed back with neither a `Claims:` nor an `Untested:` line is asked once for them (`brief.ask_handback`). The report's "nudge arrived twice" is the host showing one block twice (the session record holds one hook run, written as both feedback and a blocking-error attachment); the harness emits it once.
 - **Protected files.** `brief.protected` (path patterns; a project file may set it) is listed in the brief as files a lead must never brief an edit to.
 - `doctor` no longer calls `.swarmwork` or `.probatio` an old store.
+- A tool's version is read from its `--version` JSON `version` field when it prints JSON (Trammel 4.6.0 was read as its `schema_version` 4.0.0 and called too old); a never-built or empty index that builds on its first call reads "builds on first use".
 - Templates: the hand-back and review texts name `hub_hand_back` and `adsertio_view tag=<lane>`; the route "hand back so it survives a restart" is `hub_hand_back`.
 
 From the field report on Specula (`HARNESS_LOG_REPORT.md`). The MCP server, its native tools and the config:
