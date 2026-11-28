@@ -67,6 +67,9 @@ impl Readiness {
     /// One line: `stele: not ready (empty): 0 documents indexed; fix: stele_index ...`.
     pub fn line(&self) -> String {
         let head = match self.ready {
+            // Ready with no set-up step, but say so when the store is not
+            // there yet (the first write makes it): C1 ruling.
+            Some(true) if self.state != "ready" => format!("ready ({})", self.state),
             Some(true) => "ready".to_string(),
             Some(false) => format!("not ready ({})", self.state),
             None => "unknown".to_string(),
@@ -358,6 +361,18 @@ mod tests {
             out(0, "{\"ready\":true,\"state\":\"great\"}", ""),
         );
         assert_eq!((odd.ready, odd.state.as_str()), (Some(true), "ready"));
+        // Ready, but the store is made by the first write: the state shows.
+        let lazy = parse(
+            "libellus",
+            "libellus",
+            "1.5.0",
+            out(0, "{\"ready\":true,\"state\":\"missing\",\"summary\":\"no store yet; the first note creates it\",\"fix\":null}", ""),
+        );
+        assert_eq!(lazy.fix, None);
+        assert_eq!(
+            lazy.line(),
+            "libellus: ready (missing): no store yet; the first note creates it"
+        );
     }
 
     /// An older tool is never sent `ready` (Trammel 4.5 would run it as a
