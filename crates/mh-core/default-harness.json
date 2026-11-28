@@ -82,7 +82,7 @@
       "name": "chisel",
       "kind": "stdio-mcp",
       "storage": { "kind": "data", "env": "CHISEL_STORAGE_DIR" },
-      "ready": { "command": ["chisel", "ready", "--json"], "since": "0.25.0" },
+      "ready": { "command": ["chisel", "ready", "--json"], "since": "0.26.0" },
       "command": "chisel",
       "args": ["serve-mcp"],
       "env": {},

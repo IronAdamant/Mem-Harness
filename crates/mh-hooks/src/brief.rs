@@ -3,6 +3,7 @@
 
 use crate::run::{run_command, CmdOut};
 use crate::stores::State;
+use mh_adapters::relatum;
 use mh_core::config::SectionSpec;
 use mh_core::Config;
 use mh_json::Value;
@@ -206,7 +207,11 @@ pub fn rules_lines(
         Err(e) => return Some(vec![format!("- relatum: {}", one_line(&e, 160))]),
         Ok(r) => r,
     };
-    if found.rules.is_empty() && found.damaged.is_empty() {
+    if found.rules.is_empty()
+        && found.damaged.is_empty()
+        && found.logs.is_empty()
+        && found.bad_names.is_empty()
+    {
         return None;
     }
     let mut lines = vec!["## Rules (Relatum)".to_string()];
@@ -224,25 +229,84 @@ pub fn rules_lines(
             found.rules.len() - MAX_RULES
         ));
     }
-    if !found.damaged.is_empty() {
-        let shown: Vec<&str> = found
-            .damaged
+    if !found.logs.is_empty() {
+        let shown: Vec<String> = found
+            .logs
             .iter()
-            .take(5)
-            .map(|(id, _)| id.as_str())
+            .take(MAX_LOGS)
+            .map(|n| match relatum::last_section(&n.body) {
+                Some(h) => format!("{} (last: {})", n.id, one_line(&h, 60)),
+                None => n.id.clone(),
+            })
             .collect();
-        let more = found.damaged.len().saturating_sub(shown.len());
+        let more = found.logs.len().saturating_sub(MAX_LOGS);
         let tail = if more > 0 {
-            format!(" (+{more} more)")
+            format!(", +{more} more")
         } else {
             String::new()
         };
         lines.push(format!(
-            "- DAMAGED, not rules until fixed (relatum_check says why): {}{tail}",
+            "- Logs (not rules; relatum_get last=2 reads the newest sections): {}{tail}",
             shown.join(", ")
         ));
     }
+    lines.extend(damage_lines(&found));
     Some(lines)
+}
+
+const MAX_LOGS: usize = 3;
+
+/// Why notes do not load, by cause with counts, and what to do: a
+/// thousand ids say less than "642 files have no header".
+fn damage_lines(found: &relatum::Rules) -> Vec<String> {
+    let mut out = Vec::new();
+    if !found.damaged.is_empty() {
+        let causes: Vec<String> = relatum::causes(&found.damaged)
+            .iter()
+            .take(4)
+            .map(|(c, n)| format!("{n} {c}"))
+            .collect();
+        let ids: Vec<&str> = found.damaged.iter().map(|(id, _)| id.as_str()).collect();
+        let place = match relatum::top_folders(&ids, 2).as_slice() {
+            [] => format!(
+                " ({})",
+                ids.iter().take(3).copied().collect::<Vec<_>>().join(", ")
+            ),
+            f => format!(
+                ", most in {}",
+                f.iter()
+                    .map(|(d, n)| format!("{d} ({n})"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        };
+        out.push(format!(
+            "- {} note files do not load, so they are not rules: {}{place}. relatum_check says which.",
+            found.damaged.len(),
+            causes.join(", ")
+        ));
+        let no_header = found
+            .damaged
+            .iter()
+            .filter(|(_, w)| w == relatum::NO_HEADER)
+            .count();
+        if no_header * 2 >= found.damaged.len() {
+            out.push(format!(
+                "- {no_header} files have no header: if they are not notes, list their folders in .swarmnotes/{} (`folder/` a line) or put an empty {} file in each folder.",
+                relatum::IGNORE_FILE,
+                relatum::MARKER
+            ));
+        } else {
+            out.push("- Fix each note's header (kind, summary), or move files that are not notes to `.swarmwork/`.".to_string());
+        }
+    }
+    if found.bad_names.len() >= 10 {
+        out.push(format!(
+            "- {} .md files have names that are not note ids (lower case, digits, '-'), so Relatum skips them; working files belong in `.swarmwork/`.",
+            found.bad_names.len()
+        ));
+    }
+    out
 }
 
 /// Lines from `adsertio view --compact ...` JSON (`{"claims":[...]}`).
@@ -700,8 +764,13 @@ mod tests {
     #[test]
     fn rules_cases() {
         use mh_adapters::relatum::{Note, Rules};
-        let rules =
-            |rules: Vec<Note>, damaged: Vec<(String, String)>| Some(Ok(Rules { rules, damaged }));
+        let rules = |rules: Vec<Note>, damaged: Vec<(String, String)>| {
+            Some(Ok(Rules {
+                rules,
+                damaged,
+                ..Default::default()
+            }))
+        };
         assert!(rules_lines(None).is_none());
         assert!(rules_lines(rules(vec![], vec![])).is_none());
         let n = |i: usize| Note {
@@ -723,19 +792,43 @@ mod tests {
             rules_lines(Some(Err("x: bad".into()))).unwrap()[0].starts_with("- relatum: x: bad")
         );
         // Damaged notes are named after the good rules and never hide them.
-        let bad = |id: &str| (id.to_string(), "why".to_string());
-        let s = rules_lines(rules(vec![n(0)], vec![bad("a/x"), bad("b/y")])).unwrap();
+        let bad = |id: &str| (id.to_string(), "summary is missing".to_string());
+        let s = rules_lines(rules(vec![n(0)], vec![bad("x"), bad("y")])).unwrap();
         assert_eq!(s[1], "- net/r0 (decision): sum 0");
         assert_eq!(
             s[2],
-            "- DAMAGED, not rules until fixed (relatum_check says why): a/x, b/y"
+            "- 2 note files do not load, so they are not rules: 2 summary is missing (x, y). relatum_check says which."
         );
-        let many: Vec<_> = (0..7).map(|i| bad(&format!("d/{i}"))).collect();
+        assert!(s[3].starts_with("- Fix each note's header"), "{}", s[3]);
+        // Causes by class with counts, the folders that hold most, and what
+        // to do (report 3.4: 642 files with no header).
+        let mut many: Vec<_> = (0..6)
+            .map(|i| (format!("m6/runs/{i}"), relatum::NO_HEADER.to_string()))
+            .collect();
+        many.push(("m5/a".into(), "header line is not key: value: x y".into()));
         let s = rules_lines(rules(vec![], many)).unwrap();
+        assert_eq!(
+            s[1],
+            "- 7 note files do not load, so they are not rules: 6 no header, 1 header line is not key: value, most in m6/runs/ (6), m5/ (1). relatum_check says which."
+        );
         assert!(
-            s[1].ends_with("d/0, d/1, d/2, d/3, d/4 (+2 more)"),
+            s[2].starts_with("- 6 files have no header: if they are not notes, list their folders in .swarmnotes/.relatumignore"),
             "{}",
-            s[1]
+            s[2]
+        );
+        // A log is named with its newest heading, never as a rule.
+        let mut log = n(9);
+        log.id = "m6/fx/log".into();
+        log.kind = "log".into();
+        log.body = "pre\n## 2026-11-29 09:12Z One\n```\n## not a heading\n```\n## 2026-11-29 14:40Z Dropped GPU sort\nx\n".into();
+        let s = rules_lines(Some(Ok(Rules {
+            logs: vec![log],
+            ..Default::default()
+        })))
+        .unwrap();
+        assert_eq!(
+            s[1],
+            "- Logs (not rules; relatum_get last=2 reads the newest sections): m6/fx/log (last: 2026-11-29 14:40Z Dropped GPU sort)"
         );
     }
 

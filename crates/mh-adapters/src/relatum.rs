@@ -6,7 +6,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const DIR_NAME: &str = ".swarmnotes";
+/// Kinds that are rules. A `log` (Relatum 1.5) is not one.
 const RULE_KINDS: &[&str] = &["constraint", "convention", "decision"];
+/// The cause of a file that has no `---` header (often not a note at all).
+pub const NO_HEADER: &str = "no header";
+/// The ignore file at the store root (FORMAT.md 2).
+pub const IGNORE_FILE: &str = ".relatumignore";
+/// A folder holding an entry of this name is not notes (FORMAT.md 3).
+pub const MARKER: &str = ".not-notes";
 const STATUSES: &[&str] = &["active", "draft", "superseded"];
 const MAX_NOTE_BYTES: u64 = 1 << 20;
 
@@ -78,23 +85,18 @@ fn parse_note(id: &str, text: &str) -> Result<Note, String> {
         .replace('\r', "\n");
     let text = text.as_str();
     if !text.starts_with("---\n") {
-        return Err("no frontmatter".to_string());
+        return Err(NO_HEADER.to_string());
     }
-    let rel = text[4..]
-        .find("\n---\n")
-        .ok_or("frontmatter is not closed")?;
+    let rel = text[4..].find("\n---\n").ok_or("header is not closed")?;
     let block = &text[4..4 + rel];
     let mut fields: Vec<(String, String)> = Vec::new();
     for line in block.lines() {
         if line.trim().is_empty() || line.trim_start().starts_with('#') {
             continue;
         }
-        let (k, v) = line.split_once(':').ok_or_else(|| {
-            format!(
-                "frontmatter line is not key: value: {}",
-                clip(line.trim(), 40)
-            )
-        })?;
+        let (k, v) = line
+            .split_once(':')
+            .ok_or_else(|| format!("header line is not key: value: {}", clip(line.trim(), 40)))?;
         let (k, v) = (k.trim().to_string(), v.trim().to_string());
         match fields.iter_mut().find(|(fk, _)| *fk == k) {
             Some(slot) => slot.1 = v,
@@ -116,8 +118,10 @@ fn parse_note(id: &str, text: &str) -> Result<Note, String> {
     let kind = scalar("kind")
         .filter(|s| !s.is_empty())
         .ok_or("kind is missing")?;
-    let summary = scalar("summary")
-        .filter(|s| !s.is_empty())
+    // Relatum 1.5 (FORMAT.md 4): `title` stands in for a missing summary.
+    let usable = |k: &str| scalar(k).map(str::trim).filter(|s| !s.is_empty());
+    let summary = usable("summary")
+        .or_else(|| usable("title"))
         .ok_or("summary is missing")?;
     let status = match get("status") {
         None => "active",
@@ -219,18 +223,105 @@ pub fn read_note(store: &Path, id: &str) -> Result<Option<Note>, String> {
         .map_err(|e| format!("{id}: {e}"))
 }
 
-fn walk(
-    store: &Path,
-    dir: &Path,
-    prefix: &str,
-    out: &mut Vec<Note>,
-    damaged: &mut Vec<(String, String)>,
-) -> Result<(), String> {
+/// One `.relatumignore` pattern: its `/` segments, and whether it matches
+/// folders only (it ended in `/`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pattern {
+    pub segments: Vec<String>,
+    pub dirs_only: bool,
+}
+
+/// The patterns of the store's `.relatumignore` (FORMAT.md 2). A missing,
+/// unreadable or non-UTF-8 file is no patterns; bad lines are skipped.
+pub fn ignore_patterns(store: &Path) -> Vec<Pattern> {
+    let Ok(bytes) = fs::read(store.join(IGNORE_FILE)) else {
+        return Vec::new();
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
+        return Vec::new();
+    };
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    text.split(['\n', '\r'])
+        .filter_map(|line| {
+            let line = line.trim_matches([' ', '\t']);
+            if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
+                return None;
+            }
+            let line = line.replace('\\', "/");
+            let line = line.strip_prefix('/').unwrap_or(&line);
+            let (line, dirs_only) = match line.strip_suffix('/') {
+                Some(l) => (l, true),
+                None => (line, false),
+            };
+            let segments: Vec<String> = line.split('/').map(str::to_string).collect();
+            if line.is_empty()
+                || segments
+                    .iter()
+                    .any(|s| s.is_empty() || s == "." || s == "..")
+            {
+                return None;
+            }
+            Some(Pattern {
+                segments,
+                dirs_only,
+            })
+        })
+        .collect()
+}
+
+/// `*` matches any run within one segment; everything else is literal.
+fn segment_matches(pat: &str, name: &str) -> bool {
+    let (p, s) = (pat.as_bytes(), name.as_bytes());
+    let (mut pi, mut si, mut star, mut mark) = (0, 0, None, 0);
+    while si < s.len() {
+        if pi < p.len() && p[pi] == b'*' {
+            star = Some(pi);
+            mark = si;
+            pi += 1;
+        } else if pi < p.len() && p[pi] == s[si] {
+            pi += 1;
+            si += 1;
+        } else if let Some(st) = star {
+            pi = st + 1;
+            mark += 1;
+            si = mark;
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|c| *c == b'*')
+}
+
+/// Whether the store-relative path `segs` (a folder when `dir`) is excluded
+/// by one of `patterns`: anchored at the root, same number of segments.
+pub fn ignored(patterns: &[Pattern], segs: &[&str], dir: bool) -> bool {
+    patterns.iter().any(|p| {
+        (dir || !p.dirs_only)
+            && p.segments.len() == segs.len()
+            && p.segments
+                .iter()
+                .zip(segs)
+                .all(|(pat, name)| segment_matches(pat, name))
+    })
+}
+
+struct Walk<'a> {
+    store: &'a Path,
+    patterns: Vec<Pattern>,
+    scan: Scan,
+}
+
+fn walk(w: &mut Walk, dir: &Path, prefix: &str) -> Result<(), String> {
     let mut entries: Vec<_> = fs::read_dir(dir)
         .map_err(|e| format!("cannot read {}: {e}", dir.display()))?
         .filter_map(Result::ok)
         .collect();
     entries.sort_by_key(|e| e.file_name());
+    // FORMAT.md 3: a folder (not the store root) holding `.not-notes`.
+    if !prefix.is_empty() && entries.iter().any(|e| e.file_name() == MARKER) {
+        w.scan.excluded += 1;
+        return Ok(());
+    }
     for entry in entries {
         let name = entry.file_name().to_string_lossy().to_string();
         if name.starts_with('.') {
@@ -238,12 +329,22 @@ fn walk(
         }
         let Ok(ft) = entry.file_type() else { continue };
         let path = entry.path();
-        if ft.is_dir() {
+        let rel = format!("{prefix}{name}");
+        let segs: Vec<&str> = rel.split('/').collect();
+        let is_dir = path.is_dir();
+        if ignored(&w.patterns, &segs, is_dir) {
+            w.scan.excluded += 1;
+            continue;
+        }
+        if is_dir && (ft.is_dir() || ft.is_symlink()) {
             // A sub-folder that cannot be read (a Windows ACL, a folder held
             // open) is reported as damaged; the other notes still count.
-            let sub = format!("{prefix}{name}/");
-            if let Err(e) = walk(store, &path, &sub, out, damaged) {
-                damaged.push((sub, e));
+            let sub = format!("{rel}/");
+            if ft.is_symlink() {
+                continue;
+            }
+            if let Err(e) = walk(w, &path, &sub) {
+                w.scan.damaged.push((sub, e));
             }
         } else if let Some(stem) = name.strip_suffix(".md") {
             if ft.is_symlink() && !path.is_file() {
@@ -251,16 +352,38 @@ fn walk(
             }
             let id = format!("{prefix}{stem}");
             if !valid_id(&id) {
+                w.scan.bad_names.push(id);
                 continue;
             }
-            match read_file(store, &path).and_then(|text| parse_note(&id, &text)) {
-                Ok(note) => out.push(note),
+            match read_file(w.store, &path).and_then(|text| parse_note(&id, &text)) {
+                Ok(note) => w.scan.notes.push(note),
                 Err(e) if e.contains("leaves the store") => continue,
-                Err(e) => damaged.push((id, e)),
+                Err(e) => w.scan.damaged.push((id, e)),
             }
         }
     }
     Ok(())
+}
+
+/// The newest section heading of a log's body (FORMAT.md 5): the last line
+/// starting `## ` at column 0 outside a ``` or ~~~ fence.
+pub fn last_section(body: &str) -> Option<String> {
+    let mut fence: Option<&str> = None;
+    let mut last = None;
+    for line in body.lines() {
+        let open = ["```", "~~~"].into_iter().find(|f| line.starts_with(f));
+        match (fence, open) {
+            (Some(f), Some(o)) if f == o => fence = None,
+            (None, Some(o)) => fence = Some(o),
+            (None, None) => {
+                if let Some(h) = line.strip_prefix("## ") {
+                    last = Some(h.trim().to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    last
 }
 
 /// Every note in the store, sorted by id. A damaged note is an error naming
@@ -280,36 +403,109 @@ pub fn list(store: &Path) -> Result<Vec<Note>, String> {
 pub struct Scan {
     pub notes: Vec<Note>,
     pub damaged: Vec<(String, String)>,
+    /// `.md` files whose path is not a note id (Relatum skips them; its
+    /// lint calls them "invalid id").
+    pub bad_names: Vec<String>,
+    /// Folders and files left out by `.relatumignore` or `.not-notes`.
+    pub excluded: usize,
 }
 
 pub fn scan(store: &Path) -> Result<Scan, String> {
     if !store.is_dir() {
         return Err(format!("{} is not a directory", store.display()));
     }
-    let mut s = Scan::default();
-    walk(store, store, "", &mut s.notes, &mut s.damaged)?;
+    let mut w = Walk {
+        store,
+        patterns: ignore_patterns(store),
+        scan: Scan::default(),
+    };
+    walk(&mut w, store, "")?;
+    let mut s = w.scan;
     s.notes.sort_by(|a, b| a.id.cmp(&b.id));
     s.damaged.sort();
+    s.bad_names.sort();
     Ok(s)
 }
 
 /// The rules for the brief: active constraint, convention and decision
-/// notes (newest `updated` first, then id), and the damaged notes, which are
-/// not rules until fixed.
+/// notes (newest `updated` first, then id), the damaged notes, which are
+/// not rules until fixed, and the active logs (newest first), which are not
+/// rules either.
 #[derive(Debug, Default)]
 pub struct Rules {
     pub rules: Vec<Note>,
     pub damaged: Vec<(String, String)>,
+    pub bad_names: Vec<String>,
+    pub logs: Vec<Note>,
 }
 
 pub fn active_rules(store: &Path) -> Result<Rules, String> {
-    let Scan { notes, damaged } = scan(store)?;
+    let Scan {
+        notes,
+        damaged,
+        bad_names,
+        ..
+    } = scan(store)?;
+    let (mut logs, notes): (Vec<Note>, Vec<Note>) = notes
+        .into_iter()
+        .filter(|n| n.status == "active")
+        .partition(|n| n.kind == "log");
     let mut rules: Vec<Note> = notes
         .into_iter()
-        .filter(|n| n.status == "active" && RULE_KINDS.contains(&n.kind.as_str()))
+        .filter(|n| RULE_KINDS.contains(&n.kind.as_str()))
         .collect();
     rules.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
-    Ok(Rules { rules, damaged })
+    logs.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
+    Ok(Rules {
+        rules,
+        damaged,
+        bad_names,
+        logs,
+    })
+}
+
+/// Damaged notes by cause, most common first: (cause, count). The cause is
+/// the reason up to its first `:` detail.
+pub fn causes(damaged: &[(String, String)]) -> Vec<(String, usize)> {
+    let mut out: Vec<(String, usize)> = Vec::new();
+    for (_, why) in damaged {
+        let class = if why.starts_with("header line is not key: value") {
+            "header line is not key: value".to_string()
+        } else if why.starts_with("status \"") {
+            "status is not active, draft or superseded".to_string()
+        } else if why.starts_with("superseded_by \"") {
+            "superseded_by is not a note id".to_string()
+        } else if why.starts_with("status is ") && why.contains("superseded_by is set") {
+            "superseded_by is set on a note that is not superseded".to_string()
+        } else {
+            why.split(": ").next().unwrap_or(why).to_string()
+        };
+        match out.iter_mut().find(|(c, _)| *c == class) {
+            Some(slot) => slot.1 += 1,
+            None => out.push((class, 1)),
+        }
+    }
+    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
+/// The folders (first two levels) holding the most of `ids`: (folder, count).
+pub fn top_folders(ids: &[&str], n: usize) -> Vec<(String, usize)> {
+    let mut out: Vec<(String, usize)> = Vec::new();
+    for id in ids {
+        let parts: Vec<&str> = id.trim_end_matches('/').split('/').collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        let folder = format!("{}/", parts[..parts.len().min(3) - 1].join("/"));
+        match out.iter_mut().find(|(f, _)| *f == folder) {
+            Some(slot) => slot.1 += 1,
+            None => out.push((folder, 1)),
+        }
+    }
+    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    out.truncate(n);
+    out
 }
 
 #[cfg(test)]
@@ -502,6 +698,63 @@ mod tests {
                 "{id}"
             );
         }
+    }
+
+    /// FORMAT.md (Relatum 1.5.0) rules 2 to 5, with its own examples.
+    #[test]
+    fn ignore_file_marker_title_and_logs_follow_relatum_1_5() {
+        let (_p, store) = fixture();
+        fs::write(
+            store.join(IGNORE_FILE),
+            "\u{feff}# working files, not notes\r\nm6/leverage-*/\nm5/lead/reviews/\nscratch\ndrafts/*.md\n!keep\n/a//b\n",
+        )
+        .unwrap();
+        let junk = "no header at all\n";
+        for id in [
+            "m6/leverage-a/run",
+            "scratch/x",
+            "drafts/a",
+            "m5/lead/reviews/r1",
+            "marked/sub/deep",
+        ] {
+            put(&store, id, junk);
+        }
+        fs::write(store.join("marked/.not-notes"), "").unwrap();
+        fs::write(store.join(MARKER), "").unwrap(); // ignored at the root
+        put(&store, "m6/leverage", junk); // a file: folder-only pattern
+        put(&store, "m6/scratch/x", junk); // anchored: not excluded
+        put(&store, "drafts/sub/a", junk); // two segments only
+        put(&store, "Bad Name", junk);
+        put(
+            &store,
+            "fx/decisions",
+            "---\nkind: decision\ntitle: Effects use a fixed timestep.\npaths: [crates/fx]\nupdated: 2026-11-28\n---\n\nBody.\n",
+        );
+        put(
+            &store,
+            "fx/log",
+            "---\nkind: log\nsummary: Effects lane.\nupdated: 2026-11-29\n---\n\n## 2026-11-29 09:12Z First\n",
+        );
+        let s = scan(&store).unwrap();
+        let damaged: Vec<&str> = s.damaged.iter().map(|(i, _)| i.as_str()).collect();
+        assert_eq!(damaged, ["drafts/sub/a", "m6/leverage", "m6/scratch/x"]);
+        assert_eq!(s.excluded, 5);
+        assert_eq!(s.bad_names, ["Bad Name"]);
+        assert_eq!(
+            ignore_patterns(&store).len(),
+            4,
+            "comments, `!` and `a//b` are not patterns"
+        );
+        let r = active_rules(&store).unwrap();
+        let d = r.rules.iter().find(|n| n.id == "fx/decisions").unwrap();
+        assert_eq!(d.summary, "Effects use a fixed timestep.");
+        assert!(r.rules.iter().all(|n| n.kind != "log"));
+        assert_eq!(r.logs.len(), 1);
+        assert_eq!(
+            last_section(&r.logs[0].body).as_deref(),
+            Some("2026-11-29 09:12Z First")
+        );
+        assert_eq!(causes(&r.damaged), [("no header".to_string(), 3)]);
     }
 
     #[test]

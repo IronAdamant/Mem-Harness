@@ -86,6 +86,20 @@ pub fn ready_lines(cfg: &Config, list: &[Readiness]) -> Vec<String> {
             Some(true) if r.state == "ready" => ready.push(r.backend.clone()),
             // C1 ruling: the first write makes the store; nothing to do.
             Some(true) if r.state == "missing" => first_write.push(r.backend.clone()),
+            // Never built, and the first call builds it (Chisel 0.26): not a fault.
+            Some(false) if r.state == "missing" => said.push(format!(
+                "- {}: builds on first use{}{}",
+                r.backend,
+                if r.summary.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", r.summary)
+                },
+                r.fix
+                    .as_ref()
+                    .map(|f| format!("; to build it now: {f}"))
+                    .unwrap_or_default()
+            )),
             None if r.summary.starts_with("unknown: upgrade ") => {
                 let since = cfg
                     .backends
@@ -216,6 +230,7 @@ mod tests {
                 "unknown: upgrade trammel to 4.6.0 or later",
             ),
             r("chisel", Some(true), "stale", "12 files behind"),
+            r("probatio", Some(false), "missing", "never analysed"),
         ];
         let lines = ready_lines(&cfg, &list);
         assert_eq!(
@@ -227,8 +242,12 @@ mod tests {
             "- stele: not ready (empty): 0 documents indexed; fix: stele_index"
         );
         assert_eq!(lines[2], "- chisel: ready (stale): 12 files behind");
-        assert!(lines[3].starts_with("- Too old to report readiness (upgrade to): trammel 4.6.0."));
-        assert_eq!(lines.len(), 4);
+        assert_eq!(
+            lines[3],
+            "- probatio: builds on first use (never analysed); to build it now: probatio_index"
+        );
+        assert!(lines[4].starts_with("- Too old to report readiness (upgrade to): trammel 4.6.0."));
+        assert_eq!(lines.len(), 5);
         assert_eq!(
             made_on_first_write(&list),
             ["wikifier", "hub", "libellus", "chisel"]
