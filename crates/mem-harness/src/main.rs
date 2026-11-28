@@ -19,7 +19,9 @@ Usage:
   mem-harness brief [--agent NAME]      print the merged compaction brief
   mem-harness init                      create the Relatum, Libellus and Adsertio stores here if missing
   mem-harness ownership                 print who owns each feature and what is hidden where
-  mem-harness doctor                    check config, project, every backend's binary and where stores live
+  mem-harness doctor                    check config, project, every backend's binary, readiness, annotations
+                                        and where stores live
+  mem-harness read-only-tools [--json]  print the allow-list line of read-only tools for an agent definition
   mem-harness env [--powershell]        print the store variables, to run the tools by hand with the same stores
   mem-harness projects                  list the projects with stores kept by the harness
   mem-harness projects move OLD NEW     carry a renamed or moved project's stores to its new path
@@ -46,6 +48,7 @@ fn main() -> ExitCode {
         "ownership" => no_args(rest).and_then(|_| cmd_ownership()),
         "init" => no_args(rest).and_then(|_| cmd_init()),
         "doctor" => return cmd_doctor(rest),
+        "read-only-tools" => cmd_read_only(rest),
         "install" => no_args(rest).and_then(|_| cmd_install()),
         "env" => cmd_env(rest),
         "projects" => cmd_projects(rest),
@@ -127,6 +130,7 @@ fn natives(root: &Path, cfg: &Config) -> Vec<mh_proxy::NativeTool> {
                 ),
             ),
             ("inputSchema", schema(vec![("agent", string_prop("Agent name; default main. Sub-agents pass their own."))], &[])),
+            ("annotations", Value::obj(vec![("readOnlyHint", Value::Bool(true))])),
         ]),
         run: Arc::new(move |args: Value| {
             let agent = args.get("agent").and_then(Value::as_str).unwrap_or(&brief_cfg.main_agent).to_string();
@@ -144,7 +148,7 @@ fn natives(root: &Path, cfg: &Config) -> Vec<mh_proxy::NativeTool> {
             (
                 "description",
                 Value::str(
-                    "Create the Relatum, Libellus and Adsertio stores in this project if missing (one call; existing stores are never touched). Call when a note, board or claim tool says its store is missing.",
+                    "Create every missing note, board and claim store (Relatum, Libellus, Adsertio) in this project at once; existing stores are never touched. Current tools make their store on first write, so call this only when an older one refuses a write because its store is missing.",
                 ),
             ),
             ("inputSchema", schema(vec![], &[])),
@@ -193,7 +197,21 @@ fn cmd_init() -> Result<(), String> {
 /// recorded, and the store folder names are kept out of git. Problems
 /// here are reported, never fatal.
 fn prepare(root: &Path, cfg: &Config) {
-    mh_hooks::set_child_env(cfg.storage_env(root));
+    // Every command: the store variables and MEM_HARNESS=1; a tool's own
+    // CLI also its MEM_HARNESS_TOOL_PREFIX (contract C3).
+    let mut common = cfg.storage_env(root);
+    common.push(("MEM_HARNESS".to_string(), "1".to_string()));
+    mh_hooks::set_child_env(common);
+    mh_hooks::set_program_env(
+        cfg.backends
+            .iter()
+            .filter_map(|b| {
+                let cli = b.ready.as_ref()?.command.first()?;
+                let stem = Path::new(cli).file_stem()?.to_string_lossy().to_lowercase();
+                Some((stem, cfg.harness_env(&b.name)))
+            })
+            .collect(),
+    );
     let mut kinds: Vec<mh_core::storage::Kind> = Vec::new();
     for st in cfg.backends.iter().filter_map(|b| b.storage.as_ref()) {
         if !kinds.contains(&st.kind) {
@@ -237,7 +255,11 @@ fn cmd_hook(rest: &[String]) -> ExitCode {
     // A hook never stops the session, even if something panics.
     let ran = std::panic::catch_unwind(|| {
         load().and_then(|(root, cfg)| {
-            prepare(&root, &cfg);
+            // PostToolUse runs after every tool call and starts no command:
+            // it skips the environment and the project's bookkeeping.
+            if event != "post-tool" {
+                prepare(&root, &cfg);
+            }
             mh_hooks::run_hook(&cfg, &root, event, &stdin)
         })
     })
@@ -383,11 +405,36 @@ fn cmd_doctor(rest: &[String]) -> ExitCode {
             }
         }
     }
+    // Readiness, not liveness: can each backend answer for this project?
+    prepare(&root, &cfg);
+    for r in mh_hooks::ready::check(&cfg, &root) {
+        let tag = if r.ready == Some(true) {
+            "ok  "
+        } else {
+            "warn"
+        };
+        println!("{tag} ready     {}", r.line());
+        if let Some(line) = spend_feed_warning(&r) {
+            println!("{line}");
+        }
+    }
+    // Annotations: the read-only subset needs them (contract C4).
+    let lists = list_backends(&cfg, &root);
+    let ro = read_only_of(&cfg, &root, &lists);
+    for (name, why) in &ro.unknown {
+        println!("warn annotate   {name}: {why}");
+    }
+    for (name, res) in &lists {
+        if let Err(e) = res {
+            ok = false;
+            println!("FAIL server    {name}: {e}");
+        }
+    }
     // Store folders left in the project by tools before the harness kept
     // them elsewhere (the opt-in memory stores are meant to be here).
     for name in &cfg.git_exclude {
         let name = name.trim_end_matches('/');
-        let wanted = cfg.stores.iter().any(|st| st.dir == name);
+        let wanted = cfg.stores.iter().any(|st| st.dir == name) || NOT_OLD_STORES.contains(&name);
         if !wanted && root.join(name).exists() {
             println!(
                 "warn old store {} is no longer used (its store is kept outside the project now); delete it when you no longer need it",
@@ -400,6 +447,116 @@ fn cmd_doctor(rest: &[String]) -> ExitCode {
     } else {
         ExitCode::FAILURE
     }
+}
+
+/// Folders in `git_exclude` that are meant to be in the project: the
+/// scratch folder the brief names, Probatio's own run output, and
+/// Wikifier's map, which has no `storage` setting and is still kept in the
+/// project (telling the user to delete it would delete the live map).
+const NOT_OLD_STORES: &[&str] = &[".swarmwork", ".probatio", ".wikifier_staging"];
+
+/// Libellus feeds spend from 1.5.0 (`spend --stdin`); an older one is
+/// skipped by the stop hooks, said once here.
+const SPEND_SINCE: (u64, u64, u64) = (1, 5, 0);
+
+fn spend_feed_warning(r: &mh_hooks::ready::Readiness) -> Option<String> {
+    if r.backend != "libellus" {
+        return None;
+    }
+    let v = mh_hooks::ready::parse_version(r.version.as_deref()?)?;
+    (v < SPEND_SINCE).then(|| {
+        format!(
+            "warn spend     libellus {}.{}.{} has no `spend --stdin`: token use is not fed to its ledger until it is 1.5.0 or later",
+            v.0, v.1, v.2
+        )
+    })
+}
+
+/// Start every backend as the MCP server would (same command, store and
+/// environment), list its tools, and stop it. All at once.
+fn list_backends(cfg: &Config, root: &Path) -> Vec<(String, Result<Vec<Value>, String>)> {
+    let sink: mh_backend::EventSink = Arc::new(|_: &str, _: mh_backend::BackendEvent| {});
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = cfg
+            .backends
+            .iter()
+            .map(|spec| {
+                let sink = sink.clone();
+                scope.spawn(move || {
+                    let (spec, env) = cfg.launch(spec, root);
+                    let b = mh_backend::build(&spec, env, root, sink)?;
+                    let tools = b.list_tools().map_err(|e| e.to_string());
+                    b.shutdown();
+                    tools
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .zip(&cfg.backends)
+            .map(|(h, b)| {
+                let res = h
+                    .join()
+                    .unwrap_or_else(|_| Err("listing its tools panicked".to_string()));
+                (b.name.clone(), res)
+            })
+            .collect()
+    })
+}
+
+fn read_only_of(
+    cfg: &Config,
+    root: &Path,
+    lists: &[(String, Result<Vec<Value>, String>)],
+) -> mh_proxy::ReadOnly {
+    let pairs: Vec<(&str, &[Value])> = lists
+        .iter()
+        .map(|(n, r)| (n.as_str(), r.as_deref().unwrap_or(&[])))
+        .collect();
+    mh_proxy::read_only(cfg, &natives(root, cfg), &pairs)
+}
+
+fn cmd_read_only(rest: &[String]) -> Result<(), String> {
+    let json = match rest {
+        [] => false,
+        [f] if f == "--json" => true,
+        _ => return Err("read-only-tools takes only --json".into()),
+    };
+    let (root, cfg) = load()?;
+    prepare(&root, &cfg);
+    let lists = list_backends(&cfg, &root);
+    let ro = read_only_of(&cfg, &root, &lists);
+    if json {
+        let mut v = Value::obj(vec![
+            ("read_only_tools", ro.to_value()),
+            ("allow_list", Value::str(ro.allow_line())),
+        ]);
+        let failed: Vec<Value> = lists
+            .iter()
+            .filter_map(|(n, r)| r.as_ref().err().map(|e| Value::str(format!("{n}: {e}"))))
+            .collect();
+        if !failed.is_empty() {
+            v.set("not_listed", Value::Array(failed));
+        }
+        println!("{}", v.to_json());
+        return Ok(());
+    }
+    println!("{}", ro.allow_line());
+    println!("# Paste the line above into an agent definition (.claude/agents/<name>.md) for a reviewer.");
+    for (name, res) in &lists {
+        let count = ro
+            .by_backend
+            .iter()
+            .find(|(b, _)| b == name)
+            .map(|(_, v)| v.len())
+            .unwrap_or(0);
+        match (res, ro.unknown.iter().find(|(b, _)| b == name)) {
+            (Err(e), _) => println!("# {name}: not listed: {e}"),
+            (_, Some((_, why))) => println!("# {name}: {why}"),
+            _ => println!("# {name}: {count} read-only tools"),
+        }
+    }
+    Ok(())
 }
 
 fn cmd_env(rest: &[String]) -> Result<(), String> {
@@ -477,6 +634,7 @@ const HOOKS: &[(&str, Option<&str>, &str)] = &[
         "session-start",
     ),
     ("UserPromptSubmit", None, "prompt-submit"),
+    ("PostToolUse", None, "post-tool"),
     ("SubagentStart", None, "subagent-start"),
     ("PreCompact", None, "pre-compact"),
     ("PostCompact", None, "post-compact"),
@@ -555,6 +713,45 @@ fn ps_quote(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doctor_names_an_old_libellus_once_and_keeps_scratch_folders() {
+        let r = |backend: &str, v: Option<&str>| mh_hooks::ready::Readiness {
+            backend: backend.into(),
+            cli: backend.into(),
+            ready: None,
+            state: "unknown".into(),
+            summary: String::new(),
+            fix: None,
+            version: v.map(str::to_string),
+        };
+        assert!(spend_feed_warning(&r("libellus", Some("1.4.1")))
+            .unwrap()
+            .contains("spend --stdin"));
+        assert!(spend_feed_warning(&r("libellus", Some("1.5.0"))).is_none());
+        assert!(spend_feed_warning(&r("libellus", None)).is_none());
+        assert!(spend_feed_warning(&r("adsertio", Some("1.0.0"))).is_none());
+        let cfg = Config::builtin();
+        for dir in NOT_OLD_STORES {
+            assert!(cfg.git_exclude.iter().any(|g| g == dir), "{dir}");
+        }
+        // Wikifier builds its map in the project on first use, so doctor
+        // must not call that folder an old store.
+        assert!(NOT_OLD_STORES.contains(&".wikifier_staging"));
+        assert!(cfg.backend("wikifier").is_some_and(|b| b.storage.is_none()));
+    }
+
+    #[test]
+    fn hooks_install_wires_every_event() {
+        let events: Vec<&str> = HOOKS.iter().map(|(_, _, e)| *e).collect();
+        for e in mh_hooks::hook::EVENTS
+            .split([',', ' '])
+            .filter(|w| !w.is_empty() && *w != "or")
+        {
+            assert!(events.contains(&e), "{e} is not wired by install");
+        }
+        assert!(HOOKS.iter().any(|(k, _, _)| *k == "PostToolUse"));
+    }
 
     #[test]
     fn quoting_survives_quotes_and_spaces() {

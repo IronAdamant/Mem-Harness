@@ -41,7 +41,7 @@
     { "tool": "adsertio", "dir": ".adsertio", "env": "ADSERTIO_DIR", "init": ["adsertio", "init"],
       "save_hint": "adsertio_claim for a result" }
   ],
-  "git_exclude": [".stele-context", ".chisel", ".trammel", ".coordinationhub", ".wikifier_staging", ".swarmnotes", ".libellus", ".adsertio"],
+  "git_exclude": [".stele-context", ".chisel", ".trammel", ".coordinationhub", ".wikifier_staging", ".swarmnotes", ".libellus", ".adsertio", ".probatio", ".swarmwork"],
   "brief_sections": [
     { "name": "libellus_brief", "parse": "libellus", "command": "libellus", "args": ["brief", "--agent", "{agent}"], "weight": 50 },
     { "name": "relatum_ls", "parse": "relatum-rules", "weight": 20 },
@@ -54,6 +54,7 @@
       "name": "stele",
       "kind": "stdio-mcp",
       "storage": { "kind": "cache", "env": "STELE_CONTEXT_STORAGE_DIR" },
+      "ready": { "command": ["stele-context", "ready", "--json"], "since": "2.6.0" },
       "command": "stele-context",
       "args": ["serve-mcp"],
       "env": { "STELE_MCP_MODE": "lite" },
@@ -65,6 +66,7 @@
     {
       "name": "wikifier",
       "kind": "stdio-mcp",
+      "ready": { "command": ["wikifier", "ready", "--json"], "since": "5.7.0" },
       "command": "wikifier",
       "args": ["mcp"],
       "env": {},
@@ -80,6 +82,7 @@
       "name": "chisel",
       "kind": "stdio-mcp",
       "storage": { "kind": "data", "env": "CHISEL_STORAGE_DIR" },
+      "ready": { "command": ["chisel", "ready", "--json"], "since": "0.26.0" },
       "command": "chisel",
       "args": ["serve-mcp"],
       "env": {},
@@ -92,6 +95,7 @@
       "name": "trammel",
       "kind": "stdio-mcp",
       "storage": { "kind": "data", "env": "TRAMMEL_DB_PATH" },
+      "ready": { "command": ["trammel", "ready", "--json"], "since": "4.6.0" },
       "command": "trammel",
       "args": ["mcp"],
       "env": {},
@@ -103,6 +107,7 @@
     {
       "name": "probatio",
       "kind": "stdio-mcp",
+      "ready": { "command": ["probatio", "ready", "--json"], "since": "0.10.0" },
       "command": "probatio",
       "args": ["mcp"],
       "env": {},
@@ -117,6 +122,7 @@
       "name": "hub",
       "kind": "stdio-mcp",
       "storage": { "kind": "data", "arg": "--storage-dir" },
+      "ready": { "command": ["coordinationhub", "ready", "--json"], "since": "1.4.0" },
       "command": "coordinationhub",
       "args": ["serve-mcp"],
       "env": {},
@@ -130,6 +136,7 @@
     {
       "name": "relatum",
       "kind": "stdio-mcp",
+      "ready": { "command": ["relatum", "ready", "--json"], "since": "1.5.0" },
       "command": "relatum-mcp",
       "args": [],
       "env": {},
@@ -141,6 +148,7 @@
     {
       "name": "libellus",
       "kind": "stdio-mcp",
+      "ready": { "command": ["libellus", "ready", "--json"], "since": "1.5.0" },
       "command": "libellus-mcp",
       "args": [],
       "env": {},
@@ -152,6 +160,7 @@
     {
       "name": "adsertio",
       "kind": "stdio-mcp",
+      "ready": { "command": ["adsertio", "ready", "--json"], "since": "1.6.0" },
       "command": "adsertio-mcp",
       "args": [],
       "env": {},
@@ -232,17 +241,123 @@
     }
   ],
   "routes": [
-    { "question": "where is a symbol defined, who uses it, is it dead", "tool": "stele_find_references" },
-    { "question": "what breaks if a symbol changes", "tool": "stele_impact_radius" },
-    { "question": "which files import this file", "tool": "wikifier_get_dependents" },
-    { "question": "why was this file changed", "tool": "wikifier_why_file" },
-    { "question": "which tests to run after an edit", "tool": "chisel_diff_impact" },
-    { "question": "which files change together in git", "tool": "chisel_coupling" },
-    { "question": "are the changed lines actually tested", "tool": "probatio_mutate_diff" },
-    { "question": "plan a change across several files", "tool": "trammel_start_plan" },
-    { "question": "a rule or convention every agent must follow", "tool": "relatum_new" },
-    { "question": "a private question, decision or dead end", "tool": "libellus_note" },
-    { "question": "state a result you want checked later", "tool": "adsertio_claim" },
-    { "question": "who holds a file, or message another agent", "tool": "hub_who" }
-  ]
+    { "question": "where is X defined, who uses X, is X dead", "tool": "stele_find_references", "also": ["stele_find_definition"],
+      "phrases": ["find the definition of a function", "who calls this", "callers of", "unused code", "dead code", "before opening a file to find something"] },
+    { "question": "what else breaks if I change this symbol", "tool": "stele_impact_radius",
+      "phrases": ["impact of changing a type or signature", "blast radius", "what does this change reach"] },
+    { "question": "who breaks if I change this file", "tool": "wikifier_get_dependents", "also": ["wikifier_get_dependencies"],
+      "phrases": ["which files import this file", "dependents of a file", "importers", "shared type"] },
+    { "question": "why was this file changed", "tool": "wikifier_why_file", "also": ["wikifier_record_change"],
+      "phrases": ["history of a file", "record why these files changed", "merge conflict", "change journal"] },
+    { "question": "which tests do I need to run for what I just changed", "tool": "chisel_diff_impact", "also": ["chisel_suggest_tests"],
+      "phrases": ["which tests should I run", "tests to run after an edit", "tests reached by this diff", "before running tests", "test list for a brief"] },
+    { "question": "which files change together in git", "tool": "chisel_coupling", "also": ["chisel_churn"],
+      "phrases": ["hot files", "files every lane appends to", "co-change", "files that conflict at every merge"] },
+    { "question": "seeded faults: would a test fail if this line were wrong", "tool": "probatio_mutate_diff",
+      "phrases": ["seed faults", "seeded fault", "tests that cannot fail", "a test that cannot fail", "mutation testing", "changed lines no test holds", "untested lines", "are the changed lines actually tested"] },
+    { "question": "does a test hold this fix", "tool": "probatio_mutate_patch",
+      "phrases": ["a test that fails before the mend", "fails before the fix", "prove the fix is tested", "the fix undone"] },
+    { "question": "check the commit before a push or merge, keep the receipt", "tool": "trammel_verify_step",
+      "phrases": ["verify a commit in a clean checkout", "gate before merge", "run the suite on this commit", "before a push"] },
+    { "question": "plan a change across several files", "tool": "trammel_start_plan", "also": ["trammel_decompose"],
+      "phrases": ["slice the work", "multi-file change", "dependency order"] },
+    { "question": "take nothing on its word: state a result so it can be checked", "tool": "adsertio_claim", "also": ["adsertio_view"],
+      "phrases": ["make a claim", "record a result", "check the builder's claims", "a prediction before the test", "receipt", "hand-back claims", "state a result you want checked later"] },
+    { "question": "a rule or convention every agent must follow", "tool": "relatum_new", "also": ["relatum_get"],
+      "phrases": ["a decision every agent needs", "shared note", "convention", "constraint"] },
+    { "question": "a private question, decision or dead end", "tool": "libellus_note",
+      "phrases": ["remember this", "note to self", "dead end", "open question"] },
+    { "question": "what is waiting, running, blocked on what", "tool": "libellus_board",
+      "phrases": ["task board", "queue of lanes", "todo list", "what is blocked", "work queue"] },
+    { "question": "hand back so it survives a restart", "tool": "hub_hand_back", "also": ["hub_get_hand_backs"],
+      "phrases": ["durable hand-back", "handoff", "hand over", "final report lost"] },
+    { "question": "which agent has gone quiet", "tool": "hub_list_agents", "also": ["hub_heartbeat"],
+      "phrases": ["silent agent", "stuck agent", "is the agent alive", "no call for minutes"] },
+    { "question": "who holds a file, or message another agent", "tool": "hub_who", "also": ["hub_send_message"],
+      "phrases": ["file lock", "lock a file", "send a message", "several agents in one working tree"] }
+  ],
+  "templates": {
+    "plan_tokens": 300000,
+    "handback_tokens": 350000,
+    "roles": {},
+    "texts": {
+      "general": [
+        "Answers before you open files: {stele_find_references} (where is X, who uses it), {wikifier_get_dependents} (who breaks if this file changes), {chisel_diff_impact} (which tests to run). Not sure which tool: harness_ask.",
+        "Context: plan to end by {plan_tokens} tokens; hand back at {handback_tokens} tokens. The harness tells you when you pass each."
+      ],
+      "builder": [
+        "You are a BUILDER in <worktree>. Tools that save you time, and when:",
+        "- Before opening a file to find something: {stele_find_definition} / {stele_find_references} <symbol>",
+        "- Before changing a shared type or signature: {wikifier_get_dependents} <file>, {stele_impact_radius} <symbol>",
+        "- After an edit, before running tests: {chisel_diff_impact} (worktree_root=<worktree>); run those tests",
+        "- After a fix: {probatio_mutate_patch} (the fix undone): a test must fail",
+        "- Before you hand back: {probatio_mutate_diff} estimate:true, then with a 10-minute budget",
+        "- A result someone should check: {adsertio_claim} with the run's receipt",
+        "- A fact another agent needs: {relatum_new}; rules to follow: {relatum_get} <ids>",
+        "- Long work: start it once and wait for it; never poll.",
+        "Pass worktree_root on every code-tool call. If a tool says \"not ready\", do what it says once.",
+        "Context: plan to end by {plan_tokens} tokens; hand back at {handback_tokens} tokens, whatever state you are in. The harness tells you when you pass each."
+      ],
+      "reviewer": [
+        "You are a REVIEWER. Change no code. In order:",
+        "- Check the builder's claims first: {adsertio_view} tag=<lane> compact=true; unverified or refuted is a finding.",
+        "- Changed lines no test holds: {probatio_mutate_diff} with a budget in minutes; each survivor is a finding.",
+        "- What the change reaches: {stele_impact_radius}, {wikifier_get_dependents}; read those callers, not the whole crate.",
+        "- Where is X, who uses X: {stele_find_references}",
+        "- Rules to judge against: {relatum_get} <ids>",
+        "Write findings to your report file as you confirm them.",
+        "Context: plan to end by {plan_tokens} tokens; hand back at {handback_tokens} tokens. The harness tells you when you pass each."
+      ],
+      "finisher": [
+        "You are a FINISHER: run and record, change nothing.",
+        "- Which tests to run: {chisel_diff_impact}; run all of them.",
+        "- Record each result: {chisel_record_result}; a test seen failing even once: {chisel_issue}",
+        "- State each result so it can be checked: {adsertio_claim} with the run's receipt",
+        "- A gate on a commit: {trammel_verify_step} in a clean copy",
+        "Report commands, exit codes and passed/failed from the summary files, not from memory.",
+        "Context: plan to end by {plan_tokens} tokens; hand back at {handback_tokens} tokens. The harness tells you when you pass each."
+      ],
+      "checker": [
+        "You are a CHECKER: judge, fail closed. Change nothing.",
+        "- Judge only what you were given; when you cannot tell, the verdict is fail.",
+        "- Claims you were pointed at: {adsertio_view} tag=<lane> compact=true",
+        "- Rules to judge against: {relatum_get} <ids>",
+        "First line: pass | fail. Then one line per reason.",
+        "Context: plan to end by {plan_tokens} tokens; hand back at {handback_tokens} tokens. The harness tells you when you pass each."
+      ],
+      "handback": [
+        "Lane <name>, <worktree>, head <commit>, git status: clean | <n> files uncommitted (why)",
+        "Done:      <item> - <commit> - <test that fails without it>            (one line each)",
+        "Claims:    {adsertio_claim} tag=<lane>: \"suite <cmd> passed on <commit>\" with the run's receipt",
+        "Tests run: <cmd> -> exit <n>, <passed>/<failed>      (from the summary file, not from memory)",
+        "Untested:  {probatio_mutate_diff} on this diff: <N> changed lines, <M> not held: <file:line> ...",
+        "Reaches:   {chisel_diff_impact}: <k> tests reached; all run? yes | no (which not)",
+        "Not done:  <item> - why",
+        "Doubts:    <one line each>",
+        "For the lead: <decisions only the lead or owner can make>",
+        "Handoff:   <path to the note, or {hub_hand_back} with the summary>"
+      ],
+      "review": [
+        "Review <branch> <base>..<head> against <earlier review file>. Only the answer and what it added.",
+        "1. Check the builder's claims ({adsertio_view} tag=<lane> compact=true): any unverified or refuted is a finding.",
+        "2. Changed lines no test holds ({probatio_mutate_diff}, 15-minute budget): each is a finding.",
+        "3. What the change reaches ({stele_impact_radius}, {wikifier_get_dependents} on changed shared types): read those callers, not the whole crate.",
+        "4. Then attack: <three to six specific questions for this lane>.",
+        "Write findings to <report file> as you confirm them.",
+        "Verdict: merge | do not merge, and what must change."
+      ],
+      "lead": [
+        "Moment -> call (why)",
+        "Session start, after compaction -> harness_brief; harness_status (rules, board, claims, readiness)",
+        "Before starting a lane -> {libellus_board} (add it) (the queue survives the session)",
+        "Before starting a lane -> {relatum_ls} for its scope (the lane starts from notes, not memory)",
+        "Before sending a brief -> harness_lint_brief (what the brief makes the agent read)",
+        "A decision made -> {relatum_new} (later briefs cite the id instead of pasting it)",
+        "A lane hands back -> {adsertio_view} tag=<lane>; read the Untested line; {hub_get_hand_backs}",
+        "Before a merge -> {chisel_diff_impact} since the working line; {wikifier_check_changes}",
+        "After a merge -> {stele_index} the changed files; {chisel_update}; {wikifier_record_change}",
+        "Before a gate or a push -> {trammel_verify_step} on the commit (a clean copy passes, with a receipt)"
+      ]
+    }
+  }
 }

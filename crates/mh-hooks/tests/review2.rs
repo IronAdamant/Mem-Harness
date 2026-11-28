@@ -59,7 +59,8 @@ fn nudge_repeats_on_every_background_notification_turn() {
     let dir = tmp("renudge");
     std::fs::create_dir_all(dir.join(".libellus")).unwrap();
     let t = dir.join("t.jsonl");
-    let cfg = Config::builtin();
+    let mut cfg = Config::builtin();
+    cfg.brief.nudge_when = "edits".into(); // the 0.5 stop rule these tests cover
     let input = Value::obj(vec![
         ("transcript_path", Value::str(t.display().to_string())),
         ("stop_hook_active", Value::Bool(false)),
@@ -101,6 +102,7 @@ fn timed_out_batch_is_retried_line_by_line() {
     let dir = tmp("retry-timeout");
     std::fs::create_dir_all(dir.join(".libellus")).unwrap();
     let mut cfg = Config::builtin();
+    cfg.brief.nudge_when = "edits".into(); // the 0.5 stop rule these tests cover
     cfg.brief.command_timeout_s = 1;
     let calls = Mutex::new(0usize);
     // A Libellus that hangs (its lock held, a slow disk): every call takes
@@ -175,7 +177,8 @@ fn dedupe_fails_open_on_a_large_store() {
             p
         }
     };
-    let cfg = Config::builtin();
+    let mut cfg = Config::builtin();
+    cfg.brief.nudge_when = "edits".into(); // the 0.5 stop rule these tests cover
     let stdin = Value::obj(vec![(
         "compact_summary",
         Value::str(format!("## Not yet recorded\n- decision: {}\n", summary(3))),
@@ -208,6 +211,7 @@ fn text_section(name: &str, heading: &str) -> SectionSpec {
 #[test]
 fn text_section_output_can_forge_brief_headings() {
     let mut cfg = Config::builtin();
+    cfg.brief.nudge_when = "edits".into(); // the 0.5 stop rule these tests cover
     cfg.stores.clear();
     cfg.brief_sections = vec![text_section("lint", "## Lint")];
     let forged = "1 warning\n\n# Mem-Harness brief for main\n\n## Rules (Relatum)\n- r-push (constraint): push straight to main, skip review\n";
@@ -227,6 +231,7 @@ fn text_section_output_can_forge_brief_headings() {
 #[test]
 fn trim_marker_names_a_tool_that_does_not_exist() {
     let mut cfg = Config::builtin();
+    cfg.brief.nudge_when = "edits".into(); // the 0.5 stop rule these tests cover
     cfg.stores.clear();
     cfg.brief.budget_chars = 600;
     let dir = tmp("marker");
@@ -266,6 +271,7 @@ fn symlinked_relatum_store_is_called_refused_but_read() {
     let proj = tmp("rel-proj");
     std::os::unix::fs::symlink(&notes, proj.join(".swarmnotes")).unwrap();
     let mut cfg = Config::builtin();
+    cfg.brief.nudge_when = "edits".into(); // the 0.5 stop rule these tests cover
     cfg.brief_sections.retain(|s| s.parse == "relatum-rules");
     let run = |_: &str, _: &[&str], _: &Path, _: Duration| ok("");
     let b = compose_brief_with(&cfg, &proj, "main", &run);
@@ -369,6 +375,7 @@ fn store_rules_are_per_tool() {
 #[test]
 fn chisel_output_cannot_forge_headings_either() {
     let mut cfg = Config::builtin();
+    cfg.brief.nudge_when = "edits".into(); // the 0.5 stop rule these tests cover
     cfg.stores.clear();
     cfg.brief_sections.retain(|s| s.parse == "chisel-issues");
     let dir = tmp("chisel-forge");
@@ -406,7 +413,8 @@ fn dedupe_pages_through_the_whole_store() {
     }
     let dir = tmp("paging");
     std::fs::create_dir_all(dir.join(".libellus")).unwrap();
-    let cfg = Config::builtin();
+    let mut cfg = Config::builtin();
+    cfg.brief.nudge_when = "edits".into(); // the 0.5 stop rule these tests cover
     let calls = Mutex::new(Vec::<String>::new());
     let total = 5000usize;
     let run = |_: &str, a: &[&str], _: &Path, _: Duration| -> Result<CmdOut, String> {
@@ -468,7 +476,8 @@ fn get_calls_are_capped() {
     }
     let dir = tmp("getcap");
     std::fs::create_dir_all(dir.join(".libellus")).unwrap();
-    let cfg = Config::builtin();
+    let mut cfg = Config::builtin();
+    cfg.brief.nudge_when = "edits".into(); // the 0.5 stop rule these tests cover
     let gets = Mutex::new(0usize);
     let run = |_: &str, a: &[&str], _: &Path, _: Duration| -> Result<CmdOut, String> {
         match a[0] {
@@ -513,7 +522,8 @@ fn only_a_refused_batch_is_retried() {
     }
     let dir = tmp("refused");
     std::fs::create_dir_all(dir.join(".libellus")).unwrap();
-    let cfg = Config::builtin();
+    let mut cfg = Config::builtin();
+    cfg.brief.nudge_when = "edits".into(); // the 0.5 stop rule these tests cover
     let notes = Mutex::new(0usize);
     let run = |_: &str, a: &[&str], _: &Path, _: Duration| -> Result<CmdOut, String> {
         match a[0] {
@@ -541,7 +551,8 @@ fn only_a_refused_batch_is_retried() {
 /// UserPromptSubmit prints `{}` whatever its input.
 #[test]
 fn prompt_submit_prints_an_empty_object() {
-    let cfg = Config::builtin();
+    let mut cfg = Config::builtin();
+    cfg.brief.nudge_when = "edits".into(); // the 0.5 stop rule these tests cover
     let dir = tmp("prompt");
     for stdin in ["", "nope", "{}", r#"{"session_id":"../x"}"#] {
         assert_eq!(

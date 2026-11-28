@@ -27,10 +27,13 @@ memories that survive compaction.
 | `mh-core` | `Config` (harness.json: backends, ownership table, routes), `identity`, `project` (root, `find_command`) |
 | `mh-backend` | `Backend` trait + `stdio::StdioBackend` (spawns one suite tool's MCP server) |
 | `mh-adapters` | native readers of tool stores; `relatum` notes and the `relatum:` evidence pointer |
-| `mh-hooks` | Claude Code hook handling and the merged compaction brief |
-| `mh-proxy` | the MCP server Claude Code talks to; fronts every backend plus native tools |
+| `mh-hooks` | Claude Code hook handling, the merged compaction brief, `ready` (readiness checks) |
+| `mh-proxy` | the MCP server Claude Code talks to; fronts every backend plus native tools; uses `mh-hooks` for readiness and store lookups |
 | `mh-sys` | the only OS calls: `signal_group`, `signal`, `become_subreaper` (Linux), `descendants` |
-| `mem-harness` | the binary: `mcp`, `hook`, `brief`, `init`, `ownership`, `doctor`, `install`, `print-config` |
+| `mem-harness` | the binary: `mcp`, `hook`, `brief`, `init`, `ownership`, `doctor`, `read-only-tools`, `install`, `print-config` |
+
+`mh-core` also holds `inbox` (finished-job records) and `usage` (calls per
+session): the proxy writes both, the hooks read them.
 
 ## Ownership (decided 2026-11-26)
 
@@ -52,6 +55,17 @@ prefix (`relatum_get` stays `relatum_get`; hub `acquire_lock` becomes
 `hub_acquire_lock`). See `Config::exposed_name`. Native harness tools are
 `harness_*`.
 
+Every server (`Config::launch`) and every command the harness runs
+(`Config::command_env`, applied by `mh_hooks::set_child_env` and
+`set_program_env`) gets `MEM_HARNESS=1` and `MEM_HARNESS_TOOL_PREFIX`, the
+text before a tool's own name in its exposed name (`Config::tool_prefix`:
+`<backend>_`, or empty when `strip_prefix` is `<backend>_`). A
+`strip_prefix` of another shape has no such prefix, and the variable is not
+set. A command is matched to its backend by the program of the backend's
+`ready` command. Every server also gets every backend's store variable, so
+Adsertio reads `trammel:` and `chisel:` evidence from the stores the harness
+keeps outside the project.
+
 Agent identity: `main` for the main session; sub-agents
 `identity::subagent_name(agent_type, agent_id)` (the Libellus 1.4 scheme), used
 for every tool.
@@ -61,7 +75,8 @@ for every tool.
 `Config::load` reads three layers. The user's own file
 (`$MEM_HARNESS_CONFIG`, which must be absolute, else
 `~/.mem-harness/harness.json`, else the built-in one) is the only layer that
-may name commands, hide tools or write text the model reads. The project's
+may name commands, hide tools or write text the model reads (`routes`,
+`templates` and `server_name` included). The project's
 `.mem-harness/harness.json` is an overlay limited to `PROJECT_KEYS`
 (`profile`, `brief`, `main_agent`), because Claude Code may open any
 repository. `$MEM_HARNESS_PROFILE` is applied last.
@@ -112,6 +127,83 @@ an arm in `mh_backend::build`. Its own settings are read from
 `BackendSpec::raw`, so `BackendSpec` does not change. HTTPS would need a TLS
 dependency, which the zero-dependency rule excludes; use a stdio bridge.
 
+## Readiness (contract C1)
+
+`mh_hooks::ready::check(cfg, root)` runs every backend's `ready.command`
+at once, each under `ready.timeout_s`, in the project, with the
+environment `Config::launch` gives its server and its store flag when the
+store is passed as one. Before that it runs `<cli> --version`; a version
+older than `ready.since` is `unknown` without sending `ready` (an older
+tool may take the word for something else: Trammel 4.5.1 runs it as a plan
+goal). One JSON line with a boolean `ready` is the answer; anything else
+is `unknown: upgrade <tool> to <since> or later`, with the tool's own
+first line of output. Summaries and fixes are clipped to 200 bytes with
+control characters dropped. `harness_status` (each call), `mem-harness
+doctor` and the brief use it.
+
+## Read-only subset (contract C4)
+
+`Catalog::read_only` lists the exposed tools marked
+`annotations.readOnlyHint: true`, by backend (`harness` for the native
+ones). A backend that lists tools but marks none (true or false) is
+`unknown: upgrade ...`. `ReadOnly::allow_line` is `tools: Read, Glob,
+Grep, mcp__<server_name>__<tool>, ...`: single names, since the permission
+system refuses the server wildcard in an agent definition.
+
+## Jobs and the inbox (contract C6)
+
+After a backend reply reaches the client, the proxy reads its payload
+(`structuredContent`, else the first text item that is a JSON object).
+A top-level `job_id` whose `status` is absent, `queued`, `running`,
+`pending` or `started` is watched: a thread calls the backend's own
+`job_status` with `{job_id, waitSeconds: 600}` (`Options::job_wait_s`)
+until the status is `completed`, `failed`, `cancelled` or `not_found`
+(older words such as `done` and `error` are mapped). An answer that comes
+back at once is not repeated sooner than `Options::job_poll`. A
+`job_status` that refuses `waitSeconds` is asked without it; after three
+unreadable answers, or `Options::job_max` (6 h), the record says
+`unknown`. When the job ends, `mh_core::inbox::write` puts one record in
+`<data>/<project id>/_harness/inbox/<backend>-<job id>-<hash>.json`:
+`backend`, `job_id`, `tool`, `status`, `failed`, `summary`, `status_tool`,
+`started_at`, `ended_at`. `failed` is true for `failed`, `not_found` and
+`lost`; `inbox::read` puts those first.
+
+- The agent's own `job_status` seeing the end, or its `cancel_job`, marks
+  the job collected: no record is written, and one already written is
+  removed.
+- A backend's exit (`BackendEvent::Exited`) or a failed status call
+  (`Unavailable`) records its open jobs as `lost`.
+- At shutdown the watchers are cancelled and every open job is recorded
+  as `lost` (its server is stopped with the session).
+- A call the client cancelled is not watched (its reply is not sent).
+
+## Usage counts
+
+Every answered `tools/call` is counted under its backend (`harness` for the
+native tools): calls, errors (`isError` or a JSON-RPC error) and calls per
+exposed tool. `mh_core::usage::save` writes `_harness/usage/<start
+ms>-<pid>.json` at start, at most every `Options::usage_every` (60 s) while
+calls come in, and with `ended: true` at shutdown; the newest 20 are kept.
+`usage::previous` is the newest ended session. MCP does not say which
+agent made a call, so the counts are per session.
+
+## Native tools
+
+`harness_status`, `harness_ask`, `harness_lint_brief` and (when
+`templates.texts` has any) `harness_template` are built into the proxy
+(`server::builtin_defs`); `harness_brief` and `harness_init` come from the
+binary as `NativeTool`s. `harness_ask` scores each route's `question` and
+`phrases` by shared words (lower case, stop words dropped, `-ing`, `-ed`,
+`-es`, `-s` stripped from longer words; a phrase found whole scores more)
+and returns up to three of the matching routes' tools that are in the
+catalog, with their schemas. `harness_template` fills `{tool}` with the
+exposed name when it is in the catalog and drops the line otherwise.
+`harness_lint_brief` takes path-like tokens (a `/` or `\`, or `name.ext`),
+with `:12`, `:12-40` or `#L12-L40` ranges, that are files under the project
+(folders are listed, not counted), and estimates tokens as bytes / 4.
+When a store tool (a `stores` entry's `tool`) answers `isError` and its
+store is absent, the answer gains a line naming `harness_init`.
+
 ## Contracts between crates
 
 ```rust
@@ -130,8 +222,23 @@ pub fn build(spec: &BackendSpec, env: Vec<(String, String)>, project: &Path, sin
 pub struct NativeTool { pub def: Value, pub run: Arc<dyn Fn(Value) -> Result<Value, String> + Send + Sync> }
 pub fn serve<R: BufRead, W: Write + Send + 'static>(cfg: Config, project: PathBuf, natives: Vec<NativeTool>, input: R, output: W) -> Result<(), String>;
 pub fn serve_with<R, W>(cfg: Config, natives: Vec<NativeTool>, make_backends: impl FnOnce(EventSink) -> Vec<Arc<dyn Backend>>, input: R, output: W) -> Result<(), String>;
-#[non_exhaustive] pub struct Options { pub retry_timer: bool }  // Default: true
+#[non_exhaustive] pub struct Options {
+    pub retry_timer: bool,          // true
+    pub project: Option<PathBuf>,   // readiness, lint_brief, store hints; serve sets it
+    pub data_dir: Option<PathBuf>,  // inbox and usage; serve sets inbox::harness_dir
+    pub job_wait_s: u64, pub job_poll: Duration, pub job_max: Duration, pub usage_every: Duration,
+}
 pub fn serve_with_options<R, W>(/* serve_with's arguments */, opts: Options) -> Result<(), String>;
+pub fn read_only(cfg: &Config, natives: &[NativeTool], backends: &[(&str, &[Value])]) -> ReadOnly;
+
+// mh-hooks::ready
+pub struct Readiness { pub backend: String, pub cli: String, pub ready: Option<bool>, pub state: String, pub summary: String, pub fix: Option<String>, pub version: Option<String> }
+pub fn check(cfg: &Config, root: &Path) -> Vec<Readiness>;   // config order; .line() for one line
+
+// mh-core::inbox / usage
+pub fn harness_dir(root: &Path) -> Option<PathBuf>;  // <data>/<project id>/_harness
+pub fn inbox::dir(harness: &Path) -> PathBuf; pub fn inbox::take(dir: &Path) -> Vec<Record>; // Record::line()
+pub fn usage::dir(harness: &Path) -> PathBuf; pub fn usage::previous(dir: &Path) -> Option<Session>; // Session::line()
 
 // mh-adapters::relatum
 pub struct Note { pub id: String, pub kind: String, pub summary: String, pub status: String, pub superseded_by: Option<String>, pub tags: Vec<String>, pub author: Option<String>, pub updated: Option<String>, pub body: String }
@@ -152,12 +259,69 @@ model knows. Each event does what a hook can do (`mh_hooks::memory`):
 
 | Event | `mem-harness hook` | Does |
 |---|---|---|
-| SessionStart (startup, resume, clear, compact) | `session-start` | injects the brief |
-| UserPromptSubmit | `prompt-submit` | records the working tree's snapshot as the main agent's baseline; prints `{}` and never fails |
-| SubagentStart | `subagent-start` | injects the sub-agent's name and its brief; records the sub-agent's baseline snapshot |
+| SessionStart (startup, resume, clear, compact) | `session-start` | injects the brief, with a fresh readiness check (saved to `_harness/ready.json`), the jobs that ended and last session's calls |
+| UserPromptSubmit | `prompt-submit` | records the working tree's snapshot as the main agent's baseline; prints the jobs that ended, else `{}`; never fails |
+| PostToolUse | `post-tool` | the main agent: jobs that ended; every agent: the context figures, once each; `{}` otherwise; no command, no `prepare` |
+| SubagentStart | `subagent-start` | injects the sub-agent's name, its role card and its brief (saved readiness); records the sub-agent's baseline snapshot |
 | PreCompact | `pre-compact` | prints instructions for the summary: end with `## Not yet recorded`, one `- <kind>: ...` line per unsaved decision, dead end, question or result |
 | PostCompact | `post-compact` | saves those lines as Libellus notes for `main`, tagged `from-compact` (`brief.save_unrecorded_on_compact`) |
-| Stop, SubagentStop | `stop`, `subagent-stop` | when the turn edited files and called no save tool, blocks once and asks the agent to save, naming only the save tools whose store exists; `stop_hook_active` lets it stop the second time (`brief.nudge_on_stop`) |
+| Stop, SubagentStop | `stop`, `subagent-stop` | feeds new requests to `libellus spend --stdin`; asks once to save after a turn that changed configuration or rules or stated a decision (or any edit, `nudge_when: edits`); asks a builder for its Claims and Untested lines; the main Stop also delivers ended jobs; `stop_hook_active` lets it stop the second time (`brief.nudge_on_stop`) |
+
+Hook outside reach goes through `hook::Deps` (commands, readiness, the
+harness folder, the state folder, the spend feed), so tests never touch
+`~/.mem-harness` or run a real tool.
+
+**Readiness in the brief** (`mh_hooks::start`). Ready backends share one
+`ready:` line; ready with a missing store is "store made by the first
+write"; not ready with state `missing` is "builds on first use" (Chisel
+0.26: its first call analyses); other states get `Readiness::line()`;
+tools older than `ready.since` share one line. A store whose backend is
+ready is left out of "call harness_init".
+
+**Jobs** reach the main agent only: an inbox record does not say which
+agent started the job, and a sub-agent blocked on its call gets the result
+itself (C6). `inbox::take` returns only the records whose file this
+process removed, so two hooks reading at once never both print one.
+
+**Context figures** (`mh_hooks::context`). The session record has one
+line per content block of a reply, each repeating `requestId`,
+`message.model` and `message.usage`. Context = `input_tokens +
+cache_read_input_tokens + cache_creation_input_tokens` of the latest
+request (what the model was sent; output is not counted). The hook reads
+the last 256 KB (4 MB if no reply is there) of the agent's own record
+(`agent_transcript_path`, else `<transcript without .jsonl>/subagents/agent-<agent_id>.jsonl`).
+The highest figure told is kept in `<temp>/mem-harness/<session>-<agent>.ctx`.
+
+**Spend** (`mh_hooks::spend`, contract C10). A byte cursor per session
+and agent (`.spend` beside it) marks how far the record was fed; only
+complete lines are read, at most 16 MB. Requests are deduplicated by
+`requestId` (the last line wins) and sent as `{agent, task: "session",
+model, tokens_in, tokens_out, cache_read, cache_write, context, key, at}`
+(`at` cut to seconds). The cursor moves on when Libellus answered, and
+stays when it could not run. Nothing is fed without a `.libellus` store.
+
+**Role cards.** `Templates::role_for(agent_type)`: `templates.roles`
+(any case), then `config::ROLE_WORDS` in the type (review, audit ->
+reviewer; skeptic, check, judge -> checker; finish, runner -> finisher;
+build, implement, coder -> builder), else `general`. `Templates::fill`
+leaves out a line naming a tool whose backend is not configured or whose
+own name is disabled (the hook has no catalog; a group switch-off is not
+seen there).
+
+**The stop check's "rules" mode.** Edited files are the edit tools'
+`file_path` / `notebook_path`, made relative to the project and matched
+with `config::path_matches` (`*` matches any run, `/` included; `dir/*`
+also matches `dir`). Edits made through a shell are not seen by name, so
+they count only through a decision word. "States a decision" is a whole-
+word, any-case match of one of `brief.decision_words` in
+`last_assistant_message` (else the record's last assistant text). A
+builder (by `role_for`) whose final message has no line starting
+`Claims:` or `Untested:` is asked for them, naming only tools that are on.
+
+**Protected files** (`brief.protected`) may come from the project file:
+the entries are path patterns (`config::valid_path_pattern`: letters,
+digits, `._-/*@+`, relative, no `..`), shown in back-quotes, so a project
+cannot put prose into the brief through them.
 
 The brief's sections are `brief_sections` in the config, run concurrently
 and kept in order; `parse` picks the reader (`text` puts the command's

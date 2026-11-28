@@ -565,6 +565,10 @@ pub struct Turn {
     pub shell: bool,
     /// A save tool (`brief.save_tools`) ran.
     pub saved: bool,
+    /// Files the edit tools named (`file_path`, `notebook_path`), as given.
+    pub paths: Vec<String>,
+    /// The text of the turn's last assistant message.
+    pub last_text: String,
 }
 
 /// Tools that run shell commands, which can change files the transcript
@@ -690,15 +694,33 @@ pub fn last_turn(jsonl: &str, brief: &BriefConfig) -> Turn {
                 }
             }
             Some("assistant") => {
+                let mut text = String::new();
                 for item in content.as_array().map(Vec::as_slice).unwrap_or(&[]) {
-                    if item.get("type").and_then(Value::as_str) != Some("tool_use") {
-                        continue;
+                    match item.get("type").and_then(Value::as_str) {
+                        Some("text") => {
+                            text.push_str(item.get("text").and_then(Value::as_str).unwrap_or(""));
+                            continue;
+                        }
+                        Some("tool_use") => {}
+                        _ => continue,
                     }
                     let name = item.get("name").and_then(Value::as_str).unwrap_or("");
                     let base = name.rsplit("__").next().unwrap_or(name);
-                    turn.edited |= brief.edit_tools.iter().any(|t| t == name);
+                    let edit = brief.edit_tools.iter().any(|t| t == name);
+                    turn.edited |= edit;
                     turn.shell |= SHELL_TOOLS.contains(&name);
                     turn.saved |= brief.save_tools.iter().any(|t| t == base);
+                    if edit {
+                        let input = item.get("input");
+                        for k in ["file_path", "notebook_path", "path"] {
+                            if let Some(p) = input.and_then(|i| i.get(k)).and_then(Value::as_str) {
+                                turn.paths.push(p.to_string());
+                            }
+                        }
+                    }
+                }
+                if !text.trim().is_empty() {
+                    turn.last_text = text;
                 }
             }
             _ => {}
@@ -732,6 +754,107 @@ fn read_tail(path: &Path) -> Result<String, String> {
 /// `save_hint` of each store in `present` (store tool names), in config
 /// order. `None` when none of them has a hint.
 pub fn nudge_text(stores: &[mh_core::StoreSpec], agent: &str, present: &[&str]) -> Option<String> {
+    nudge_reason(stores, agent, present, "this turn changed files")
+}
+
+/// A path an edit tool named, relative to `project` with `/` (as given
+/// when it is not under the project).
+pub fn relative_path(project: &Path, p: &str) -> String {
+    let path = Path::new(p);
+    let canon = project.canonicalize().ok();
+    let rel = path
+        .strip_prefix(project)
+        .ok()
+        .or_else(|| path.strip_prefix(canon.as_deref()?).ok())
+        .map(|r| r.to_string_lossy().into_owned());
+    let rel = rel.unwrap_or_else(|| {
+        // Windows paths differ in case and separators: compare as text.
+        let (a, b) = (
+            p.replace('\\', "/"),
+            project.to_string_lossy().replace('\\', "/"),
+        );
+        let b = b.trim_end_matches('/');
+        if cfg!(windows)
+            && a.to_lowercase()
+                .starts_with(&format!("{}/", b.to_lowercase()))
+        {
+            a[b.len() + 1..].to_string()
+        } else {
+            a
+        }
+    });
+    rel.replace('\\', "/")
+}
+
+/// The turn's edited files that match `brief.nudge_paths` (configuration,
+/// rules, agent definitions), relative to the project.
+pub fn rule_files(cfg: &Config, project: &Path, turn: &Turn) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for p in &turn.paths {
+        let rel = relative_path(project, p);
+        if cfg
+            .brief
+            .nudge_paths
+            .iter()
+            .any(|pat| mh_core::config::path_matches(pat, &rel))
+            && !out.contains(&rel)
+        {
+            out.push(rel);
+        }
+    }
+    out
+}
+
+/// The first of `words` (lower case words or phrases) found in `text` as
+/// whole words, ignoring case: how "the message states a decision" is
+/// judged. Plain and cheap on purpose; the list is `brief.decision_words`.
+pub fn decision_word<'a>(text: &str, words: &'a [String]) -> Option<&'a str> {
+    let lower = text.to_lowercase();
+    let boundary = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
+    words.iter().map(String::as_str).find(|w| {
+        !w.is_empty()
+            && lower.match_indices(w).any(|(i, _)| {
+                boundary(lower[..i].chars().next_back())
+                    && boundary(lower[i + w.len()..].chars().next())
+            })
+    })
+}
+
+/// Whether a hand-back already has a `Claims:` or an `Untested:` line.
+pub fn has_handback_lines(text: &str) -> bool {
+    text.lines().any(|l| {
+        let t = l.trim_start_matches(|c: char| c.is_whitespace() || c == '-' || c == '*');
+        let t = t.to_lowercase();
+        t.starts_with("claims:") || t.starts_with("untested:")
+    })
+}
+
+/// The request to a builder whose hand-back has neither line, naming only
+/// tools that are on. `None` when neither tool is.
+pub fn handback_ask(cfg: &Config) -> Option<String> {
+    let mut asks = Vec::new();
+    if crate::start::tool_on(cfg, "adsertio_claim") {
+        asks.push("`Claims: <ids>` (adsertio_claim each result, with its receipt)");
+    }
+    if crate::start::tool_on(cfg, "probatio_mutate_diff") {
+        asks.push("`Untested: <N> changed lines, <M> not held: <file:line> ...` (probatio_mutate_diff on your diff)");
+    }
+    if asks.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Mem-Harness: your hand-back has no Claims or Untested line. Add {} to it, then hand back.",
+        asks.join(" and ")
+    ))
+}
+
+/// The save request with `why` (what the turn did) at its start.
+pub fn nudge_reason(
+    stores: &[mh_core::StoreSpec],
+    agent: &str,
+    present: &[&str],
+    why: &str,
+) -> Option<String> {
     let uses: Vec<String> = stores
         .iter()
         .filter(|st| present.contains(&st.tool.as_str()) && !st.save_hint.trim().is_empty())
@@ -741,7 +864,7 @@ pub fn nudge_text(stores: &[mh_core::StoreSpec], agent: &str, present: &[&str]) 
         return None;
     }
     Some(format!(
-        "Mem-Harness: this turn changed files but saved nothing to memory, so it will be lost at the next compact. \
+        "Mem-Harness: {why} but saved nothing to memory, so it will be lost at the next compact. \
 If the turn settled a decision, rule, convention or dead end, or produced a result worth checking later, save it now: \
 {}. If nothing is worth keeping, finish without another tool call.",
         uses.join(", ")
@@ -824,25 +947,64 @@ pub fn stop_with(
         }
         _ => turn.edited,
     };
-    if !turn.started || !edited || turn.saved {
+    if !turn.started {
         return allow;
     }
-    let agent = if subagent {
-        let (kind, id) = (field("agent_type"), field("agent_id"));
-        if kind.is_empty() && id.is_empty() {
-            cfg.main_agent.clone()
-        } else {
-            subagent_name(&kind, &id)
-        }
+    let (kind, id) = (field("agent_type"), field("agent_id"));
+    let agent = if subagent && !(kind.is_empty() && id.is_empty()) {
+        subagent_name(&kind, &id)
     } else {
         cfg.main_agent.clone()
     };
-    let Some(reason) = nudge_text(&cfg.stores, &agent, &present) else {
-        return allow;
+    // The host passes the final message; older hosts do not, and the
+    // record's last assistant text stands in.
+    let last = Some(field("last_assistant_message"))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| turn.last_text.clone());
+    let mut parts = Vec::new();
+    // `rules` (the default): turns that changed configuration, rules or
+    // agent definitions, or whose last message states a decision. Plain
+    // code edits stay quiet. `edits`: any turn that changed files.
+    let why = if cfg.brief.nudge_when == "edits" {
+        edited.then(|| "this turn changed files".to_string())
+    } else {
+        let files = if edited {
+            rule_files(cfg, project, &turn)
+        } else {
+            Vec::new()
+        };
+        match (
+            files.first(),
+            decision_word(&last, &cfg.brief.decision_words),
+        ) {
+            (Some(f), _) => Some(format!(
+                "this turn changed {f}{} (configuration, rules or agent definitions)",
+                if files.len() > 1 {
+                    format!(" and {} more", files.len() - 1)
+                } else {
+                    String::new()
+                }
+            )),
+            (None, Some(w)) => Some(format!(
+                "this turn's last message states a decision (\"{w}\")"
+            )),
+            (None, None) => None,
+        }
     };
+    if let (Some(why), false) = (why, turn.saved) {
+        parts.extend(nudge_reason(&cfg.stores, &agent, &present, &why));
+    }
+    // A builder's hand-back (report 10.2): claims and the untested lines.
+    let builder = cfg.templates.role_for(&kind) == Some("builder");
+    if subagent && cfg.brief.ask_handback && builder && edited && !has_handback_lines(&last) {
+        parts.extend(handback_ask(cfg));
+    }
+    if parts.is_empty() {
+        return allow;
+    }
     Ok(Value::obj(vec![
         ("decision", Value::str("block")),
-        ("reason", Value::str(reason)),
+        ("reason", Value::str(parts.join("\n\n"))),
     ])
     .to_json())
 }
@@ -1170,7 +1332,8 @@ mod tests {
             return;
         }
         let dir = temp("stop-stores");
-        let cfg = Config::builtin();
+        let mut cfg = Config::builtin();
+        cfg.brief.nudge_when = "edits".into(); // the 0.5 rule, kept as a setting
         let t = dir.join("t.jsonl");
         std::fs::write(&t, lines(&[PROMPT, EDIT, RESULT])).unwrap();
         std::fs::create_dir_all(dir.join(".swarmnotes")).unwrap();
@@ -1240,12 +1403,126 @@ mod tests {
     const SAVE: &str = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"2","name":"mcp__mem-harness__libellus_note","input":{}}]}}"#;
     const META: &str = r#"{"type":"user","isMeta":true,"message":{"content":"<reminder>"}}"#;
 
+    fn edit_of(path: &str) -> String {
+        format!(
+            r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"9","name":"Edit","input":{{"file_path":{path:?}}}}}]}}}}"#
+        )
+    }
+
+    fn says(text: &str) -> String {
+        format!(
+            r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":{text:?}}}]}}}}"#
+        )
+    }
+
+    /// Report 3.9: quiet for plain code edits; asks after a change to
+    /// configuration, rules or agent definitions, or a stated decision;
+    /// a builder's hand-back without claims or untested lines is asked once.
+    #[test]
+    fn stop_asks_about_rules_and_decisions_not_plain_code() {
+        if std::env::var_os("SWARMNOTES_DIR").is_some() {
+            return;
+        }
+        let dir = temp("stop-rules");
+        std::fs::create_dir_all(dir.join(".swarmnotes")).unwrap();
+        let cfg = Config::builtin();
+        let t = dir.join("t.jsonl");
+        let run = |turn: &[String], extra: &[(&str, &str)], subagent: bool| {
+            let mut all = vec![PROMPT.to_string()];
+            all.extend(turn.iter().cloned());
+            std::fs::write(&t, all.join("\n") + "\n").unwrap();
+            let mut v = Value::obj(vec![(
+                "transcript_path",
+                Value::str(t.display().to_string()),
+            )]);
+            for (k, x) in extra {
+                v.set(k, Value::str(*x));
+            }
+            let out = stop(&cfg, &dir, &v.to_json(), subagent).unwrap();
+            mh_json::parse(&out)
+                .unwrap()
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
+        let code = dir.join("src").join("lib.rs").display().to_string();
+        assert_eq!(run(&[edit_of(&code), says("Done.")], &[], false), None);
+        let agent_def = dir
+            .join(".claude")
+            .join("agents")
+            .join("lane.md")
+            .display()
+            .to_string();
+        let r = run(&[edit_of(&agent_def)], &[], false).unwrap();
+        assert!(
+            r.contains("this turn changed .claude/agents/lane.md (configuration"),
+            "{r}"
+        );
+        let r = run(
+            &[says("We decided to keep the cache per worktree.")],
+            &[],
+            false,
+        )
+        .unwrap();
+        assert!(r.contains("states a decision (\"decided\")"), "{r}");
+        assert!(run(&[says("Undecided so far.")], &[], false).is_none());
+        let r = run(
+            &[],
+            &[("last_assistant_message", "From now on, use the fixed step.")],
+            false,
+        );
+        assert!(r.unwrap().contains("\"from now on\""));
+        let mut old = cfg.clone();
+        old.brief.nudge_when = "edits".into();
+        let mut all = vec![PROMPT.to_string(), edit_of(&code)];
+        all.push(says("Done."));
+        std::fs::write(&t, all.join("\n") + "\n").unwrap();
+        let input = Value::obj(vec![(
+            "transcript_path",
+            Value::str(t.display().to_string()),
+        )])
+        .to_json();
+        assert!(stop(&old, &dir, &input, false)
+            .unwrap()
+            .contains("this turn changed files"));
+
+        // SubagentStop: a builder that edited code and handed back without
+        // the two lines is asked once for them; a reviewer is not.
+        let builder = [
+            ("agent_type", "mesh-builder"),
+            ("agent_id", "a1"),
+            ("agent_transcript_path", ""),
+        ];
+        let builder: Vec<(&str, &str)> = builder
+            .iter()
+            .copied()
+            .filter(|(_, v)| !v.is_empty())
+            .collect();
+        let r = run(&[edit_of(&code), says("Done: all of it.")], &builder, true).unwrap();
+        assert!(
+            r.contains("no Claims or Untested line")
+                && r.contains("adsertio_claim")
+                && r.contains("probatio_mutate_diff"),
+            "{r}"
+        );
+        assert!(
+            !r.contains("saved nothing"),
+            "plain code edits are not asked about: {r}"
+        );
+        let done = says("Done.\nClaims: c1, c2\nUntested: 0 of 40 lines");
+        assert!(run(&[edit_of(&code), done], &builder, true).is_none());
+        let reviewer = [("agent_type", "lane-reviewer"), ("agent_id", "a2")];
+        assert!(run(&[edit_of(&code), says("Findings.")], &reviewer, true).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn turn(edited: bool, saved: bool) -> Turn {
         Turn {
             started: true,
             edited,
             shell: false,
             saved,
+            ..Turn::default()
         }
     }
 
@@ -1274,7 +1551,8 @@ mod tests {
     #[test]
     fn stop_blocks_once_and_only_when_needed() {
         let dir = temp("stop");
-        let cfg = Config::builtin();
+        let mut cfg = Config::builtin();
+        cfg.brief.nudge_when = "edits".into(); // the 0.5 rule, kept as a setting
         let t = dir.join("t.jsonl");
         std::fs::write(&t, lines(&[PROMPT, EDIT, RESULT])).unwrap();
         let input = |active: bool| {

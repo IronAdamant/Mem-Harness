@@ -1,0 +1,250 @@
+//! Jobs a backend answered early (contract C6): how to see one in a
+//! reply, and the table of jobs the proxy is waiting on. The waiting
+//! itself (one thread per job, calling the backend's `job_status`) is in
+//! `server.rs`; a finished job becomes an `mh_core::inbox` record.
+
+use mh_backend::CancelToken;
+use mh_json::Value;
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+/// The JSON a tool result carries: `structuredContent` when it is an
+/// object, else the first text item that parses as a JSON object.
+pub fn payload(result: &Value) -> Option<Value> {
+    if let Some(sc) = result
+        .get("structuredContent")
+        .filter(|v| v.as_object().is_some())
+    {
+        return Some(sc.clone());
+    }
+    result
+        .get("content")?
+        .as_array()?
+        .iter()
+        .filter(|c| c.get("type").and_then(Value::as_str) == Some("text"))
+        .find_map(|c| {
+            let v = mh_json::parse(c.get("text")?.as_str()?.trim()).ok()?;
+            v.as_object().is_some().then_some(v)
+        })
+}
+
+/// A `job_id` value as text (a string, or a number as written).
+pub fn id_text(v: &Value) -> Option<String> {
+    match v {
+        Value::Str(s) if !s.is_empty() => Some(s.clone()),
+        Value::Num(n) => Some(n.clone()),
+        _ => None,
+    }
+}
+
+/// The job a payload names at its top level, with its status (lower case).
+pub fn job_of(p: &Value) -> Option<(String, Option<String>)> {
+    let id = id_text(p.get("job_id")?)?;
+    let status = p
+        .get("status")
+        .and_then(Value::as_str)
+        .map(|s| s.to_ascii_lowercase());
+    Some((id, status))
+}
+
+/// A status that means the job has ended, in the contract's words
+/// (older tools' `done`, `error`, ... mapped).
+pub fn ended(status: &str) -> Option<&'static str> {
+    match status {
+        "completed" | "complete" | "done" | "finished" | "succeeded" | "success" => {
+            Some("completed")
+        }
+        "failed" | "error" | "errored" => Some("failed"),
+        "cancelled" | "canceled" => Some("cancelled"),
+        "not_found" => Some("not_found"),
+        _ => None,
+    }
+}
+
+/// A status that means the job is still going.
+pub fn running(status: Option<&str>) -> bool {
+    matches!(
+        status,
+        None | Some("queued" | "running" | "pending" | "started")
+    )
+}
+
+/// One line from a job answer: `summary`, else `message` or `error`,
+/// control characters dropped, at most 300 bytes.
+pub fn summary_of(p: &Value) -> String {
+    let text = ["summary", "message", "error"]
+        .iter()
+        .find_map(|k| {
+            p.get(k)
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or("");
+    clip(text, 300)
+}
+
+pub fn clip(text: &str, max: usize) -> String {
+    let flat: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let flat = flat.trim();
+    if flat.len() <= max {
+        return flat.to_string();
+    }
+    let mut cut = max;
+    while !flat.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}...", &flat[..cut])
+}
+
+/// A watched job.
+pub struct Entry {
+    pub tool: String,
+    pub started_at: String,
+    pub token: CancelToken,
+    /// The agent read the end itself (its own `job_status`), or cancelled it.
+    pub collected: bool,
+    /// A record was written, or the watch ended quietly.
+    pub finished: bool,
+}
+
+/// Jobs by (backend index, job id).
+#[derive(Default)]
+pub struct Table {
+    pub map: Mutex<HashMap<(usize, String), Entry>>,
+}
+
+impl Table {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(usize, String), Entry>> {
+        self.map.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Start watching; false when the job is already watched.
+    pub fn add(
+        &self,
+        backend: usize,
+        id: &str,
+        tool: &str,
+        started_at: String,
+    ) -> Option<CancelToken> {
+        let mut map = self.lock();
+        let key = (backend, id.to_string());
+        if map.contains_key(&key) {
+            return None;
+        }
+        let token = CancelToken::new();
+        map.insert(
+            key,
+            Entry {
+                tool: tool.to_string(),
+                started_at,
+                token: token.clone(),
+                collected: false,
+                finished: false,
+            },
+        );
+        Some(token)
+    }
+
+    /// The agent has the job's end: do not announce it.
+    pub fn collect(&self, backend: usize, id: &str) {
+        if let Some(e) = self.lock().get_mut(&(backend, id.to_string())) {
+            e.collected = true;
+        }
+    }
+
+    pub fn token(&self, backend: usize, id: &str) -> Option<CancelToken> {
+        self.lock()
+            .get(&(backend, id.to_string()))
+            .map(|e| e.token.clone())
+    }
+
+    pub fn is_collected(&self, backend: usize, id: &str) -> bool {
+        self.lock()
+            .get(&(backend, id.to_string()))
+            .is_some_and(|e| e.collected)
+    }
+
+    /// Mark a job finished; returns its tool and start time when this call
+    /// is the one that should write the record (not collected, not yet
+    /// finished).
+    pub fn finish(&self, backend: usize, id: &str) -> Option<(String, String)> {
+        let mut map = self.lock();
+        let e = map.get_mut(&(backend, id.to_string()))?;
+        if e.finished {
+            return None;
+        }
+        e.finished = true;
+        (!e.collected).then(|| (e.tool.clone(), e.started_at.clone()))
+    }
+
+    /// Jobs of one backend still being watched.
+    pub fn open_of(&self, backend: usize) -> Vec<String> {
+        self.lock()
+            .iter()
+            .filter(|((b, _), e)| *b == backend && !e.finished)
+            .map(|((_, id), _)| id.clone())
+            .collect()
+    }
+
+    /// Every job still being watched, with its cancel token.
+    pub fn open(&self) -> Vec<(usize, String, CancelToken)> {
+        self.lock()
+            .iter()
+            .filter(|(_, e)| !e.finished)
+            .map(|((b, id), e)| (*b, id.clone(), e.token.clone()))
+            .collect()
+    }
+
+    /// For `harness_status`: (backend, job id, tool, started) of open jobs.
+    pub fn listing(&self) -> Vec<(usize, String, String, String)> {
+        let mut v: Vec<_> = self
+            .lock()
+            .iter()
+            .filter(|(_, e)| !e.finished)
+            .map(|((b, id), e)| (*b, id.clone(), e.tool.clone(), e.started_at.clone()))
+            .collect();
+        v.sort();
+        v
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jobs_are_seen_in_text_or_structured_content() {
+        let text = mh_json::parse(
+            r#"{"content":[{"type":"text","text":"{\"job_id\":\"j1\",\"status\":\"Running\"}"}]}"#,
+        )
+        .unwrap();
+        let p = payload(&text).unwrap();
+        assert_eq!(job_of(&p), Some(("j1".into(), Some("running".into()))));
+        let sc =
+            mh_json::parse(r#"{"content":[],"structuredContent":{"job_id":7,"status":"queued"}}"#)
+                .unwrap();
+        assert_eq!(job_of(&payload(&sc).unwrap()).unwrap().0, "7");
+        let plain =
+            mh_json::parse(r#"{"content":[{"type":"text","text":"done, no job"}]}"#).unwrap();
+        assert!(payload(&plain).is_none());
+        assert_eq!(ended("done"), Some("completed"));
+        assert_eq!(ended("running"), None);
+        assert!(running(None) && running(Some("queued")) && !running(Some("failed")));
+    }
+
+    #[test]
+    fn a_collected_job_is_never_announced() {
+        let t = Table::default();
+        assert!(t.add(0, "a", "x_run", "t".into()).is_some());
+        assert!(t.add(0, "a", "x_run", "t".into()).is_none());
+        t.add(0, "b", "x_run", "t".into());
+        t.collect(0, "a");
+        assert_eq!(t.finish(0, "a"), None);
+        assert_eq!(t.finish(0, "b"), Some(("x_run".into(), "t".into())));
+        assert_eq!(t.finish(0, "b"), None);
+        assert!(t.open().is_empty());
+    }
+}

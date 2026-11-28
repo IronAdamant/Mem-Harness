@@ -11,15 +11,16 @@
 //! shutdown, each time with `state` held so a waiter cannot miss it.
 
 use crate::catalog::{Catalog, Target};
-use crate::text;
+use crate::{assist, jobs, text};
 use crate::{NativeTool, Options};
 use mh_backend::{Backend, BackendEvent, CallError, CancelToken, EventSink};
-use mh_core::Config;
+use mh_core::{inbox, usage, Config};
 use mh_json::Value;
 use std::any::Any;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, BufRead, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
@@ -111,11 +112,71 @@ struct State {
     logged: HashSet<String>,
 }
 
+/// Calls this session, per backend (`harness` for native tools): calls,
+/// errors, and calls per exposed tool.
+struct Counts {
+    id: String,
+    started_at: String,
+    by: BTreeMap<String, (u64, u64, BTreeMap<String, u64>)>,
+    /// Backend order for the saved file: `harness` last.
+    order: Vec<String>,
+    last_save: Instant,
+}
+
+impl Counts {
+    fn session(&self, ended: bool) -> usage::Session {
+        usage::Session {
+            id: self.id.clone(),
+            started_at: self.started_at.clone(),
+            updated_at: inbox::utc_now(),
+            ended,
+            backends: self
+                .order
+                .iter()
+                .map(|n| {
+                    let (calls, errors, tools) = self.by.get(n).cloned().unwrap_or_default();
+                    usage::BackendUse {
+                        name: n.clone(),
+                        calls,
+                        errors,
+                        tools: tools.into_iter().collect(),
+                    }
+                })
+                .collect(),
+        }
+    }
+}
+
+/// The built-in tools, with where each leads: `harness_status` first.
+pub fn builtin_defs(cfg: &Config) -> Vec<(Value, Target)> {
+    let kinds: Vec<&str> = cfg.templates.texts.keys().map(String::as_str).collect();
+    let mut v = vec![
+        (text::status_def(), Target::Status),
+        (text::ask_def(), Target::Ask),
+        (text::lint_def(), Target::LintBrief),
+    ];
+    if !kinds.is_empty() {
+        v.push((text::template_def(&kinds), Target::Template));
+    }
+    v
+}
+
 pub struct Shared {
     cfg: Config,
     instructions: String,
     natives: Vec<NativeTool>,
-    native_defs: Vec<Value>,
+    native_defs: Vec<(Value, Target)>,
+    project: Option<PathBuf>,
+    /// The harness's folder for the project: inbox and usage files.
+    data_dir: Option<PathBuf>,
+    jobs: jobs::Table,
+    /// Orders a record's write against the agent collecting the job (leaf lock).
+    inbox_lock: Mutex<()>,
+    counts: Mutex<Counts>,
+    job_wait_s: u64,
+    job_poll: Duration,
+    job_max: Duration,
+    usage_every: Duration,
     backends: OnceLock<Vec<Arc<dyn Backend>>>,
     out: Mutex<Box<dyn Write + Send>>,
     state: Mutex<State>,
@@ -163,13 +224,43 @@ pub fn run<R: BufRead, W: Write + Send + 'static>(
     output: W,
     opts: Options,
 ) -> Result<(), String> {
-    let mut native_defs = vec![text::status_def()];
-    native_defs.extend(natives.iter().map(|n| n.def.clone()));
+    let mut native_defs = builtin_defs(&cfg);
+    native_defs.extend(
+        natives
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.def.clone(), Target::Native(i))),
+    );
+    let mut order: Vec<String> = cfg.backends.iter().map(|b| b.name.clone()).collect();
+    order.push("harness".into());
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let counts = Counts {
+        id: format!("{now_ms}-{}", std::process::id()),
+        started_at: inbox::utc_now(),
+        by: order
+            .iter()
+            .map(|n| (n.clone(), (0, 0, BTreeMap::new())))
+            .collect(),
+        order,
+        last_save: Instant::now(),
+    };
     let shared = Arc::new(Shared {
         instructions: text::instructions(&cfg),
         cfg,
         natives,
         native_defs,
+        project: opts.project.clone(),
+        data_dir: opts.data_dir.clone(),
+        jobs: jobs::Table::default(),
+        inbox_lock: Mutex::new(()),
+        counts: Mutex::new(counts),
+        job_wait_s: opts.job_wait_s,
+        job_poll: opts.job_poll,
+        job_max: opts.job_max,
+        usage_every: opts.usage_every,
         backends: OnceLock::new(),
         out: Mutex::new(Box::new(output)),
         state: Mutex::new(State::default()),
@@ -192,6 +283,7 @@ pub fn run<R: BufRead, W: Write + Send + 'static>(
     let backends = make_backends(sink);
     let n = backends.len();
     let _ = shared.backends.set(backends);
+    shared.save_usage(false);
     {
         let mut st = lock(&shared.state);
         st.slots = vec![Slot::default(); n];
@@ -254,6 +346,10 @@ pub fn run<R: BufRead, W: Write + Send + 'static>(
         shared.closing.store(true, Ordering::SeqCst);
         shared.state_cv.notify_all();
     }
+    // Job watchers stop waiting; their jobs are recorded as lost below.
+    for (_, _, token) in shared.jobs.open() {
+        token.cancel();
+    }
     if let Some(h) = retry {
         let _ = h.join();
     }
@@ -302,6 +398,16 @@ pub fn run<R: BufRead, W: Write + Send + 'static>(
     for b in shared.backends().iter() {
         b.shutdown();
     }
+    for (i, id, _) in shared.jobs.open() {
+        shared.finish_job(
+            i,
+            &id,
+            "lost",
+            "the session ended before the job did; its server was stopped with it. Run it again if you still need it."
+                .into(),
+        );
+    }
+    shared.save_usage(true);
     result
 }
 
@@ -379,6 +485,33 @@ fn read_line_capped<R: BufRead>(r: &mut R, buf: &mut Vec<u8>, cap: usize) -> io:
             return Ok(finish(over, buf));
         }
     }
+}
+
+/// A tool result marked `isError`.
+fn result_failed(v: &Value) -> bool {
+    v.get("isError").and_then(Value::as_bool) == Some(true)
+}
+
+/// A reply that tells of a failure (an `isError` result or a JSON-RPC error).
+fn reply_failed(r: &Reply) -> bool {
+    match r {
+        Reply::Result(v) => result_failed(v),
+        Reply::Error(..) => true,
+        Reply::None => false,
+    }
+}
+
+/// The first text item of a tool result.
+fn first_text(v: &Value) -> String {
+    v.get("content")
+        .and_then(Value::as_array)
+        .and_then(|items| {
+            items
+                .iter()
+                .find_map(|c| c.get("text").and_then(Value::as_str))
+        })
+        .unwrap_or("")
+        .to_string()
 }
 
 fn panic_text(p: &(dyn Any + Send)) -> String {
@@ -756,6 +889,20 @@ impl Shared {
             BackendEvent::Exited(why) => {
                 let Some(i) = self.index_of(name) else { return };
                 log(&format!("backend {name:?} exited: {why}"));
+                // Its jobs ended with it (the shutdown path records its own).
+                if !self.closing.load(Ordering::SeqCst) {
+                    for id in self.jobs.open_of(i) {
+                        self.finish_job(
+                            i,
+                            &id,
+                            "lost",
+                            format!(
+                                "{name} stopped before the job ended ({}); its result is gone. Run it again.",
+                                jobs::clip(&why, 120)
+                            ),
+                        );
+                    }
+                }
                 let mut st = lock(&self.state);
                 // Its tools stay listed: the next call starts it again.
                 st.slots[i].exited = Some(why);
@@ -1050,20 +1197,26 @@ impl Shared {
     }
 
     fn call(
-        &self,
+        self: &Arc<Self>,
         name: &str,
         target: Target,
         arguments: Value,
         meta: Option<Value>,
         token: &CancelToken,
     ) -> Reply {
-        match target {
+        let native = |r: Result<Value, String>| match r {
+            Ok(v) => Reply::Result(v),
+            Err(t) => Reply::Result(text::text_result(t, true)),
+        };
+        let reply = match target {
             Target::Status => Reply::Result(text::text_result(self.status_json().to_json(), false)),
+            Target::Ask => native(self.run_ask(&arguments)),
+            Target::Template => native(self.run_template(&arguments)),
+            Target::LintBrief => native(self.run_lint(&arguments)),
             Target::Native(i) => {
                 let run = self.natives[i].run.clone();
                 match catch_unwind(AssertUnwindSafe(|| run(arguments))) {
-                    Ok(Ok(v)) => Reply::Result(v),
-                    Ok(Err(t)) => Reply::Result(text::text_result(t, true)),
+                    Ok(r) => native(r),
                     Err(_) => Reply::Result(text::text_result(
                         format!("{name} failed: the harness tool panicked"),
                         true,
@@ -1071,42 +1224,445 @@ impl Shared {
                 }
             }
             Target::Backend(i, tool) => {
-                let b = self.backends()[i].clone();
-                let res = catch_unwind(AssertUnwindSafe(|| {
-                    b.call_tool(&tool, arguments, meta, token)
-                }));
-                let res = match res {
-                    Ok(r) => r,
-                    Err(p) => {
-                        return Reply::Result(text::text_result(
-                            text::panicked(name, b.name(), &panic_text(p.as_ref())),
-                            true,
-                        ))
-                    }
-                };
-                match res {
-                    Ok(v) => Reply::Result(v),
-                    Err(CallError::Rpc {
-                        code,
-                        message,
-                        data,
-                    }) => Reply::Error(code, message, data),
-                    Err(CallError::Unavailable(why)) if self.closing.load(Ordering::SeqCst) => {
-                        Reply::Result(text::text_result(
-                            text::shutting_down(name, b.name(), &why),
-                            true,
-                        ))
-                    }
-                    Err(CallError::Unavailable(why)) => Reply::Result(text::text_result(
-                        text::unavailable(name, b.name(), &why),
+                return self.call_backend(name, i, &tool, arguments, meta, token)
+            }
+        };
+        self.count("harness", name, reply_failed(&reply));
+        reply
+    }
+
+    fn call_backend(
+        self: &Arc<Self>,
+        name: &str,
+        i: usize,
+        tool: &str,
+        arguments: Value,
+        meta: Option<Value>,
+        token: &CancelToken,
+    ) -> Reply {
+        let b = self.backends()[i].clone();
+        // Job calls name their job in the arguments; keep them to read it.
+        let bare = self.bare_name(b.name(), tool);
+        let job_args = matches!(bare, "job_status" | "cancel_job").then(|| arguments.clone());
+        let reply = {
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                b.call_tool(tool, arguments, meta, token)
+            }));
+            let res = match res {
+                Ok(r) => r,
+                Err(p) => {
+                    return Reply::Result(text::text_result(
+                        text::panicked(name, b.name(), &panic_text(p.as_ref())),
                         true,
-                    )),
-                    Err(CallError::Timeout(why)) => {
-                        Reply::Result(text::text_result(text::timeout(name, b.name(), &why), true))
+                    ))
+                }
+            };
+            match res {
+                Ok(mut v) => {
+                    if !token.is_cancelled() {
+                        self.after_reply(i, bare, name, job_args.as_ref(), &v);
                     }
-                    Err(CallError::Cancelled) => Reply::None,
+                    if result_failed(&v) {
+                        self.add_init_hint(b.name(), name, &mut v);
+                    }
+                    Reply::Result(v)
+                }
+                Err(CallError::Rpc {
+                    code,
+                    message,
+                    data,
+                }) => Reply::Error(code, message, data),
+                Err(CallError::Unavailable(why)) if self.closing.load(Ordering::SeqCst) => {
+                    Reply::Result(text::text_result(
+                        text::shutting_down(name, b.name(), &why),
+                        true,
+                    ))
+                }
+                Err(CallError::Unavailable(why)) => Reply::Result(text::text_result(
+                    text::unavailable(name, b.name(), &why),
+                    true,
+                )),
+                Err(CallError::Timeout(why)) => {
+                    Reply::Result(text::text_result(text::timeout(name, b.name(), &why), true))
+                }
+                Err(CallError::Cancelled) => Reply::None,
+            }
+        };
+        if !matches!(reply, Reply::None) {
+            self.count(b.name(), name, reply_failed(&reply));
+        }
+        reply
+    }
+
+    /// A backend's own tool name without its `strip_prefix`.
+    fn bare_name<'a>(&self, backend: &str, tool: &'a str) -> &'a str {
+        let strip = self
+            .cfg
+            .backend(backend)
+            .map(|b| b.strip_prefix.as_str())
+            .unwrap_or("");
+        if strip.is_empty() {
+            tool
+        } else {
+            tool.strip_prefix(strip).unwrap_or(tool)
+        }
+    }
+
+    // ---- usage counts ----
+
+    fn count(&self, backend: &str, tool: &str, failed: bool) {
+        let save = {
+            let mut c = lock(&self.counts);
+            let e = c.by.entry(backend.to_string()).or_default();
+            e.0 += 1;
+            if failed {
+                e.1 += 1;
+            }
+            *e.2.entry(tool.to_string()).or_default() += 1;
+            if c.last_save.elapsed() >= self.usage_every {
+                c.last_save = Instant::now();
+                Some(c.session(false))
+            } else {
+                None
+            }
+        };
+        if let (Some(s), Some(dir)) = (save, &self.data_dir) {
+            if let Err(e) = usage::save(&usage::dir(dir), &s) {
+                log(&e);
+            }
+        }
+    }
+
+    fn save_usage(&self, ended: bool) {
+        let Some(dir) = &self.data_dir else { return };
+        let s = lock(&self.counts).session(ended);
+        if let Err(e) = usage::save(&usage::dir(dir), &s) {
+            log(&e);
+        }
+    }
+
+    fn usage_json(&self) -> Value {
+        let c = lock(&self.counts);
+        let mut v = Value::obj(vec![]);
+        for n in &c.order {
+            let (calls, errors, _) = c.by.get(n).cloned().unwrap_or_default();
+            v.set(
+                n,
+                Value::obj(vec![
+                    ("calls", Value::int(calls as i64)),
+                    ("errors", Value::int(errors as i64)),
+                ]),
+            );
+        }
+        v
+    }
+
+    // ---- native helpers ----
+
+    fn string_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+        args.get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| format!("give {key} as a non-empty string"))
+    }
+
+    fn run_ask(&self, args: &Value) -> Result<Value, String> {
+        let q = Self::string_arg(args, "question")?;
+        let tools: HashMap<String, Value> = {
+            let st = lock(&self.state);
+            st.catalog
+                .tools
+                .iter()
+                .filter_map(|t| Some((t.get("name")?.as_str()?.to_string(), t.clone())))
+                .collect()
+        };
+        Ok(text::text_result(
+            assist::ask(&self.cfg, &tools, q).to_json(),
+            false,
+        ))
+    }
+
+    fn run_template(&self, args: &Value) -> Result<Value, String> {
+        let kind = Self::string_arg(args, "kind")?;
+        let on: HashSet<String> = lock(&self.state).catalog.targets.keys().cloned().collect();
+        let text = assist::template(&self.cfg, &|t: &str| on.contains(t), kind)?;
+        Ok(text::text_result(text, false))
+    }
+
+    fn run_lint(&self, args: &Value) -> Result<Value, String> {
+        let brief = Self::string_arg(args, "text")?;
+        let root = self
+            .project
+            .clone()
+            .or_else(|| std::env::current_dir().ok())
+            .ok_or("no project folder to find the brief's files in")?;
+        Ok(text::text_result(
+            assist::lint_brief(&self.cfg, &root, brief).to_json(),
+            false,
+        ))
+    }
+
+    /// A failed call of a store tool whose store is missing (an older tool
+    /// that does not create it on first write): name `harness_init`.
+    fn add_init_hint(&self, backend: &str, name: &str, v: &mut Value) {
+        let Some(project) = &self.project else { return };
+        let Some(st) = self.cfg.stores.iter().find(|s| s.tool == backend) else {
+            return;
+        };
+        if mh_hooks::stores::state(project, st) != mh_hooks::stores::State::Absent {
+            return;
+        }
+        if let Some(Value::Array(items)) = v.get_mut("content") {
+            items.push(Value::obj(vec![
+                ("type", Value::str("text")),
+                ("text", Value::str(text::needs_init(name, &st.dir))),
+            ]));
+        }
+    }
+
+    // ---- jobs (contract C6) ----
+
+    /// After a backend's reply reached the agent: a job it ended or
+    /// cancelled itself is not announced; a job answered early is watched.
+    fn after_reply(
+        self: &Arc<Self>,
+        i: usize,
+        bare: &str,
+        name: &str,
+        args: Option<&Value>,
+        v: &Value,
+    ) {
+        let p = jobs::payload(v);
+        let arg_id = args.and_then(|a| a.get("job_id")).and_then(jobs::id_text);
+        match bare {
+            "job_status" => {
+                let job = p.as_ref().and_then(jobs::job_of);
+                let id = arg_id.or_else(|| job.as_ref().map(|j| j.0.clone()));
+                let status = job.and_then(|j| j.1);
+                if let (Some(id), Some(s)) = (id, status) {
+                    if jobs::ended(&s).is_some() {
+                        self.collected(i, &id);
+                    }
                 }
             }
+            "cancel_job" => {
+                if let Some(id) = arg_id {
+                    self.collected(i, &id);
+                }
+            }
+            _ => {
+                let Some((id, status)) = p.as_ref().and_then(jobs::job_of) else {
+                    return;
+                };
+                if jobs::running(status.as_deref()) && !result_failed(v) {
+                    self.watch(i, &id, name);
+                }
+            }
+        }
+    }
+
+    /// The agent has a job's end: no record, and none left in the inbox.
+    fn collected(&self, i: usize, id: &str) {
+        // With finish_job's write, so a record cannot land after this removal.
+        let _g = lock(&self.inbox_lock);
+        self.jobs.collect(i, id);
+        if let Some(dir) = &self.data_dir {
+            inbox::remove(&inbox::dir(dir), self.backends()[i].name(), id);
+        }
+    }
+
+    /// The backend's own `job_status` name, when it lists one.
+    fn status_tool_of(&self, i: usize) -> Option<String> {
+        let b = self.backends()[i].name();
+        let strip = self
+            .cfg
+            .backend(b)
+            .map(|s| s.strip_prefix.clone())
+            .unwrap_or_default();
+        let st = lock(&self.state);
+        let listed = |n: &str| {
+            st.slots[i]
+                .tools
+                .iter()
+                .any(|t| t.get("name").and_then(Value::as_str) == Some(n))
+        };
+        [format!("{strip}job_status"), "job_status".to_string()]
+            .into_iter()
+            .find(|n| listed(n))
+    }
+
+    /// Wait on job `id` of backend `i` on a thread of its own.
+    fn watch(self: &Arc<Self>, i: usize, id: &str, tool: &str) {
+        if self.closing.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(status_tool) = self.status_tool_of(i) else {
+            return;
+        };
+        let Some(token) = self.jobs.add(i, id, tool, inbox::utc_now()) else {
+            return;
+        };
+        let me = self.clone();
+        let id = id.to_string();
+        let spawned = thread::Builder::new()
+            .name(format!("mh-job-{}", self.backends()[i].name()))
+            .spawn(move || me.watch_loop(i, &id, &status_tool, &token));
+        if let Err(e) = spawned {
+            log(&format!("cannot start a thread to wait on a job: {e}"));
+        }
+    }
+
+    /// Sleep up to `d`, waking at shutdown or when `token` is cancelled.
+    fn pause(&self, d: Duration, token: &CancelToken) {
+        let end = Instant::now() + d;
+        let mut st = lock(&self.state);
+        loop {
+            let now = Instant::now();
+            if now >= end || self.closing.load(Ordering::SeqCst) || token.is_cancelled() {
+                return;
+            }
+            // Short slices, so a cancel (which does not notify) is seen.
+            let step = (end - now).min(Duration::from_millis(200));
+            st = self
+                .state_cv
+                .wait_timeout(st, step)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
+    /// Call the backend's `job_status` until the job ends, then record it.
+    /// Ends quietly at shutdown (which records it as lost), on a cancel,
+    /// or when the agent collected the job itself.
+    fn watch_loop(&self, i: usize, id: &str, status_tool: &str, token: &CancelToken) {
+        let b = self.backends()[i].clone();
+        let deadline = Instant::now() + self.job_max;
+        let mut with_wait = true;
+        let mut failures = 0u32;
+        loop {
+            if self.closing.load(Ordering::SeqCst) || token.is_cancelled() {
+                return;
+            }
+            if self.jobs.is_collected(i, id) {
+                self.jobs.finish(i, id);
+                return;
+            }
+            if Instant::now() >= deadline {
+                let hours = self.job_max.as_secs() / 3600;
+                return self.finish_job(
+                    i,
+                    id,
+                    "unknown",
+                    format!("still running after {hours} h; the harness stopped waiting on it"),
+                );
+            }
+            let mut args = Value::obj(vec![("job_id", Value::str(id))]);
+            if with_wait {
+                args.set("waitSeconds", Value::int(self.job_wait_s as i64));
+            }
+            let asked = Instant::now();
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                b.call_tool(status_tool, args, None, token)
+            }))
+            .unwrap_or_else(|p| Err(CallError::Unavailable(panic_text(p.as_ref()))));
+            if self.closing.load(Ordering::SeqCst) || token.is_cancelled() {
+                return;
+            }
+            match res {
+                Ok(v) => {
+                    let p = jobs::payload(&v);
+                    let status = p.as_ref().and_then(|p| {
+                        p.get("status")
+                            .and_then(Value::as_str)
+                            .map(str::to_ascii_lowercase)
+                    });
+                    if let Some(end) = status.as_deref().and_then(jobs::ended) {
+                        let summary = p.as_ref().map(jobs::summary_of).unwrap_or_default();
+                        return self.finish_job(i, id, end, summary);
+                    }
+                    if result_failed(&v) || status.is_none() {
+                        // An older job_status may refuse waitSeconds: once
+                        // without it; after that, a few tries, then give up.
+                        if with_wait {
+                            with_wait = false;
+                            continue;
+                        }
+                        failures += 1;
+                        if failures >= 3 {
+                            let why = p
+                                .as_ref()
+                                .map(jobs::summary_of)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| jobs::clip(&first_text(&v), 200));
+                            return self.finish_job(
+                                i,
+                                id,
+                                "unknown",
+                                format!("the harness could not read the job's status: {why}"),
+                            );
+                        }
+                    }
+                }
+                Err(CallError::Cancelled) => return,
+                Err(CallError::Unavailable(why)) => {
+                    return self.finish_job(
+                        i,
+                        id,
+                        "lost",
+                        format!(
+                            "{} stopped before the job ended ({}); its result is gone. Run it again.",
+                            b.name(),
+                            jobs::clip(&why, 120)
+                        ),
+                    );
+                }
+                Err(CallError::Timeout(_)) => continue,
+                Err(CallError::Rpc { message, .. }) => {
+                    if with_wait {
+                        with_wait = false;
+                        continue;
+                    }
+                    return self.finish_job(i, id, "not_found", jobs::clip(&message, 200));
+                }
+            }
+            // An answer that came back at once: do not spin.
+            let spent = asked.elapsed();
+            if spent < self.job_poll {
+                self.pause(self.job_poll - spent, token);
+            }
+        }
+    }
+
+    /// Record job `id`'s end in the inbox, unless the agent collected it
+    /// or it was already recorded; stop its watcher.
+    fn finish_job(&self, i: usize, id: &str, status: &str, summary: String) {
+        if let Some(t) = self.jobs.token(i, id) {
+            t.cancel();
+        }
+        let status_tool = self.status_tool_of(i);
+        // Held over the check and the write; see `collected`.
+        let _g = lock(&self.inbox_lock);
+        let Some((tool, started_at)) = self.jobs.finish(i, id) else {
+            return;
+        };
+        let Some(dir) = &self.data_dir else { return };
+        let backend = self.backends()[i].name().to_string();
+        let status_tool = status_tool
+            .map(|n| self.cfg.exposed_name(&backend, &n))
+            .unwrap_or_default();
+        let rec = inbox::Record {
+            backend,
+            job_id: id.to_string(),
+            tool,
+            status: status.to_string(),
+            failed: inbox::is_failure(status),
+            summary,
+            status_tool,
+            started_at,
+            ended_at: inbox::utc_now(),
+        };
+        if let Err(e) = inbox::write(&inbox::dir(dir), &rec) {
+            log(&e);
         }
     }
 
@@ -1158,13 +1714,20 @@ impl Shared {
     }
 
     fn status_json(&self) -> Value {
-        let (slots, counts, hidden, ignored) = {
+        // Run before taking any lock: each check may take its time limit.
+        let readiness = match &self.project {
+            Some(root) => mh_hooks::ready::check(&self.cfg, root),
+            None => Vec::new(),
+        };
+        let names: Vec<&str> = self.backends().iter().map(|b| b.name()).collect();
+        let (slots, counts, hidden, ignored, read_only) = {
             let st = lock(&self.state);
             (
                 st.slots.clone(),
                 st.catalog.counts.clone(),
                 st.catalog.hidden.clone(),
                 st.catalog.ignored_disable.clone(),
+                st.catalog.read_only(&self.cfg, &names),
             )
         };
         let mut backends = Vec::new();
@@ -1200,8 +1763,24 @@ impl Shared {
                 .into_iter()
                 .map(Value::str)
                 .collect();
+            let ready = readiness
+                .iter()
+                .find(|r| r.backend == b.name())
+                .map(|r| r.to_value())
+                .unwrap_or_else(|| {
+                    Value::obj(vec![
+                        ("ready", Value::Null),
+                        ("state", Value::str("unknown")),
+                        (
+                            "summary",
+                            Value::str("unknown: the harness has no project folder to ask in"),
+                        ),
+                        ("fix", Value::Null),
+                    ])
+                });
             backends.push(Value::obj(vec![
                 ("name", Value::str(b.name())),
+                ("ready", ready),
                 ("state", Value::str(state)),
                 ("up", Value::Bool(status.up)),
                 ("starts", Value::int(i64::from(status.starts))),
@@ -1243,9 +1822,35 @@ impl Shared {
                 ])
             })
             .collect();
+        let jobs: Vec<Value> = self
+            .jobs
+            .listing()
+            .into_iter()
+            .map(|(i, id, tool, started)| {
+                Value::obj(vec![
+                    ("backend", Value::str(names.get(i).copied().unwrap_or("?"))),
+                    ("job_id", Value::str(id)),
+                    ("tool", Value::str(tool)),
+                    ("started_at", Value::str(started)),
+                ])
+            })
+            .collect();
         Value::obj(vec![
             ("config", Value::str(self.cfg.source.clone())),
             ("backends", Value::Array(backends)),
+            ("read_only_tools", read_only.to_value()),
+            ("allow_list", Value::str(read_only.allow_line())),
+            (
+                "jobs",
+                Value::obj(vec![
+                    ("waiting_on", Value::Array(jobs)),
+                    (
+                        "note",
+                        Value::str("the harness waits on jobs answered early and tells the next hook when each ends"),
+                    ),
+                ]),
+            ),
+            ("calls_this_session", self.usage_json()),
             ("ownership", Value::Array(ownership)),
             ("native_tools", Value::int(self.native_defs.len() as i64)),
         ])

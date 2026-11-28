@@ -3,6 +3,7 @@
 
 use crate::run::{run_command, CmdOut};
 use crate::stores::State;
+use mh_adapters::relatum;
 use mh_core::config::SectionSpec;
 use mh_core::Config;
 use mh_json::Value;
@@ -206,7 +207,11 @@ pub fn rules_lines(
         Err(e) => return Some(vec![format!("- relatum: {}", one_line(&e, 160))]),
         Ok(r) => r,
     };
-    if found.rules.is_empty() && found.damaged.is_empty() {
+    if found.rules.is_empty()
+        && found.damaged.is_empty()
+        && found.logs.is_empty()
+        && found.bad_names.is_empty()
+    {
         return None;
     }
     let mut lines = vec!["## Rules (Relatum)".to_string()];
@@ -224,25 +229,84 @@ pub fn rules_lines(
             found.rules.len() - MAX_RULES
         ));
     }
-    if !found.damaged.is_empty() {
-        let shown: Vec<&str> = found
-            .damaged
+    if !found.logs.is_empty() {
+        let shown: Vec<String> = found
+            .logs
             .iter()
-            .take(5)
-            .map(|(id, _)| id.as_str())
+            .take(MAX_LOGS)
+            .map(|n| match relatum::last_section(&n.body) {
+                Some(h) => format!("{} (last: {})", n.id, one_line(&h, 60)),
+                None => n.id.clone(),
+            })
             .collect();
-        let more = found.damaged.len().saturating_sub(shown.len());
+        let more = found.logs.len().saturating_sub(MAX_LOGS);
         let tail = if more > 0 {
-            format!(" (+{more} more)")
+            format!(", +{more} more")
         } else {
             String::new()
         };
         lines.push(format!(
-            "- DAMAGED, not rules until fixed (relatum_check says why): {}{tail}",
+            "- Logs (not rules; relatum_get last=2 reads the newest sections): {}{tail}",
             shown.join(", ")
         ));
     }
+    lines.extend(damage_lines(&found));
     Some(lines)
+}
+
+const MAX_LOGS: usize = 3;
+
+/// Why notes do not load, by cause with counts, and what to do: a
+/// thousand ids say less than "642 files have no header".
+fn damage_lines(found: &relatum::Rules) -> Vec<String> {
+    let mut out = Vec::new();
+    if !found.damaged.is_empty() {
+        let causes: Vec<String> = relatum::causes(&found.damaged)
+            .iter()
+            .take(4)
+            .map(|(c, n)| format!("{n} {c}"))
+            .collect();
+        let ids: Vec<&str> = found.damaged.iter().map(|(id, _)| id.as_str()).collect();
+        let place = match relatum::top_folders(&ids, 2).as_slice() {
+            [] => format!(
+                " ({})",
+                ids.iter().take(3).copied().collect::<Vec<_>>().join(", ")
+            ),
+            f => format!(
+                ", most in {}",
+                f.iter()
+                    .map(|(d, n)| format!("{d} ({n})"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        };
+        out.push(format!(
+            "- {} note files do not load, so they are not rules: {}{place}. relatum_check says which.",
+            found.damaged.len(),
+            causes.join(", ")
+        ));
+        let no_header = found
+            .damaged
+            .iter()
+            .filter(|(_, w)| w == relatum::NO_HEADER)
+            .count();
+        if no_header * 2 >= found.damaged.len() {
+            out.push(format!(
+                "- {no_header} files have no header: if they are not notes, list their folders in .swarmnotes/{} (`folder/` a line) or put an empty {} file in each folder.",
+                relatum::IGNORE_FILE,
+                relatum::MARKER
+            ));
+        } else {
+            out.push("- Fix each note's header (kind, summary), or move files that are not notes to `.swarmwork/`.".to_string());
+        }
+    }
+    if found.bad_names.len() >= 10 {
+        out.push(format!(
+            "- {} .md files have names that are not note ids (lower case, digits, '-'), so Relatum skips them; working files belong in `.swarmwork/`.",
+            found.bad_names.len()
+        ));
+    }
+    out
 }
 
 /// Lines from `adsertio view --compact ...` JSON (`{"claims":[...]}`).
@@ -405,20 +469,30 @@ fn run_section(
     }
 }
 
-/// The Setup section: stores `harness_init` would create, and stores the
-/// tools refuse (which it cannot fix).
-fn setup_section(cfg: &Config, project: &Path) -> Option<Section> {
+/// The Setup section: readiness (when known), stores `harness_init` would
+/// create for tools too old to make them on their first write, stores the
+/// tools refuse (which it cannot fix), and where working files go.
+fn setup_section(
+    cfg: &Config,
+    project: &Path,
+    ready: Option<&[crate::ready::Readiness]>,
+) -> Option<Section> {
     let mut absent = Vec::new();
     let mut lines = vec!["## Setup".to_string()];
     let mut refused = Vec::new();
+    // C5: a tool whose readiness says ready makes its store by itself.
+    let self_made = ready
+        .map(crate::start::made_on_first_write)
+        .unwrap_or_default();
     for (tool, state) in crate::stores::missing(&cfg.stores, project) {
         match state {
             State::Refused(why) => refused.push(format!("- {tool}: {}", one_line(&why, 240))),
+            _ if self_made.contains(&tool) => {}
             _ => absent.push(tool),
         }
     }
-    if absent.is_empty() && refused.is_empty() {
-        return None;
+    if let Some(list) = ready {
+        lines.extend(crate::start::ready_lines(cfg, list));
     }
     if !absent.is_empty() {
         lines.push(format!(
@@ -427,16 +501,51 @@ fn setup_section(cfg: &Config, project: &Path) -> Option<Section> {
         ));
     }
     lines.extend(refused);
-    Some(Section::new(5, "harness_init", lines))
+    lines.extend(crate::start::place_lines(cfg));
+    lines.extend(crate::protect::lines(cfg));
+    if lines.len() == 1 {
+        return None;
+    }
+    Some(Section::new(5, "harness_status", lines))
 }
 
-type Runner<'a> = dyn Fn(&str, &[&str], &Path, Duration) -> Result<CmdOut, String> + Sync + 'a;
+/// Runs a command for a brief section: (program, args, working directory, time limit).
+pub type Runner<'a> = dyn Fn(&str, &[&str], &Path, Duration) -> Result<CmdOut, String> + Sync + 'a;
 
 /// Build the brief with an injectable command runner (for tests). The
 /// sections are `cfg.brief_sections`, in order, each run on its own thread.
 pub fn compose_brief_with(cfg: &Config, project: &Path, agent: &str, run: &Runner) -> String {
+    compose_brief_extras(cfg, project, agent, run, &Extras::default())
+}
+
+/// A readiness check to run beside the sections.
+pub type ReadyFn<'a> = dyn Fn() -> Vec<crate::ready::Readiness> + Sync + 'a;
+
+/// What a brief may add beyond its configured sections.
+#[derive(Default)]
+pub struct Extras<'a> {
+    /// Readiness, run concurrently with the sections (a fresh check at
+    /// session start, the saved one for other briefs).
+    pub ready: Option<&'a ReadyFn<'a>>,
+    /// Lines under `## Since last session`: jobs that ended while nobody
+    /// asked, last session's calls.
+    pub news: Vec<String>,
+}
+
+const NEWS_HEADING: &str = "## Since last session";
+
+/// [`compose_brief_with`] plus readiness and news.
+pub fn compose_brief_extras(
+    cfg: &Config,
+    project: &Path,
+    agent: &str,
+    run: &Runner,
+    extras: &Extras,
+) -> String {
     let timeout = Duration::from_secs(cfg.brief.command_timeout_s.max(1));
+    let mut ready = None;
     let built: Vec<Option<Section>> = std::thread::scope(|s| {
+        let check = extras.ready.map(|f| s.spawn(f));
         let handles: Vec<_> = cfg
             .brief_sections
             .iter()
@@ -447,7 +556,7 @@ pub fn compose_brief_with(cfg: &Config, project: &Path, agent: &str, run: &Runne
                 )
             })
             .collect();
-        handles
+        let out = handles
             .into_iter()
             .map(|(spec, h)| {
                 let lines = h
@@ -455,17 +564,32 @@ pub fn compose_brief_with(cfg: &Config, project: &Path, agent: &str, run: &Runne
                     .unwrap_or_else(|_| Some(vec![format!("- {}: section panicked", spec.name)]))?;
                 Some(Section::new(spec.weight, &spec.tool, lines))
             })
-            .collect()
+            .collect();
+        ready = check.and_then(|h| h.join().ok());
+        out
     });
     let mut sections: Vec<Section> = Vec::new();
-    sections.extend(setup_section(cfg, project));
+    sections.extend(setup_section(cfg, project, ready.as_deref()));
+    if !extras.news.is_empty() {
+        let mut lines = vec![NEWS_HEADING.to_string()];
+        lines.extend(extras.news.iter().cloned());
+        sections.push(Section::new(30, "harness_status", lines));
+    }
     sections.extend(built.into_iter().flatten());
     assemble(agent, &sections, cfg.brief.budget_chars)
 }
 
-/// Build the brief by running the real tools in `project`.
+/// Build the brief by running the real tools in `project`, with the
+/// readiness the last session start saved (when it is recent).
 pub fn compose_brief(cfg: &Config, project: &Path, agent: &str) -> String {
-    compose_brief_with(cfg, project, agent, &run_command)
+    let saved = mh_core::inbox::harness_dir(project)
+        .and_then(|h| crate::start::load_ready(&h, crate::start::READY_MAX_AGE));
+    let f = || saved.clone().unwrap_or_default();
+    let extras = Extras {
+        ready: saved.as_ref().map(|_| &f as &ReadyFn),
+        news: Vec::new(),
+    };
+    compose_brief_extras(cfg, project, agent, &run_command, &extras)
 }
 
 #[cfg(test)]
@@ -640,8 +764,13 @@ mod tests {
     #[test]
     fn rules_cases() {
         use mh_adapters::relatum::{Note, Rules};
-        let rules =
-            |rules: Vec<Note>, damaged: Vec<(String, String)>| Some(Ok(Rules { rules, damaged }));
+        let rules = |rules: Vec<Note>, damaged: Vec<(String, String)>| {
+            Some(Ok(Rules {
+                rules,
+                damaged,
+                ..Default::default()
+            }))
+        };
         assert!(rules_lines(None).is_none());
         assert!(rules_lines(rules(vec![], vec![])).is_none());
         let n = |i: usize| Note {
@@ -663,19 +792,43 @@ mod tests {
             rules_lines(Some(Err("x: bad".into()))).unwrap()[0].starts_with("- relatum: x: bad")
         );
         // Damaged notes are named after the good rules and never hide them.
-        let bad = |id: &str| (id.to_string(), "why".to_string());
-        let s = rules_lines(rules(vec![n(0)], vec![bad("a/x"), bad("b/y")])).unwrap();
+        let bad = |id: &str| (id.to_string(), "summary is missing".to_string());
+        let s = rules_lines(rules(vec![n(0)], vec![bad("x"), bad("y")])).unwrap();
         assert_eq!(s[1], "- net/r0 (decision): sum 0");
         assert_eq!(
             s[2],
-            "- DAMAGED, not rules until fixed (relatum_check says why): a/x, b/y"
+            "- 2 note files do not load, so they are not rules: 2 summary is missing (x, y). relatum_check says which."
         );
-        let many: Vec<_> = (0..7).map(|i| bad(&format!("d/{i}"))).collect();
+        assert!(s[3].starts_with("- Fix each note's header"), "{}", s[3]);
+        // Causes by class with counts, the folders that hold most, and what
+        // to do (report 3.4: 642 files with no header).
+        let mut many: Vec<_> = (0..6)
+            .map(|i| (format!("m6/runs/{i}"), relatum::NO_HEADER.to_string()))
+            .collect();
+        many.push(("m5/a".into(), "header line is not key: value: x y".into()));
         let s = rules_lines(rules(vec![], many)).unwrap();
+        assert_eq!(
+            s[1],
+            "- 7 note files do not load, so they are not rules: 6 no header, 1 header line is not key: value, most in m6/runs/ (6), m5/ (1). relatum_check says which."
+        );
         assert!(
-            s[1].ends_with("d/0, d/1, d/2, d/3, d/4 (+2 more)"),
+            s[2].starts_with("- 6 files have no header: if they are not notes, list their folders in .swarmnotes/.relatumignore"),
             "{}",
-            s[1]
+            s[2]
+        );
+        // A log is named with its newest heading, never as a rule.
+        let mut log = n(9);
+        log.id = "m6/fx/log".into();
+        log.kind = "log".into();
+        log.body = "pre\n## 2026-11-29 09:12Z One\n```\n## not a heading\n```\n## 2026-11-29 14:40Z Dropped GPU sort\nx\n".into();
+        let s = rules_lines(Some(Ok(Rules {
+            logs: vec![log],
+            ..Default::default()
+        })))
+        .unwrap();
+        assert_eq!(
+            s[1],
+            "- Logs (not rules; relatum_get last=2 reads the newest sections): m6/fx/log (last: 2026-11-29 14:40Z Dropped GPU sort)"
         );
     }
 
@@ -750,7 +903,9 @@ mod tests {
         let out = compose_brief_with(&cfg, &dir, "explore-1", &golden_runner);
         let want = "# Mem-Harness brief for explore-1\n\n\
 ## Setup\n\
-- Not created yet here: relatum, libellus, adsertio. Call harness_init once before writing notes or claims.\n\n\
+- Not created yet here: relatum, libellus, adsertio. Call harness_init once before writing notes or claims.\n\
+- Working files (briefs, reports, run output) go in `.swarmwork/`, never in `.swarmnotes/` (only notes go there).\n\
+- Hub locks matter when several agents share one working tree; with a worktree each, skip them.\n\n\
 # Libellus brief for explore-1\n\n## Current state\n- state\n\n\
 ## Claims unverified or refuted\n- [unverified] c1: s\n\n\
 - chisel: chisel db locked\n\n";
@@ -779,6 +934,7 @@ mod tests {
             spec("gated", "gated-cli", ".nope"),
         ];
         cfg.stores.clear();
+        cfg.backends.clear();
         let dir = std::env::temp_dir().join(format!("mh-hooks-{}-text", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let runner = |prog: &str, a: &[&str], _: &Path, _: Duration| -> Result<CmdOut, String> {

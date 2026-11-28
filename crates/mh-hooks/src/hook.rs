@@ -1,9 +1,10 @@
 //! Claude Code hook events.
 
-use crate::brief::compose_brief;
+use crate::brief::{compose_brief_extras, Extras};
+use crate::ready::Readiness;
 use mh_core::{identity::subagent_name, Config};
 use mh_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 fn output(event: &str, text: &str) -> String {
@@ -51,7 +52,7 @@ fn subagent_from(stdin: &str) -> Result<String, String> {
 }
 
 /// The events `mem-harness hook` handles.
-pub const EVENTS: &str = "session-start, prompt-submit, subagent-start, pre-compact, post-compact, stop or subagent-stop";
+pub const EVENTS: &str = "session-start, prompt-submit, post-tool, subagent-start, pre-compact, post-compact, stop or subagent-stop";
 
 /// The baseline snapshot for the stop check (see [`crate::snapshot`]),
 /// when the stop check is on and would run (a store exists).
@@ -63,30 +64,235 @@ fn record_baseline(cfg: &Config, project: &Path, stdin: &str, subagent: bool) {
     }
 }
 
+/// What a hook reaches outside itself; tests give their own.
+pub struct Deps<'a> {
+    /// Commands for brief sections and git.
+    pub run: &'a crate::brief::Runner<'a>,
+    /// The readiness check (contract C1).
+    pub ready: &'a (dyn Fn(&Config, &Path) -> Vec<Readiness> + Sync + 'a),
+    /// The harness's own folder for the project (inbox, usage, saved
+    /// readiness); `None` without a home folder.
+    pub harness: Option<PathBuf>,
+    /// Where per-agent hook state lives (context thresholds told, spend
+    /// cursors): `<temp>/mem-harness`.
+    pub state: PathBuf,
+    /// Runs `libellus spend --stdin` with the given lines.
+    pub feed: &'a crate::spend::Feed<'a>,
+}
+
+fn real_feed(input: &str, cwd: &Path, timeout: Duration) -> Result<crate::CmdOut, String> {
+    crate::run::run_command_input("libellus", &["spend", "--stdin"], cwd, timeout, input)
+}
+
+/// Finished jobs from the inbox, failed first, each once.
+fn inbox_lines(deps: &Deps) -> Vec<String> {
+    let Some(h) = &deps.harness else {
+        return Vec::new();
+    };
+    mh_core::inbox::take(&mh_core::inbox::dir(h))
+        .iter()
+        .map(|r| format!("- {}", r.line()))
+        .collect()
+}
+
+/// Stop and SubagentStop: feed the agent's new requests to Libellus, only
+/// where the project's Libellus store already exists (contract C10).
+fn feed_spend(cfg: &Config, project: &Path, stdin: &str, subagent: bool, deps: &Deps) {
+    if !cfg.brief.feed_spend {
+        return;
+    }
+    let has_store = cfg
+        .stores
+        .iter()
+        .any(|s| s.tool == "libellus" && crate::stores::exists(project, s));
+    if !has_store {
+        return;
+    }
+    let Ok(v) = mh_json::parse(stdin.trim()) else {
+        return;
+    };
+    let field = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").trim();
+    let session = field("session_id");
+    let (agent_id, kind) = (field("agent_id"), field("agent_type"));
+    if session.is_empty() || (subagent && agent_id.is_empty()) {
+        return;
+    }
+    let Some(record) = crate::context::record_of(&v) else {
+        return;
+    };
+    let (who, name) = if subagent {
+        (agent_id, subagent_name(kind, agent_id))
+    } else {
+        ("", cfg.main_agent.clone())
+    };
+    let cursor = crate::spend::cursor_file(&deps.state, session, who);
+    let timeout = Duration::from_secs(cfg.brief.command_timeout_s.max(1));
+    crate::spend::feed(&record, &cursor, &name, project, timeout, deps.feed);
+}
+
+/// Jobs that ended, as one block for the main agent; `None` when none.
+fn jobs_text(deps: &Deps) -> Option<String> {
+    let lines = inbox_lines(deps);
+    if lines.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Mem-Harness: jobs that ended while nobody asked (failed first):\n{}",
+        lines.join("\n")
+    ))
+}
+
+/// The main agent's Stop: jobs that ended keep it going once to hear them
+/// (the owner's rule: a finished job reaches the agent unasked), added to
+/// the save nudge when there is one.
+fn with_jobs(out: String, stdin: &str, deps: &Deps) -> String {
+    let v = mh_json::parse(stdin.trim()).unwrap_or(Value::Null);
+    if v.get("stop_hook_active").and_then(Value::as_bool) == Some(true) {
+        return out;
+    }
+    let Some(jobs) = jobs_text(deps) else {
+        return out;
+    };
+    let mut o = mh_json::parse(&out).unwrap_or_else(|_| Value::obj(vec![]));
+    let reason = match o.get("reason").and_then(Value::as_str) {
+        Some(r) => format!("{jobs}\n\n{r}"),
+        None => jobs,
+    };
+    o.set("decision", Value::str("block"));
+    o.set("reason", Value::str(reason));
+    o.to_json()
+}
+
+/// PostToolUse, after every tool call of every agent: the main agent hears
+/// of ended jobs, and any agent is told once when its context passes the
+/// plan and hand-back figures. Prints `{}` when it has nothing to say, and
+/// never fails. It reads only the end of the agent's record.
+fn post_tool(cfg: &Config, stdin: &str, deps: &Deps) -> String {
+    let Ok(v) = mh_json::parse(stdin.trim()) else {
+        return "{}".to_string();
+    };
+    let field = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").trim();
+    let agent = field("agent_id");
+    let mut parts = Vec::new();
+    if agent.is_empty() {
+        parts.extend(jobs_text(deps));
+    }
+    if cfg.brief.context_check {
+        let session = field("session_id");
+        if let (false, Some(rec)) = (session.is_empty(), crate::context::record_of(&v)) {
+            let file = crate::context::told_file(&deps.state, session, agent);
+            let before = crate::context::told(&file);
+            if before < 2 {
+                if let Some(u) = crate::context::latest(&rec) {
+                    let t = &cfg.templates;
+                    if let Some((level, msg)) = crate::context::message(
+                        u.context(),
+                        t.plan_tokens,
+                        t.handback_tokens,
+                        before,
+                    ) {
+                        crate::context::set_told(&file, level);
+                        parts.push(msg);
+                    }
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        return "{}".to_string();
+    }
+    output("PostToolUse", &parts.join("\n\n"))
+}
+
 /// Handle one hook event and return the one-line JSON for Claude Code's
 /// stdout (no trailing newline).
 pub fn run_hook(cfg: &Config, project: &Path, event: &str, stdin: &str) -> Result<String, String> {
+    let ready = |c: &Config, p: &Path| crate::ready::check(c, p);
+    let deps = Deps {
+        run: &crate::run_command,
+        ready: &ready,
+        harness: mh_core::inbox::harness_dir(project),
+        state: std::env::temp_dir().join("mem-harness"),
+        feed: &real_feed,
+    };
+    run_hook_with(cfg, project, event, stdin, &deps)
+}
+
+/// The session-start brief: a fresh readiness check (saved for the briefs
+/// that do not run one), jobs that ended since, last session's calls.
+fn session_start(cfg: &Config, project: &Path, deps: &Deps) -> String {
+    let check = || {
+        let list = (deps.ready)(cfg, project);
+        if let Some(h) = &deps.harness {
+            crate::start::save_ready(h, &list);
+        }
+        list
+    };
+    let mut news = inbox_lines(deps);
+    if let Some(h) = &deps.harness {
+        if let Some(s) = mh_core::usage::previous(&mh_core::usage::dir(h)) {
+            news.extend(crate::start::usage_line(&s));
+        }
+    }
+    let extras = Extras {
+        ready: Some(&check),
+        news,
+    };
+    compose_brief_extras(cfg, project, &cfg.main_agent, deps.run, &extras)
+}
+
+/// [`run_hook`] with its outside reach given.
+pub fn run_hook_with(
+    cfg: &Config,
+    project: &Path,
+    event: &str,
+    stdin: &str,
+    deps: &Deps,
+) -> Result<String, String> {
     // This is the short-lived hook process: orphans of its commands may be
     // re-parented here, where a timeout can find them.
     crate::run::adopt_orphans();
     match event {
-        "session-start" => Ok(output(
-            "SessionStart",
-            &compose_brief(cfg, project, &cfg.main_agent),
-        )),
+        "session-start" => Ok(output("SessionStart", &session_start(cfg, project, deps))),
         // UserPromptSubmit: a new turn of the main agent. Its stdout would
         // be added to the prompt, so it prints only `{}`, and never fails.
+        // UserPromptSubmit: a new turn of the main agent. It says only what
+        // the harness itself has to say (jobs that ended), and never fails.
         "prompt-submit" => {
             record_baseline(cfg, project, stdin, false);
-            Ok("{}".to_string())
+            match jobs_text(deps) {
+                Some(t) => Ok(output("UserPromptSubmit", &t)),
+                None => Ok("{}".to_string()),
+            }
         }
+        "post-tool" => Ok(post_tool(cfg, stdin, deps)),
         "subagent-start" => {
             let name = subagent_from(stdin)?;
             record_baseline(cfg, project, stdin, true);
+            let saved = deps
+                .harness
+                .as_ref()
+                .and_then(|h| crate::start::load_ready(h, crate::start::READY_MAX_AGE));
+            let f = || saved.clone().unwrap_or_default();
+            let extras = Extras {
+                ready: saved.as_ref().map(|_| &f as &crate::brief::ReadyFn),
+                news: Vec::new(),
+            };
+            let kind = mh_json::parse(stdin.trim())
+                .ok()
+                .and_then(|v| {
+                    v.get("agent_type")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or_default();
+            let card = crate::start::role_card(cfg, &kind)
+                .map(|c| format!("{c}\n\n"))
+                .unwrap_or_default();
             let text = format!(
-                "{}\n\n{}",
+                "{}\n\n{card}{}",
                 identity_line(&name),
-                compose_brief(cfg, project, &name)
+                compose_brief_extras(cfg, project, &name, deps.run, &extras)
             );
             Ok(output("SubagentStart", &text))
         }
@@ -98,8 +304,15 @@ pub fn run_hook(cfg: &Config, project: &Path, event: &str, stdin: &str) -> Resul
             }
             Ok("{}".to_string())
         }
-        "stop" => crate::memory::stop(cfg, project, stdin, false),
-        "subagent-stop" => crate::memory::stop(cfg, project, stdin, true),
+        "stop" => {
+            feed_spend(cfg, project, stdin, false, deps);
+            let out = crate::memory::stop_with(cfg, project, stdin, false, deps.run)?;
+            Ok(with_jobs(out, stdin, deps))
+        }
+        "subagent-stop" => {
+            feed_spend(cfg, project, stdin, true, deps);
+            crate::memory::stop_with(cfg, project, stdin, true, deps.run)
+        }
         other => Err(format!("unknown hook event \"{other}\"; use {EVENTS}")),
     }
 }
@@ -119,6 +332,322 @@ mod tests {
     fn parse(s: &str) -> Value {
         assert!(!s.contains('\n'));
         mh_json::parse(s).unwrap()
+    }
+
+    fn no_cmd(p: &str, _: &[&str], _: &Path, _: Duration) -> Result<crate::CmdOut, String> {
+        Err(format!("{p} not found on PATH"))
+    }
+
+    fn no_feed(_: &str, _: &Path, _: Duration) -> Result<crate::CmdOut, String> {
+        Err("libellus not found".into())
+    }
+
+    /// The hook with nothing real reached: no commands, no readiness, the
+    /// harness folder inside `dir`.
+    fn run_hook(cfg: &Config, dir: &Path, event: &str, stdin: &str) -> Result<String, String> {
+        let ready = |_: &Config, _: &Path| Vec::new();
+        let deps = Deps {
+            run: &no_cmd,
+            ready: &ready,
+            harness: Some(dir.join("_harness")),
+            state: dir.join("_state"),
+            feed: &no_feed,
+        };
+        run_hook_with(cfg, dir, event, stdin, &deps)
+    }
+
+    fn rd(name: &str, ready: Option<bool>, state: &str, summary: &str) -> Readiness {
+        Readiness {
+            backend: name.into(),
+            cli: name.into(),
+            ready,
+            state: state.into(),
+            summary: summary.into(),
+            fix: (ready == Some(false)).then(|| "stele_index paths=[\"src\"]".to_string()),
+            version: None,
+        }
+    }
+
+    /// Session start says which backends can answer, drops "call
+    /// harness_init" for stores the first write makes, prints a finished
+    /// job once and names last session's unused backends.
+    #[test]
+    fn session_start_tells_readiness_jobs_and_last_use() {
+        let mut cfg = Config::builtin();
+        cfg.brief.command_timeout_s = 1;
+        cfg.brief_sections.clear();
+        for s in &mut cfg.stores {
+            s.env = format!("MH_TEST_UNSET_{}", s.tool.to_uppercase());
+        }
+        let dir = std::env::temp_dir().join(format!("mh-hooks-{}-start", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let harness = dir.join("_harness");
+        let rec = mh_core::inbox::Record {
+            backend: "probatio".into(),
+            job_id: "j-7".into(),
+            tool: "probatio_mutate_diff".into(),
+            status: "failed".into(),
+            summary: "baseline tests fail".into(),
+            failed: true,
+            status_tool: "probatio_job_status".into(),
+            started_at: String::new(),
+            ended_at: String::new(),
+        };
+        mh_core::inbox::write(&mh_core::inbox::dir(&harness), &rec).unwrap();
+        let mut s = mh_core::usage::Session {
+            id: "1-1".into(),
+            ended: true,
+            ..Default::default()
+        };
+        for (n, c) in [("stele", 4), ("probatio", 0)] {
+            s.backends.push(mh_core::usage::BackendUse {
+                name: n.into(),
+                calls: c,
+                ..Default::default()
+            });
+        }
+        mh_core::usage::save(&mh_core::usage::dir(&harness), &s).unwrap();
+        let ready = |_: &Config, _: &Path| {
+            vec![
+                rd("stele", Some(false), "empty", "0 documents indexed"),
+                rd("hub", Some(true), "ready", "1 agent"),
+                rd(
+                    "libellus",
+                    Some(true),
+                    "missing",
+                    "no store; the first write creates it",
+                ),
+                rd(
+                    "adsertio",
+                    None,
+                    "unknown",
+                    "unknown: upgrade adsertio to 1.6.0 or later",
+                ),
+            ]
+        };
+        let deps = Deps {
+            run: &no_cmd,
+            ready: &ready,
+            harness: Some(harness.clone()),
+            state: dir.join("_state"),
+            feed: &no_feed,
+        };
+        let text = |out: String| {
+            parse(&out)
+                .get("hookSpecificOutput")
+                .and_then(|h| h.get("additionalContext"))
+                .and_then(Value::as_str)
+                .unwrap()
+                .to_string()
+        };
+        let t = text(run_hook_with(&cfg, &dir, "session-start", "{}", &deps).unwrap());
+        assert!(
+            t.contains("- ready: hub; ready, store made by the first write: libellus"),
+            "{t}"
+        );
+        assert!(
+            t.contains(
+                "- stele: builds on first use (0 documents indexed); to build it now: stele_index"
+            ),
+            "{t}"
+        );
+        assert!(t.contains("(upgrade to): adsertio 1.6.0"), "{t}");
+        // libellus makes its store itself; relatum and adsertio do not say so.
+        assert!(
+            t.contains("- Not created yet here: relatum, adsertio. Call harness_init"),
+            "{t}"
+        );
+        assert!(t.contains("`.swarmwork/`"), "{t}");
+        assert!(
+            t.contains("## Since last session\n- probatio job j-7 FAILED"),
+            "{t}"
+        );
+        assert!(t.contains("0 calls: probatio; stele 4"), "{t}");
+        // Delivered once; readiness saved for the sub-agents' briefs.
+        let again = text(run_hook_with(&cfg, &dir, "session-start", "{}", &deps).unwrap());
+        assert!(!again.contains("j-7"), "{again}");
+        let sub = text(
+            run_hook_with(
+                &cfg,
+                &dir,
+                "subagent-start",
+                r#"{"agent_type":"Explore","agent_id":"a1"}"#,
+                &Deps {
+                    ready: &|_: &Config, _: &Path| panic!("a sub-agent's brief runs no check"),
+                    ..deps
+                },
+            )
+            .unwrap(),
+        );
+        assert!(sub.contains("- stele: builds on first use"), "{sub}");
+        assert!(!sub.contains("Since last session"), "{sub}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn reply(req: &str, read: u64) -> String {
+        format!(
+            r#"{{"type":"assistant","requestId":"{req}","timestamp":"2026-11-29T06:28:00Z","message":{{"model":"claude-opus-5-5","id":"m","content":[],"usage":{{"input_tokens":2,"cache_creation_input_tokens":8,"cache_read_input_tokens":{read},"output_tokens":5}}}}}}"#
+        )
+    }
+
+    fn context_of(out: &str) -> String {
+        parse(out)
+            .get("hookSpecificOutput")
+            .and_then(|h| h.get("additionalContext"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    }
+
+    /// PostToolUse tells each agent once per figure from its own record,
+    /// and gives ended jobs to the main agent only (and its Stop).
+    #[test]
+    fn post_tool_tells_context_figures_once_and_jobs_to_the_main_agent() {
+        let (cfg, _) = cfg_project();
+        let dir = std::env::temp_dir().join(format!("mh-hooks-{}-post", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("s1").join("subagents")).unwrap();
+        let main = dir.join("s1.jsonl");
+        let sub = dir.join("s1").join("subagents").join("agent-a9.jsonl");
+        std::fs::write(&main, reply("r1", 100_000) + "\n").unwrap();
+        std::fs::write(&sub, reply("r2", 310_000) + "\n").unwrap();
+        let input = |agent: &str| {
+            let mut v = Value::obj(vec![
+                ("session_id", Value::str("s1")),
+                ("transcript_path", Value::str(main.display().to_string())),
+                ("hook_event_name", Value::str("PostToolUse")),
+            ]);
+            if !agent.is_empty() {
+                v.set("agent_id", Value::str(agent));
+                v.set("agent_type", Value::str("general-purpose"));
+            }
+            v.to_json()
+        };
+        assert_eq!(run_hook(&cfg, &dir, "post-tool", &input("")).unwrap(), "{}");
+        let t = context_of(&run_hook(&cfg, &dir, "post-tool", &input("a9")).unwrap());
+        assert!(
+            t.contains("310010 tokens, past the plan figure (300000)"),
+            "{t}"
+        );
+        assert_eq!(
+            run_hook(&cfg, &dir, "post-tool", &input("a9")).unwrap(),
+            "{}"
+        );
+        std::fs::write(&sub, reply("r3", 360_000) + "\n").unwrap();
+        let t = context_of(&run_hook(&cfg, &dir, "post-tool", &input("a9")).unwrap());
+        assert!(t.contains("past the hand-back figure (350000)"), "{t}");
+        assert_eq!(
+            run_hook(&cfg, &dir, "post-tool", &input("a9")).unwrap(),
+            "{}"
+        );
+
+        let rec = mh_core::inbox::Record {
+            backend: "stele".into(),
+            job_id: "j1".into(),
+            tool: "stele_index".into(),
+            status: "completed".into(),
+            summary: "412 documents".into(),
+            failed: false,
+            status_tool: String::new(),
+            started_at: String::new(),
+            ended_at: String::new(),
+        };
+        let inbox = mh_core::inbox::dir(&dir.join("_harness"));
+        mh_core::inbox::write(&inbox, &rec).unwrap();
+        // A sub-agent's call does not take the main agent's news.
+        assert_eq!(
+            run_hook(&cfg, &dir, "post-tool", &input("a9")).unwrap(),
+            "{}"
+        );
+        let t = context_of(&run_hook(&cfg, &dir, "post-tool", &input("")).unwrap());
+        assert!(
+            t.contains("- stele job j1 completed (from stele_index): 412 documents"),
+            "{t}"
+        );
+        assert_eq!(run_hook(&cfg, &dir, "post-tool", &input("")).unwrap(), "{}");
+        // At Stop, an ended job keeps the main agent going once.
+        mh_core::inbox::write(&inbox, &rec).unwrap();
+        let out = parse(&run_hook(&cfg, &dir, "stop", r#"{"session_id":"s1"}"#).unwrap());
+        assert_eq!(out.get("decision").and_then(Value::as_str), Some("block"));
+        assert!(out
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap()
+            .contains("stele job j1"));
+        mh_core::inbox::write(&inbox, &rec).unwrap();
+        let active = r#"{"session_id":"s1","stop_hook_active":true}"#;
+        assert_eq!(run_hook(&cfg, &dir, "stop", active).unwrap(), "{}");
+        // And the next prompt carries it.
+        let t = context_of(&run_hook(&cfg, &dir, "prompt-submit", "{}").unwrap());
+        assert!(t.contains("stele job j1"), "{t}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Spend goes to Libellus only where its store exists, under the
+    /// sub-agent's own name, from the sub-agent's own record.
+    #[test]
+    fn spend_is_fed_only_into_an_existing_libellus_store() {
+        let (mut cfg, _) = cfg_project();
+        for s in &mut cfg.stores {
+            s.env = format!("MH_TEST_UNSET_{}", s.tool.to_uppercase());
+        }
+        let dir = std::env::temp_dir().join(format!("mh-hooks-{}-spend", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("s1").join("subagents")).unwrap();
+        let main = dir.join("s1.jsonl");
+        std::fs::write(&main, reply("main-1", 5) + "\n").unwrap();
+        std::fs::write(
+            dir.join("s1")
+                .join("subagents")
+                .join("agent-a9b8c7d6e5.jsonl"),
+            reply("sub-1", 7) + "\n",
+        )
+        .unwrap();
+        let sent = std::sync::Mutex::new(Vec::<String>::new());
+        let feed = |input: &str, _: &Path, _: Duration| -> Result<crate::CmdOut, String> {
+            sent.lock().unwrap().push(input.to_string());
+            Ok(crate::CmdOut {
+                code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        };
+        let ready = |_: &Config, _: &Path| Vec::new();
+        let deps = Deps {
+            run: &no_cmd,
+            ready: &ready,
+            harness: Some(dir.join("_harness")),
+            state: dir.join("_state"),
+            feed: &feed,
+        };
+        let input = format!(
+            r#"{{"session_id":"s1","transcript_path":{:?},"agent_id":"a9b8c7d6e5","agent_type":"Explore"}}"#,
+            main.display().to_string()
+        );
+        run_hook_with(&cfg, &dir, "subagent-stop", &input, &deps).unwrap();
+        assert!(sent.lock().unwrap().is_empty(), "no .libellus, nothing fed");
+        assert!(!dir.join(".libellus").exists());
+        std::fs::create_dir_all(dir.join(".libellus")).unwrap();
+        run_hook_with(&cfg, &dir, "subagent-stop", &input, &deps).unwrap();
+        let main_in = format!(
+            r#"{{"session_id":"s1","transcript_path":{:?}}}"#,
+            main.display().to_string()
+        );
+        run_hook_with(&cfg, &dir, "stop", &main_in, &deps).unwrap();
+        let got = sent.lock().unwrap().clone();
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(
+            got[0].contains(r#""agent":"explore-b8c7d6e5""#) && got[0].contains(r#""key":"sub-1""#),
+            "{}",
+            got[0]
+        );
+        assert!(
+            got[1].contains(r#""agent":"main""#) && got[1].contains(r#""key":"main-1""#),
+            "{}",
+            got[1]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

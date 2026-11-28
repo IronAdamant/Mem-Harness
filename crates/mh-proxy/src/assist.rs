@@ -1,0 +1,475 @@
+//! The native tools that help an agent choose and brief: `harness_ask`
+//! (which tool answers this question, with its schema), `harness_template`
+//! (role cards and briefs with this session's tool names) and
+//! `harness_lint_brief` (how much reading a brief asks for).
+
+use mh_core::Config;
+use mh_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+/// Most tools `harness_ask` returns.
+pub const ASK_MAX: usize = 3;
+
+const STOP: &[&str] = &[
+    "a", "an", "the", "is", "it", "its", "to", "of", "i", "do", "if", "this", "that", "for",
+    "what", "which", "who", "how", "my", "me", "on", "in", "and", "or", "be", "can", "does", "did",
+    "just", "so", "we", "you", "there", "are", "was", "were", "with", "at", "by", "from", "as",
+    "need", "should", "would", "want", "use", "tool", "call", "x", "some", "any", "one", "all",
+    "not",
+];
+
+/// Lower-case words without stop words, with a light stem, so "seeded
+/// faults" meets "seed faults" and "tests" meets "test".
+fn words(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty() && !STOP.contains(w))
+        .map(|w| {
+            for suffix in ["ing", "ed", "es", "s"] {
+                if w.len() > suffix.len() + 3 {
+                    if let Some(stem) = w.strip_suffix(suffix) {
+                        return stem.to_string();
+                    }
+                }
+            }
+            w.to_string()
+        })
+        .collect()
+}
+
+/// How well `query` matches one phrasing: words in common, with a bonus
+/// when the whole phrasing appears in the query.
+fn score(query: &[String], query_text: &str, phrase: &str) -> usize {
+    let p = words(phrase);
+    if p.is_empty() {
+        return 0;
+    }
+    let common = p.iter().filter(|w| query.contains(w)).count();
+    let whole = query_text.contains(&phrase.to_lowercase());
+    common * 2 + if whole { 4 } else { 0 }
+}
+
+/// `harness_ask`: the routes that match `question` best, as up to
+/// [`ASK_MAX`] tools that are on in this session, each with its
+/// description and input schema, so the agent can call it at once.
+pub fn ask(cfg: &Config, tools: &HashMap<String, Value>, question: &str) -> Value {
+    let q = words(question);
+    let qtext = question.to_lowercase();
+    let mut scored: Vec<(usize, usize)> = cfg
+        .routes
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let best = std::iter::once(&r.question)
+                .chain(&r.phrases)
+                .map(|p| score(&q, &qtext, p))
+                .max()
+                .unwrap_or(0);
+            (best, i)
+        })
+        .filter(|(s, _)| *s >= 2)
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let mut out: Vec<Value> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let top = scored.first().map(|s| s.0).unwrap_or(0);
+    'routes: for (s, i) in &scored {
+        // Weak matches far below the best one are noise.
+        if *s * 2 < top {
+            break;
+        }
+        let r = &cfg.routes[*i];
+        for name in std::iter::once(&r.tool).chain(&r.also) {
+            if out.len() >= ASK_MAX {
+                break 'routes;
+            }
+            let Some(def) = tools.get(name) else { continue };
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            out.push(Value::obj(vec![
+                ("tool", Value::str(name.clone())),
+                ("answers", Value::str(r.question.clone())),
+                (
+                    "description",
+                    def.get("description").cloned().unwrap_or(Value::Null),
+                ),
+                (
+                    "inputSchema",
+                    def.get("inputSchema").cloned().unwrap_or(Value::Null),
+                ),
+            ]));
+        }
+    }
+    if out.is_empty() {
+        let menu: Vec<Value> = cfg
+            .routes
+            .iter()
+            .filter(|r| tools.contains_key(&r.tool))
+            .map(|r| Value::str(format!("{} -> {}", r.question, r.tool)))
+            .collect();
+        return Value::obj(vec![
+            ("question", Value::str(question)),
+            ("tools", Value::Array(vec![])),
+            (
+                "note",
+                Value::str("no route matched; ask again in other words, or pick from these"),
+            ),
+            ("routes", Value::Array(menu)),
+        ]);
+    }
+    Value::obj(vec![
+        ("question", Value::str(question)),
+        ("tools", Value::Array(out)),
+    ])
+}
+
+/// `harness_template`: the text of `kind` with tool names and context
+/// numbers filled in. A line naming a tool that is not on in this session
+/// is left out, so the text never points at a missing tool.
+pub fn template(cfg: &Config, on: &dyn Fn(&str) -> bool, kind: &str) -> Result<String, String> {
+    cfg.templates.fill(kind, on)
+}
+
+fn group(n: u64) -> String {
+    mh_core::config::group_digits(n)
+}
+
+/// Bytes per token in the estimate: about right for code and English prose.
+pub const BYTES_PER_TOKEN: u64 = 4;
+/// Most distinct files a brief is checked for.
+const LINT_MAX_FILES: usize = 500;
+/// Files larger than this are counted whole, without reading their lines.
+const LINT_READ_MAX: u64 = 32 << 20;
+
+/// One file a brief names.
+struct Named {
+    shown: String,
+    path: PathBuf,
+    /// Line ranges (1-based, inclusive); empty means the whole file.
+    ranges: Vec<(usize, usize)>,
+    whole: bool,
+}
+
+/// Split `token` into a path and an optional line range:
+/// `a.rs:12`, `a.rs:12-40`, `a.rs#L12-L40`, `a.rs:12:5`.
+fn split_range(token: &str) -> (&str, Option<(usize, usize)>) {
+    let num = |s: &str| s.trim_start_matches('L').parse::<usize>().ok();
+    let range = |spec: &str| -> Option<(usize, usize)> {
+        let spec = spec.split(':').next().unwrap_or(spec);
+        match spec.split_once('-') {
+            Some((a, b)) => Some((num(a)?, num(b)?)),
+            None => num(spec).map(|n| (n, n)),
+        }
+    };
+    if let Some((p, spec)) = token.split_once('#') {
+        if let Some(r) = range(spec) {
+            return (p, Some(r));
+        }
+        return (p, None);
+    }
+    // The first ':' followed by a digit starts the range (not a drive letter).
+    let bytes = token.as_bytes();
+    for (i, b) in bytes.iter().enumerate() {
+        if *b == b':' && i > 1 && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+            if let Some(r) = range(&token[i + 1..]) {
+                return (&token[..i], Some(r));
+            }
+        }
+    }
+    (token, None)
+}
+
+fn looks_like_path(p: &str) -> bool {
+    if p.len() < 3 || p.contains("://") {
+        return false;
+    }
+    if p.contains('/') || p.contains('\\') {
+        return true;
+    }
+    match p.rsplit_once('.') {
+        Some((stem, ext)) => {
+            !stem.is_empty()
+                && stem.chars().any(|c| c.is_ascii_alphabetic())
+                && (1..=8).contains(&ext.len())
+                && ext.chars().all(|c| c.is_ascii_alphanumeric())
+                && ext.chars().any(|c| c.is_ascii_alphabetic())
+        }
+        None => false,
+    }
+}
+
+/// Bytes of lines `ranges` of the file at `path` (1-based, inclusive).
+fn range_bytes(path: &Path, ranges: &[(usize, usize)]) -> Option<u64> {
+    let text = std::fs::read(path).ok()?;
+    let mut total = 0u64;
+    for (n, line) in text.split(|b| *b == b'\n').enumerate() {
+        let n = n + 1;
+        if ranges.iter().any(|(a, b)| n >= *a.min(b) && n <= *a.max(b)) {
+            total += line.len() as u64 + 1;
+        }
+    }
+    Some(total)
+}
+
+/// `harness_lint_brief`: the files a brief names (with line ranges where
+/// given), their size on disk, and the reading that adds up to.
+pub fn lint_brief(cfg: &Config, root: &Path, text: &str) -> Value {
+    let mut named: Vec<Named> = Vec::new();
+    let mut missing: Vec<String> = Vec::new();
+    let mut folders: Vec<String> = Vec::new();
+    let seps = |c: char| c.is_whitespace() || "`'\"()[]<>,;{}|*".contains(c);
+    for raw in text.split(seps) {
+        let token = raw.trim_end_matches(['.', ':']);
+        let (p, range) = split_range(token);
+        let p = p.trim_end_matches(['.', ':']);
+        if !looks_like_path(p) {
+            continue;
+        }
+        let path = if Path::new(p).is_absolute() {
+            PathBuf::from(p)
+        } else {
+            root.join(p)
+        };
+        if path.is_dir() {
+            if !folders.iter().any(|f| f == p) {
+                folders.push(p.to_string());
+            }
+            continue;
+        }
+        if !path.is_file() {
+            if (p.contains('/') || p.contains('\\')) && !missing.iter().any(|m| m == p) {
+                missing.push(p.to_string());
+            }
+            continue;
+        }
+        let key = mh_core::project::canonical(&path).unwrap_or(path.clone());
+        let full = named.len() >= LINT_MAX_FILES;
+        match named.iter_mut().find(|n| n.path == key) {
+            Some(n) => match range {
+                Some(r) => n.ranges.push(r),
+                None => n.whole = true,
+            },
+            None if !full => named.push(Named {
+                shown: p.to_string(),
+                path: key,
+                ranges: range.into_iter().collect(),
+                whole: range.is_none(),
+            }),
+            None => {}
+        }
+    }
+    let mut sized: Vec<(String, u64, bool)> = named
+        .iter()
+        .map(|n| {
+            let size = std::fs::metadata(&n.path).map(|m| m.len()).unwrap_or(0);
+            let partial = !n.whole && !n.ranges.is_empty();
+            let bytes = if partial && size <= LINT_READ_MAX {
+                range_bytes(&n.path, &n.ranges).unwrap_or(size).min(size)
+            } else {
+                size
+            };
+            let shown = if partial {
+                let r: Vec<String> = n.ranges.iter().map(|(a, b)| format!("{a}-{b}")).collect();
+                format!("{} (lines {})", n.shown, r.join(", "))
+            } else {
+                n.shown.clone()
+            };
+            (shown, bytes, partial)
+        })
+        .collect();
+    sized.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let bytes: u64 = sized.iter().map(|s| s.1).sum();
+    let tokens = bytes.div_ceil(BYTES_PER_TOKEN);
+    let plan = cfg.templates.plan_tokens;
+    let mut summary = format!(
+        "This brief asks for about {} tokens of reading before any work: {} file{}, {} bytes (estimate: bytes / {BYTES_PER_TOKEN}).",
+        group(tokens),
+        sized.len(),
+        if sized.len() == 1 { "" } else { "s" },
+        group(bytes)
+    );
+    let share = tokens.saturating_mul(100) / plan.max(1);
+    summary.push_str(&format!(
+        " That is {share}% of the {} tokens an agent should plan to end by.",
+        group(plan)
+    ));
+    if share >= 50 {
+        summary.push_str(
+            " Split the work, or name line ranges instead of whole files, so the agent has room to work.",
+        );
+    }
+    let largest: Vec<Value> = sized
+        .iter()
+        .take(5)
+        .map(|(shown, b, _)| {
+            Value::obj(vec![
+                ("file", Value::str(shown.clone())),
+                ("tokens", Value::int(b.div_ceil(BYTES_PER_TOKEN) as i64)),
+            ])
+        })
+        .collect();
+    let mut v = Value::obj(vec![
+        ("summary", Value::str(summary)),
+        ("tokens", Value::int(tokens as i64)),
+        ("bytes", Value::int(bytes as i64)),
+        ("files", Value::int(sized.len() as i64)),
+        ("largest", Value::Array(largest)),
+    ]);
+    if !missing.is_empty() {
+        v.set(
+            "not_found",
+            Value::Array(missing.into_iter().take(20).map(Value::str).collect()),
+        );
+    }
+    if !folders.is_empty() {
+        v.set(
+            "folders_not_counted",
+            Value::Array(folders.into_iter().take(20).map(Value::str).collect()),
+        );
+    }
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn defs(cfg: &Config) -> HashMap<String, Value> {
+        let mut m = HashMap::new();
+        for r in &cfg.routes {
+            for t in std::iter::once(&r.tool).chain(&r.also) {
+                m.insert(
+                    t.clone(),
+                    mh_json::parse(&format!(
+                        r#"{{"name":"{t}","description":"d {t}","inputSchema":{{"type":"object","properties":{{"q":{{"type":"string"}}}}}}}}"#
+                    ))
+                    .unwrap(),
+                );
+            }
+        }
+        m
+    }
+
+    fn first_tool(v: &Value) -> String {
+        v.get("tools").unwrap().as_array().unwrap()[0]
+            .get("tool")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// The phrases agents really write (report Part 9 and 11) find the tool.
+    #[test]
+    fn agents_words_find_the_tool() {
+        let cfg = Config::builtin();
+        let tools = defs(&cfg);
+        for (q, want) in [
+            (
+                "seed three faults and say which test fails",
+                "probatio_mutate_diff",
+            ),
+            (
+                "would a test fail if this line were wrong?",
+                "probatio_mutate_diff",
+            ),
+            ("find tests that cannot fail", "probatio_mutate_diff"),
+            ("does a test hold this fix", "probatio_mutate_patch"),
+            ("take nothing on its word", "adsertio_claim"),
+            ("state a result so it can be checked", "adsertio_claim"),
+            (
+                "which tests do I need to run for what I just changed",
+                "chisel_diff_impact",
+            ),
+            (
+                "who breaks if I change this file",
+                "wikifier_get_dependents",
+            ),
+            (
+                "what is waiting, running, blocked on what",
+                "libellus_board",
+            ),
+            (
+                "check the commit before a push or merge and keep the receipt",
+                "trammel_verify_step",
+            ),
+            ("hand back so it survives a restart", "hub_hand_back"),
+            ("which agent has gone quiet", "hub_list_agents"),
+            ("where is stream_seed defined", "stele_find_references"),
+        ] {
+            let v = ask(&cfg, &tools, q);
+            assert_eq!(first_tool(&v), want, "{q}: {}", v.to_json());
+            let t = &v.get("tools").unwrap().as_array().unwrap()[0];
+            assert!(t.get("inputSchema").unwrap().get("properties").is_some());
+            assert!(v.get("tools").unwrap().as_array().unwrap().len() <= ASK_MAX);
+        }
+        // A tool that is off is never offered.
+        let mut fewer = tools.clone();
+        fewer.remove("probatio_mutate_diff");
+        let v = ask(&cfg, &fewer, "tests that cannot fail");
+        assert!(!v.to_json().contains("\"probatio_mutate_diff\""));
+        // Nothing matches: the menu, not a guess.
+        let v = ask(&cfg, &tools, "zzz qqq");
+        assert!(v.get("tools").unwrap().as_array().unwrap().is_empty());
+        assert!(!v.get("routes").unwrap().as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn templates_fill_names_and_drop_lines_of_tools_that_are_off() {
+        let cfg = Config::builtin();
+        let all = |_: &str| true;
+        let card = template(&cfg, &all, "builder").unwrap();
+        assert!(card.contains("stele_find_definition / stele_find_references"));
+        assert!(card.contains("plan to end by 300,000 tokens; hand back at 350,000"));
+        assert!(!card.contains('{'), "{card}");
+        let no_probatio = |t: &str| !t.starts_with("probatio_");
+        let card = template(&cfg, &no_probatio, "builder").unwrap();
+        assert!(!card.contains("probatio"), "{card}");
+        assert!(card.contains("stele_find_definition"));
+        for kind in [
+            "reviewer", "finisher", "checker", "handback", "review", "lead",
+        ] {
+            assert!(!template(&cfg, &all, kind).unwrap().is_empty(), "{kind}");
+        }
+        assert!(template(&cfg, &all, "finisher")
+            .unwrap()
+            .contains("run and record, change nothing"));
+        assert!(template(&cfg, &all, "checker")
+            .unwrap()
+            .contains("judge, fail closed"));
+        let e = template(&cfg, &all, "poet").unwrap_err();
+        assert!(e.contains("builder"), "{e}");
+    }
+
+    #[test]
+    fn a_brief_is_sized_by_the_files_it_names() {
+        let root = std::env::temp_dir().join(format!("mh-lint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/big.rs"), "x".repeat(4000)).unwrap();
+        let lines: String = (0..100).map(|_| "123456789\n").collect();
+        std::fs::write(root.join("src/lines.rs"), &lines).unwrap();
+        std::fs::write(root.join("notes.md"), "y".repeat(400)).unwrap();
+        let brief = "Read `src/big.rs` and src/lines.rs:11-20, then notes.md. \
+                     Also src/big.rs again, src/gone.rs, and the folder src/. See https://x.y/z.rs";
+        let cfg = Config::builtin();
+        let v = lint_brief(&cfg, &root, brief);
+        // 4000 + 10 lines of 10 bytes + 400 bytes; tokens = bytes / 4.
+        assert_eq!(v.get("bytes").unwrap().as_i64(), Some(4500));
+        assert_eq!(v.get("tokens").unwrap().as_i64(), Some(1125));
+        assert_eq!(v.get("files").unwrap().as_i64(), Some(3));
+        let largest = v.get("largest").unwrap().as_array().unwrap();
+        assert_eq!(largest[0].get("file").unwrap().as_str(), Some("src/big.rs"));
+        assert!(v
+            .get("summary")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("about 1,125 tokens"));
+        assert!(v.to_json().contains("src/gone.rs"));
+        assert!(v.to_json().contains("folders_not_counted"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

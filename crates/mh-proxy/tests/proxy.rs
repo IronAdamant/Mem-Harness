@@ -12,7 +12,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-const DEADLINE: Duration = Duration::from_secs(10);
+/// The longest any wait in these tests may take. Only a failing test
+/// waits this long; a loaded machine (several builds at once) needs more
+/// than 10 s to parse the two 64 MB lines of the MAX_LINE test.
+const DEADLINE: Duration = Duration::from_secs(30);
 
 // ---------- fake backend ----------
 
@@ -36,6 +39,8 @@ struct Fake {
     started: AtomicBool,
     /// `shutdown` ran after `start` finished.
     shut_after_start: AtomicBool,
+    /// When set, a waiting `job_status` answers with this status.
+    job_end: Mutex<Option<String>>,
 }
 
 fn tool(name: &str) -> Value {
@@ -159,6 +164,48 @@ impl Backend for Fake {
             )),
             "late" => Err(CallError::Timeout("no reply in 600 s".into())),
             "panic" => panic!("bug in backend"),
+            // A long call answered early with a job (contract C6).
+            "start_long" => {
+                text(r#"{"job_id":"j1","status":"running","summary":"started"}"#.into())
+            }
+            "job_status" => {
+                let id = arguments
+                    .get("job_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("?")
+                    .to_string();
+                let peek = arguments.get("waitSeconds").and_then(Value::as_i64) == Some(0);
+                loop {
+                    if let Some(end) = self.job_end.lock().unwrap().clone() {
+                        return text(format!(
+                            r#"{{"job_id":"{id}","status":"{end}","summary":"5 survivors"}}"#
+                        ));
+                    }
+                    if peek {
+                        return text(format!(r#"{{"job_id":"{id}","status":"running"}}"#));
+                    }
+                    if cancel.is_cancelled() {
+                        return Err(CallError::Cancelled);
+                    }
+                    if self.shut.load(Ordering::SeqCst) {
+                        return Err(CallError::Unavailable("shut down".into()));
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            "cancel_job" => text(r#"{"status":"cancelled"}"#.into()),
+            // Answers with its arguments as the payload.
+            "echo_job" => text(arguments.to_json()),
+            t if t.ends_with("err_result") => Ok(Value::obj(vec![
+                (
+                    "content",
+                    Value::Array(vec![Value::obj(vec![
+                        ("type", Value::str("text")),
+                        ("text", Value::str("no store here")),
+                    ])]),
+                ),
+                ("isError", Value::Bool(true)),
+            ])),
             _ => {
                 let meta = meta.unwrap_or(Value::Null);
                 text(format!(
@@ -516,7 +563,25 @@ fn builtin_config_instructions_fit() {
         .to_string();
     assert!(ins.len() < 2000, "{} bytes", ins.len());
     assert!(ins.contains("task-board: libellus"));
-    assert!(ins.contains("which tests to run after an edit -> chisel_diff_impact"));
+    assert!(
+        ins.contains("which tests do I need to run for what I just changed -> chisel_diff_impact")
+    );
+    // The agents' own words reach the instructions, and nothing was cut.
+    for phrase in [
+        "seeded faults: would a test fail if this line were wrong -> probatio_mutate_diff",
+        "take nothing on its word",
+        "who breaks if I change this file -> wikifier_get_dependents",
+        "what is waiting, running, blocked on what -> libellus_board",
+        "check the commit before a push or merge, keep the receipt -> trammel_verify_step",
+        "hand back so it survives a restart -> hub_hand_back",
+        "which agent has gone quiet -> hub_list_agents",
+        "several agents share one working tree; with a worktree each, skip them",
+        "harness_ask",
+    ] {
+        assert!(ins.contains(phrase), "{phrase}:\n{ins}");
+    }
+    assert!(!ins.contains("(more routes"), "{ins}");
+    assert!(!ins.contains("call harness_init once"));
     h.finish();
 }
 
@@ -542,14 +607,21 @@ fn tools_list_merges_and_prefixes() {
         .iter()
         .map(|t| t.get("name").unwrap().as_str().unwrap())
         .collect();
+    // Built-ins first (no templates in this config, so no harness_template).
     assert_eq!(
-        &names[..3],
-        &["harness_status", "harness_hello", "alpha_echo"]
+        &names[..5],
+        &[
+            "harness_status",
+            "harness_ask",
+            "harness_lint_brief",
+            "harness_hello",
+            "alpha_echo"
+        ]
     );
     // The native alpha_echo won; alpha's echo is not listed twice.
     assert_eq!(names.iter().filter(|n| **n == "alpha_echo").count(), 1);
     assert_eq!(
-        tools[2].get("description").unwrap().as_str(),
+        tools[4].get("description").unwrap().as_str(),
         Some("native")
     );
     assert!(names.contains(&"alpha_take_lock"));
@@ -1707,4 +1779,359 @@ fn unparseable_request_is_answered_with_its_id_and_a_bom_is_skipped() {
         out[1].get("error").unwrap().get("code").unwrap().as_i64(),
         Some(-32700)
     );
+}
+
+// ---------- round 3: readiness, read-only subset, jobs, usage ----------
+
+fn scratch(name: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("mh-proxy-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// Options with a project and a data folder, and fast job polling.
+fn data_opts(dir: &std::path::Path) -> Options {
+    let mut o = no_timer();
+    o.project = Some(dir.join("project"));
+    o.data_dir = Some(dir.join("data"));
+    o.job_poll = Duration::from_millis(10);
+    std::fs::create_dir_all(dir.join("project")).unwrap();
+    o
+}
+
+fn inbox_of(dir: &std::path::Path) -> Vec<mh_core::inbox::Record> {
+    mh_core::inbox::read(&mh_core::inbox::dir(&dir.join("data")))
+        .into_iter()
+        .map(|(_, r)| r)
+        .collect()
+}
+
+fn wait_for(what: &str, f: impl Fn() -> bool) {
+    let end = Instant::now() + DEADLINE;
+    while !f() {
+        assert!(Instant::now() < end, "timed out waiting for {what}");
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn call(h: &Harness, id: i64, name: &str, args: &str) -> Value {
+    h.request(
+        id,
+        "tools/call",
+        &format!(r#"{{"name":"{name}","arguments":{args}}}"#),
+    )
+}
+
+fn jobs_waiting(h: &Harness, _id: i64) -> usize {
+    // A fresh id per call: `request` finds a reply by id, and an older
+    // reply with the same id would be read again.
+    static NEXT: AtomicU32 = AtomicU32::new(10_000);
+    let id = i64::from(NEXT.fetch_add(1, Ordering::SeqCst));
+    let v = call(h, id, "harness_status", "{}");
+    let st = parse(&text_of(&v)).unwrap();
+    st.get("jobs")
+        .unwrap()
+        .get("waiting_on")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .len()
+}
+
+fn job_backend() -> Arc<Fake> {
+    Arc::new(Fake::new(
+        "alpha",
+        &["start_long", "job_status", "cancel_job", "echo", "echo_job"],
+    ))
+}
+
+/// The owner's requirement (C6 fallback): a job answered early is waited
+/// on by the harness, and its end lands in the inbox, failed ones marked.
+#[test]
+fn a_job_answered_early_reaches_the_inbox_when_it_ends() {
+    let dir = scratch("job-end");
+    let a = job_backend();
+    let h = start_opts(cfg(), vec![], vec![a.clone()], data_opts(&dir));
+    h.init();
+    h.tool_names(1);
+    let v = call(&h, 2, "alpha_start_long", "{}");
+    assert!(text_of(&v).contains("j1"));
+    wait_for("the watcher's job_status", || {
+        a.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(t, _, _)| t == "job_status")
+    });
+    let (_, args, _) = a
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(t, _, _)| t == "job_status")
+        .cloned()
+        .unwrap();
+    assert_eq!(args.get("job_id").and_then(Value::as_str), Some("j1"));
+    assert_eq!(args.get("waitSeconds").and_then(Value::as_i64), Some(600));
+    assert!(inbox_of(&dir).is_empty());
+    *a.job_end.lock().unwrap() = Some("failed".into());
+    wait_for("the inbox record", || !inbox_of(&dir).is_empty());
+    let rec = &inbox_of(&dir)[0];
+    assert_eq!(
+        (
+            rec.backend.as_str(),
+            rec.job_id.as_str(),
+            rec.status.as_str()
+        ),
+        ("alpha", "j1", "failed")
+    );
+    assert!(rec.failed);
+    assert_eq!(rec.tool, "alpha_start_long");
+    assert_eq!(rec.status_tool, "alpha_job_status");
+    assert_eq!(rec.summary, "5 survivors");
+    h.finish();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A job the agent collected itself (its own job_status saw the end) is
+/// never announced.
+#[test]
+fn a_job_the_agent_collected_is_not_announced() {
+    let dir = scratch("job-collected");
+    let a = job_backend();
+    let h = start_opts(cfg(), vec![], vec![a.clone()], data_opts(&dir));
+    h.init();
+    h.tool_names(1);
+    call(&h, 2, "alpha_start_long", "{}");
+    *a.job_end.lock().unwrap() = Some("completed".into());
+    let v = call(&h, 3, "alpha_job_status", r#"{"job_id":"j1"}"#);
+    assert!(text_of(&v).contains("completed"));
+    wait_for("the watch to end", || jobs_waiting(&h, 4) == 0);
+    assert!(inbox_of(&dir).is_empty(), "{:?}", inbox_of(&dir));
+    h.finish();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A job the agent cancelled is not announced either.
+#[test]
+fn a_cancelled_job_is_not_announced() {
+    let dir = scratch("job-cancel");
+    let a = job_backend();
+    let h = start_opts(cfg(), vec![], vec![a.clone()], data_opts(&dir));
+    h.init();
+    h.tool_names(1);
+    call(&h, 2, "alpha_start_long", "{}");
+    call(&h, 3, "alpha_cancel_job", r#"{"job_id":"j1"}"#);
+    *a.job_end.lock().unwrap() = Some("cancelled".into());
+    wait_for("the watch to end", || jobs_waiting(&h, 4) == 0);
+    assert!(inbox_of(&dir).is_empty());
+    h.finish();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The backend exits while the job runs, or the session ends first: the
+/// record says the job is lost, loudly.
+#[test]
+fn a_job_lost_to_an_exit_or_the_session_end_is_recorded() {
+    let dir = scratch("job-lost");
+    let a = job_backend();
+    let h = start_opts(cfg(), vec![], vec![a.clone()], data_opts(&dir));
+    h.init();
+    h.tool_names(1);
+    call(&h, 2, "alpha_start_long", "{}");
+    wait_for("the watch", || jobs_waiting(&h, 3) == 1);
+    h.emit("alpha", BackendEvent::Exited("exit code 3".into()));
+    wait_for("the lost record", || !inbox_of(&dir).is_empty());
+    let rec = &inbox_of(&dir)[0];
+    assert_eq!(rec.status, "lost");
+    assert!(rec.failed && rec.summary.contains("exit code 3"), "{rec:?}");
+    assert!(rec.line().contains("LOST"));
+    mh_core::inbox::take(&mh_core::inbox::dir(&dir.join("data")));
+    // A second job, still running when the client goes away.
+    *a.calls.lock().unwrap() = Vec::new();
+    let v = call(
+        &h,
+        4,
+        "alpha_echo_job",
+        r#"{"job_id":"j2","status":"queued"}"#,
+    );
+    assert!(!is_error(&v));
+    wait_for("the second watch", || jobs_waiting(&h, 5) == 1);
+    h.finish();
+    let recs = inbox_of(&dir);
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    assert_eq!(
+        (recs[0].job_id.as_str(), recs[0].status.as_str()),
+        ("j2", "lost")
+    );
+    assert!(recs[0].summary.contains("session ended"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// P9: calls are counted per backend and tool and saved when the session
+/// ends, zero counts included; the proxy cannot tell which agent called.
+#[test]
+fn calls_are_counted_and_saved_at_the_end() {
+    let dir = scratch("usage");
+    let (a, r, b) = three();
+    let h = start_opts(cfg(), vec![], vec![a, r, b], data_opts(&dir));
+    h.init();
+    h.tool_names(1);
+    call(&h, 2, "alpha_echo", "{}");
+    call(&h, 3, "alpha_echo", "{}");
+    call(&h, 4, "alpha_rpc_fail", "{}");
+    call(&h, 5, "harness_status", "{}");
+    h.finish();
+    let s = mh_core::usage::previous(&mh_core::usage::dir(&dir.join("data"))).unwrap();
+    assert!(s.ended);
+    let get = |n: &str| s.backends.iter().find(|b| b.name == n).unwrap().clone();
+    let alpha = get("alpha");
+    assert_eq!((alpha.calls, alpha.errors), (3, 1));
+    assert!(alpha.tools.contains(&("alpha_echo".to_string(), 2)));
+    assert_eq!(get("beta").calls, 0);
+    assert_eq!(get("harness").calls, 1);
+    assert!(
+        s.line()
+            .starts_with("last session: beta 0 calls, relatum 0, alpha 3"),
+        "{}",
+        s.line()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 5.1 / C1: harness_status says per backend whether it can answer; a
+/// tool that cannot be asked is unknown, never "ready".
+#[test]
+fn status_reports_readiness_not_only_liveness() {
+    let dir = scratch("ready");
+    let json = CONFIG.replacen(
+        r#""command": "beta-mcp","#,
+        r#""command": "beta-mcp", "ready": {"command": ["mh-no-such-cli-xyz", "ready", "--json"], "since": "4.0.0"},"#,
+        1,
+    );
+    let c = Config::from_json(&json, "t").unwrap();
+    let (a, r, b) = three();
+    let h = start_opts(c, vec![], vec![a, r, b], data_opts(&dir));
+    h.init();
+    h.tool_names(1);
+    let beta = status_of(&h, 2, "beta");
+    assert_eq!(beta.get("up").and_then(Value::as_bool), Some(true));
+    let ready = beta.get("ready").unwrap();
+    assert!(ready.get("ready").unwrap().is_null(), "{}", ready.to_json());
+    assert_eq!(ready.get("state").and_then(Value::as_str), Some("unknown"));
+    assert!(ready
+        .get("summary")
+        .and_then(Value::as_str)
+        .unwrap()
+        .contains("not installed"));
+    let alpha = status_of(&h, 3, "alpha");
+    assert!(alpha
+        .get("ready")
+        .unwrap()
+        .get("summary")
+        .and_then(Value::as_str)
+        .unwrap()
+        .contains("no ready command"));
+    h.finish();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 3.2 / C4: the read-only subset and the allow-list line to paste; a
+/// backend whose tools carry no annotations is unknown, with the upgrade.
+#[test]
+fn status_publishes_the_read_only_subset() {
+    let ro = Arc::new(Fake::new("alpha", &[]));
+    *ro.tools.lock().unwrap() = vec![
+        parse(r#"{"name":"find","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}"#).unwrap(),
+        parse(r#"{"name":"write","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}}"#).unwrap(),
+    ];
+    let json = CONFIG.replacen(
+        r#""command": "beta-mcp","#,
+        r#""command": "beta-mcp", "ready": {"command": ["beta"], "since": "4.0.0"},"#,
+        1,
+    );
+    let c = Config::from_json(&json, "t").unwrap();
+    let b = Arc::new(Fake::new("beta", &["echo"]));
+    let h = start_opts(c, vec![], vec![ro, b], no_timer());
+    h.init();
+    h.tool_names(1);
+    let v = call(&h, 2, "harness_status", "{}");
+    let st = parse(&text_of(&v)).unwrap();
+    let ro = st.get("read_only_tools").unwrap();
+    assert_eq!(ro.get("alpha").unwrap().to_json(), r#"["alpha_find"]"#);
+    assert!(ro
+        .get("beta")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .contains("upgrade beta to 4.0.0 or later"));
+    let harness = ro.get("harness").unwrap().to_json();
+    assert!(harness.contains("harness_status") && harness.contains("harness_ask"));
+    let line = st.get("allow_list").unwrap().as_str().unwrap();
+    assert!(line.starts_with("tools: Read, Glob, Grep, "), "{line}");
+    assert!(line.contains("mcp__mem-harness__alpha_find"));
+    assert!(!line.contains("alpha_write") && !line.contains('*'));
+    h.finish();
+}
+
+/// P4: harness_ask returns the tool with its schema; harness_lint_brief
+/// sizes a brief in the project.
+#[test]
+fn ask_and_lint_brief_answer_in_one_call() {
+    let dir = scratch("ask");
+    let (a, r, b) = three();
+    let h = start_opts(cfg(), vec![], vec![a, r, b], data_opts(&dir));
+    h.init();
+    h.tool_names(1);
+    let v = call(&h, 2, "harness_ask", r#"{"question":"who holds a file?"}"#);
+    let ans = parse(&text_of(&v)).unwrap();
+    let first = &ans.get("tools").unwrap().as_array().unwrap()[0];
+    assert_eq!(
+        first.get("tool").and_then(Value::as_str),
+        Some("alpha_take_lock")
+    );
+    assert!(first.get("inputSchema").is_some());
+    let v = call(&h, 3, "harness_ask", "{}");
+    assert!(is_error(&v));
+    std::fs::write(dir.join("project").join("a.md"), "x".repeat(40)).unwrap();
+    let v = call(&h, 4, "harness_lint_brief", r#"{"text":"read a.md first"}"#);
+    let ans = parse(&text_of(&v)).unwrap();
+    assert_eq!(ans.get("tokens").and_then(Value::as_i64), Some(10));
+    h.finish();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Item 9: an older store tool that refuses a write without its store
+/// gets the fix named in its answer.
+#[test]
+fn a_store_tool_failing_without_its_store_names_harness_init() {
+    let dir = scratch("init-hint");
+    let json = CONFIG.replacen(
+        r#""ownership""#,
+        r#""stores": [{"tool":"relatum","dir":".swarmnotes","init":["relatum","init"]}], "ownership""#,
+        1,
+    );
+    let c = Config::from_json(&json, "t").unwrap();
+    let r = Arc::new(Fake::new("relatum", &["relatum_err_result", "relatum_get"]));
+    let mut opts = data_opts(&dir);
+    // Its own folder, so no .swarmnotes above it is found.
+    let project = dir.join("project");
+    opts.project = Some(project.clone());
+    let h = start_opts(c, vec![], vec![r], opts);
+    h.init();
+    h.tool_names(1);
+    let v = call(&h, 2, "relatum_err_result", "{}");
+    assert!(is_error(&v));
+    let all = v.get("result").unwrap().get("content").unwrap().to_json();
+    let has_store = project.ancestors().any(|a| a.join(".swarmnotes").exists());
+    if !has_store {
+        assert!(all.contains("call harness_init"), "{all}");
+    }
+    std::fs::create_dir_all(project.join(".swarmnotes")).unwrap();
+    let v = call(&h, 3, "relatum_err_result", "{}");
+    let all = v.get("result").unwrap().get("content").unwrap().to_json();
+    assert!(!all.contains("harness_init"), "{all}");
+    h.finish();
+    let _ = std::fs::remove_dir_all(&dir);
 }

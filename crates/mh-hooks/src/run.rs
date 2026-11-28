@@ -118,6 +118,27 @@ pub fn set_child_env(env: Vec<(String, String)>) {
     let _ = CHILD_ENV.set(env);
 }
 
+/// Variables for one program only, applied after [`set_child_env`]'s:
+/// (program file name without extension, lower case; its variables).
+static PROGRAM_ENV: std::sync::OnceLock<Vec<(String, Env)>> = std::sync::OnceLock::new();
+
+/// Environment variables as (name, value) pairs.
+pub type Env = Vec<(String, String)>;
+
+/// Give each named program its own extra variables from now on (a tool's
+/// CLI gets its `MEM_HARNESS_TOOL_PREFIX`, see `Config::command_env`).
+/// Programs are matched by file name without extension. The first call wins.
+pub fn set_program_env(env: Vec<(String, Vec<(String, String)>)>) {
+    let _ = PROGRAM_ENV.set(env);
+}
+
+fn program_stem(program: &str) -> String {
+    Path::new(program)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_lowercase())
+        .unwrap_or_default()
+}
+
 /// Set once [`adopt_orphans`] made this process a subreaper.
 static SUBREAPER: AtomicBool = AtomicBool::new(false);
 
@@ -228,15 +249,61 @@ pub fn run_command(
     cwd: &Path,
     timeout: Duration,
 ) -> Result<CmdOut, String> {
+    run_command_env(program, args, cwd, timeout, &[])
+}
+
+/// [`run_command`] with `env` set on top of the variables every command gets.
+pub fn run_command_env(
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+    timeout: Duration,
+    env: &[(String, String)],
+) -> Result<CmdOut, String> {
+    run_inner(program, args, cwd, timeout, env, None)
+}
+
+/// [`run_command`] with `input` written to the command's stdin (then
+/// closed), from a thread of its own so a command that does not read it
+/// cannot block the hook past the deadline.
+pub fn run_command_input(
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+    timeout: Duration,
+    input: &str,
+) -> Result<CmdOut, String> {
+    run_inner(program, args, cwd, timeout, &[], Some(input))
+}
+
+fn run_inner(
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+    timeout: Duration,
+    env: &[(String, String)],
+    input: Option<&str>,
+) -> Result<CmdOut, String> {
     let path = mh_core::project::find_command(program, cwd)
         .ok_or_else(|| format!("{program} not found on PATH or in ~/.cargo/bin; install it"))?;
     let mut cmd = Command::new(path);
-    if let Some(env) = CHILD_ENV.get() {
-        cmd.envs(env.iter().map(|(k, v)| (k, v)));
+    if let Some(common) = CHILD_ENV.get() {
+        cmd.envs(common.iter().map(|(k, v)| (k, v)));
     }
+    if let Some(per) = PROGRAM_ENV.get() {
+        let stem = program_stem(program);
+        for (_, vars) in per.iter().filter(|(p, _)| *p == stem) {
+            cmd.envs(vars.iter().map(|(k, v)| (k, v)));
+        }
+    }
+    cmd.envs(env.iter().map(|(k, v)| (k, v)));
     cmd.args(args)
         .current_dir(cwd)
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     own_group(&mut cmd);
@@ -252,6 +319,13 @@ pub fn run_command(
         running.push(child.id());
         (child, job)
     };
+    if let (Some(text), Some(mut pipe)) = (input, child.stdin.take()) {
+        let text = text.to_string();
+        // Dropping the pipe at the end closes the command's stdin.
+        std::thread::spawn(move || {
+            let _ = std::io::Write::write_all(&mut pipe, text.as_bytes());
+        });
+    }
     let result = finish(program, &mut child, job.as_ref(), timeout);
     RUNNING
         .lock()
