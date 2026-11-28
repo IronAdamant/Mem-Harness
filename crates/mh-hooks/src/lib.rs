@@ -1,6 +1,7 @@
 //! The merged compaction brief and Claude Code hook handling.
 
 pub mod brief;
+pub mod context;
 pub mod hook;
 pub mod memory;
 pub mod protect;

@@ -255,7 +255,11 @@ fn cmd_hook(rest: &[String]) -> ExitCode {
     // A hook never stops the session, even if something panics.
     let ran = std::panic::catch_unwind(|| {
         load().and_then(|(root, cfg)| {
-            prepare(&root, &cfg);
+            // PostToolUse runs after every tool call and starts no command:
+            // it skips the environment and the project's bookkeeping.
+            if event != "post-tool" {
+                prepare(&root, &cfg);
+            }
             mh_hooks::run_hook(&cfg, &root, event, &stdin)
         })
     })
@@ -604,6 +608,7 @@ const HOOKS: &[(&str, Option<&str>, &str)] = &[
         "session-start",
     ),
     ("UserPromptSubmit", None, "prompt-submit"),
+    ("PostToolUse", None, "post-tool"),
     ("SubagentStart", None, "subagent-start"),
     ("PreCompact", None, "pre-compact"),
     ("PostCompact", None, "post-compact"),

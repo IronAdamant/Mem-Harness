@@ -52,7 +52,7 @@ fn subagent_from(stdin: &str) -> Result<String, String> {
 }
 
 /// The events `mem-harness hook` handles.
-pub const EVENTS: &str = "session-start, prompt-submit, subagent-start, pre-compact, post-compact, stop or subagent-stop";
+pub const EVENTS: &str = "session-start, prompt-submit, post-tool, subagent-start, pre-compact, post-compact, stop or subagent-stop";
 
 /// The baseline snapshot for the stop check (see [`crate::snapshot`]),
 /// when the stop check is on and would run (a store exists).
@@ -93,6 +93,80 @@ fn inbox_lines(deps: &Deps) -> Vec<String> {
         .iter()
         .map(|r| format!("- {}", r.line()))
         .collect()
+}
+
+/// Jobs that ended, as one block for the main agent; `None` when none.
+fn jobs_text(deps: &Deps) -> Option<String> {
+    let lines = inbox_lines(deps);
+    if lines.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Mem-Harness: jobs that ended while nobody asked (failed first):\n{}",
+        lines.join("\n")
+    ))
+}
+
+/// The main agent's Stop: jobs that ended keep it going once to hear them
+/// (the owner's rule: a finished job reaches the agent unasked), added to
+/// the save nudge when there is one.
+fn with_jobs(out: String, stdin: &str, deps: &Deps) -> String {
+    let v = mh_json::parse(stdin.trim()).unwrap_or(Value::Null);
+    if v.get("stop_hook_active").and_then(Value::as_bool) == Some(true) {
+        return out;
+    }
+    let Some(jobs) = jobs_text(deps) else {
+        return out;
+    };
+    let mut o = mh_json::parse(&out).unwrap_or_else(|_| Value::obj(vec![]));
+    let reason = match o.get("reason").and_then(Value::as_str) {
+        Some(r) => format!("{jobs}\n\n{r}"),
+        None => jobs,
+    };
+    o.set("decision", Value::str("block"));
+    o.set("reason", Value::str(reason));
+    o.to_json()
+}
+
+/// PostToolUse, after every tool call of every agent: the main agent hears
+/// of ended jobs, and any agent is told once when its context passes the
+/// plan and hand-back figures. Prints `{}` when it has nothing to say, and
+/// never fails. It reads only the end of the agent's record.
+fn post_tool(cfg: &Config, stdin: &str, deps: &Deps) -> String {
+    let Ok(v) = mh_json::parse(stdin.trim()) else {
+        return "{}".to_string();
+    };
+    let field = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").trim();
+    let agent = field("agent_id");
+    let mut parts = Vec::new();
+    if agent.is_empty() {
+        parts.extend(jobs_text(deps));
+    }
+    if cfg.brief.context_check {
+        let session = field("session_id");
+        if let (false, Some(rec)) = (session.is_empty(), crate::context::record_of(&v)) {
+            let file = crate::context::told_file(&deps.state, session, agent);
+            let before = crate::context::told(&file);
+            if before < 2 {
+                if let Some(u) = crate::context::latest(&rec) {
+                    let t = &cfg.templates;
+                    if let Some((level, msg)) = crate::context::message(
+                        u.context(),
+                        t.plan_tokens,
+                        t.handback_tokens,
+                        before,
+                    ) {
+                        crate::context::set_told(&file, level);
+                        parts.push(msg);
+                    }
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        return "{}".to_string();
+    }
+    output("PostToolUse", &parts.join("\n\n"))
 }
 
 /// Handle one hook event and return the one-line JSON for Claude Code's
@@ -147,10 +221,16 @@ pub fn run_hook_with(
         "session-start" => Ok(output("SessionStart", &session_start(cfg, project, deps))),
         // UserPromptSubmit: a new turn of the main agent. Its stdout would
         // be added to the prompt, so it prints only `{}`, and never fails.
+        // UserPromptSubmit: a new turn of the main agent. It says only what
+        // the harness itself has to say (jobs that ended), and never fails.
         "prompt-submit" => {
             record_baseline(cfg, project, stdin, false);
-            Ok("{}".to_string())
+            match jobs_text(deps) {
+                Some(t) => Ok(output("UserPromptSubmit", &t)),
+                None => Ok("{}".to_string()),
+            }
         }
+        "post-tool" => Ok(post_tool(cfg, stdin, deps)),
         "subagent-start" => {
             let name = subagent_from(stdin)?;
             record_baseline(cfg, project, stdin, true);
@@ -178,8 +258,11 @@ pub fn run_hook_with(
             }
             Ok("{}".to_string())
         }
-        "stop" => crate::memory::stop(cfg, project, stdin, false),
-        "subagent-stop" => crate::memory::stop(cfg, project, stdin, true),
+        "stop" => {
+            let out = crate::memory::stop_with(cfg, project, stdin, false, deps.run)?;
+            Ok(with_jobs(out, stdin, deps))
+        }
+        "subagent-stop" => crate::memory::stop_with(cfg, project, stdin, true, deps.run),
         other => Err(format!("unknown hook event \"{other}\"; use {EVENTS}")),
     }
 }
@@ -347,6 +430,105 @@ mod tests {
         );
         assert!(sub.contains("- stele: not ready (empty)"), "{sub}");
         assert!(!sub.contains("Since last session"), "{sub}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn reply(req: &str, read: u64) -> String {
+        format!(
+            r#"{{"type":"assistant","requestId":"{req}","timestamp":"2026-11-29T06:28:00Z","message":{{"model":"claude-opus-5-5","id":"m","content":[],"usage":{{"input_tokens":2,"cache_creation_input_tokens":8,"cache_read_input_tokens":{read},"output_tokens":5}}}}}}"#
+        )
+    }
+
+    fn context_of(out: &str) -> String {
+        parse(out)
+            .get("hookSpecificOutput")
+            .and_then(|h| h.get("additionalContext"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    }
+
+    /// PostToolUse tells each agent once per figure from its own record,
+    /// and gives ended jobs to the main agent only (and its Stop).
+    #[test]
+    fn post_tool_tells_context_figures_once_and_jobs_to_the_main_agent() {
+        let (cfg, _) = cfg_project();
+        let dir = std::env::temp_dir().join(format!("mh-hooks-{}-post", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("s1").join("subagents")).unwrap();
+        let main = dir.join("s1.jsonl");
+        let sub = dir.join("s1").join("subagents").join("agent-a9.jsonl");
+        std::fs::write(&main, reply("r1", 100_000) + "\n").unwrap();
+        std::fs::write(&sub, reply("r2", 310_000) + "\n").unwrap();
+        let input = |agent: &str| {
+            let mut v = Value::obj(vec![
+                ("session_id", Value::str("s1")),
+                ("transcript_path", Value::str(main.display().to_string())),
+                ("hook_event_name", Value::str("PostToolUse")),
+            ]);
+            if !agent.is_empty() {
+                v.set("agent_id", Value::str(agent));
+                v.set("agent_type", Value::str("general-purpose"));
+            }
+            v.to_json()
+        };
+        assert_eq!(run_hook(&cfg, &dir, "post-tool", &input("")).unwrap(), "{}");
+        let t = context_of(&run_hook(&cfg, &dir, "post-tool", &input("a9")).unwrap());
+        assert!(
+            t.contains("310010 tokens, past the plan figure (300000)"),
+            "{t}"
+        );
+        assert_eq!(
+            run_hook(&cfg, &dir, "post-tool", &input("a9")).unwrap(),
+            "{}"
+        );
+        std::fs::write(&sub, reply("r3", 360_000) + "\n").unwrap();
+        let t = context_of(&run_hook(&cfg, &dir, "post-tool", &input("a9")).unwrap());
+        assert!(t.contains("past the hand-back figure (350000)"), "{t}");
+        assert_eq!(
+            run_hook(&cfg, &dir, "post-tool", &input("a9")).unwrap(),
+            "{}"
+        );
+
+        let rec = mh_core::inbox::Record {
+            backend: "stele".into(),
+            job_id: "j1".into(),
+            tool: "stele_index".into(),
+            status: "completed".into(),
+            summary: "412 documents".into(),
+            failed: false,
+            status_tool: String::new(),
+            started_at: String::new(),
+            ended_at: String::new(),
+        };
+        let inbox = mh_core::inbox::dir(&dir.join("_harness"));
+        mh_core::inbox::write(&inbox, &rec).unwrap();
+        // A sub-agent's call does not take the main agent's news.
+        assert_eq!(
+            run_hook(&cfg, &dir, "post-tool", &input("a9")).unwrap(),
+            "{}"
+        );
+        let t = context_of(&run_hook(&cfg, &dir, "post-tool", &input("")).unwrap());
+        assert!(
+            t.contains("- stele job j1 completed (from stele_index): 412 documents"),
+            "{t}"
+        );
+        assert_eq!(run_hook(&cfg, &dir, "post-tool", &input("")).unwrap(), "{}");
+        // At Stop, an ended job keeps the main agent going once.
+        mh_core::inbox::write(&inbox, &rec).unwrap();
+        let out = parse(&run_hook(&cfg, &dir, "stop", r#"{"session_id":"s1"}"#).unwrap());
+        assert_eq!(out.get("decision").and_then(Value::as_str), Some("block"));
+        assert!(out
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap()
+            .contains("stele job j1"));
+        mh_core::inbox::write(&inbox, &rec).unwrap();
+        let active = r#"{"session_id":"s1","stop_hook_active":true}"#;
+        assert_eq!(run_hook(&cfg, &dir, "stop", active).unwrap(), "{}");
+        // And the next prompt carries it.
+        let t = context_of(&run_hook(&cfg, &dir, "prompt-submit", "{}").unwrap());
+        assert!(t.contains("stele job j1"), "{t}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
