@@ -260,6 +260,30 @@ pub fn run_command_env(
     timeout: Duration,
     env: &[(String, String)],
 ) -> Result<CmdOut, String> {
+    run_inner(program, args, cwd, timeout, env, None)
+}
+
+/// [`run_command`] with `input` written to the command's stdin (then
+/// closed), from a thread of its own so a command that does not read it
+/// cannot block the hook past the deadline.
+pub fn run_command_input(
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+    timeout: Duration,
+    input: &str,
+) -> Result<CmdOut, String> {
+    run_inner(program, args, cwd, timeout, &[], Some(input))
+}
+
+fn run_inner(
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+    timeout: Duration,
+    env: &[(String, String)],
+    input: Option<&str>,
+) -> Result<CmdOut, String> {
     let path = mh_core::project::find_command(program, cwd)
         .ok_or_else(|| format!("{program} not found on PATH or in ~/.cargo/bin; install it"))?;
     let mut cmd = Command::new(path);
@@ -275,7 +299,11 @@ pub fn run_command_env(
     cmd.envs(env.iter().map(|(k, v)| (k, v)));
     cmd.args(args)
         .current_dir(cwd)
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     own_group(&mut cmd);
@@ -291,6 +319,13 @@ pub fn run_command_env(
         running.push(child.id());
         (child, job)
     };
+    if let (Some(text), Some(mut pipe)) = (input, child.stdin.take()) {
+        let text = text.to_string();
+        // Dropping the pipe at the end closes the command's stdin.
+        std::thread::spawn(move || {
+            let _ = std::io::Write::write_all(&mut pipe, text.as_bytes());
+        });
+    }
     let result = finish(program, &mut child, job.as_ref(), timeout);
     RUNNING
         .lock()

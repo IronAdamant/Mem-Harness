@@ -269,7 +269,7 @@
       "phrases": ["remember this", "note to self", "dead end", "open question"] },
     { "question": "what is waiting, running, blocked on what", "tool": "libellus_board",
       "phrases": ["task board", "queue of lanes", "todo list", "what is blocked", "work queue"] },
-    { "question": "hand back so it survives a restart", "tool": "hub_complete_handoff", "also": ["hub_wait_for_handoff"],
+    { "question": "hand back so it survives a restart", "tool": "hub_hand_back", "also": ["hub_get_hand_backs"],
       "phrases": ["durable hand-back", "handoff", "hand over", "final report lost"] },
     { "question": "which agent has gone quiet", "tool": "hub_list_agents", "also": ["hub_heartbeat"],
       "phrases": ["silent agent", "stuck agent", "is the agent alive", "no call for minutes"] },
@@ -279,7 +279,12 @@
   "templates": {
     "plan_tokens": 300000,
     "handback_tokens": 350000,
+    "roles": {},
     "texts": {
+      "general": [
+        "Answers before you open files: {stele_find_references} (where is X, who uses it), {wikifier_get_dependents} (who breaks if this file changes), {chisel_diff_impact} (which tests to run). Not sure which tool: harness_ask.",
+        "Context: plan to end by {plan_tokens} tokens; hand back at {handback_tokens} tokens. The harness tells you when you pass each."
+      ],
       "builder": [
         "You are a BUILDER in <worktree>. Tools that save you time, and when:",
         "- Before opening a file to find something: {stele_find_definition} / {stele_find_references} <symbol>",
@@ -291,17 +296,17 @@
         "- A fact another agent needs: {relatum_new}; rules to follow: {relatum_get} <ids>",
         "- Long work: start it once and wait for it; never poll.",
         "Pass worktree_root on every code-tool call. If a tool says \"not ready\", do what it says once.",
-        "Context: plan to end by {plan_tokens} tokens; hand back at {handback_tokens} tokens, whatever state you are in."
+        "Context: plan to end by {plan_tokens} tokens; hand back at {handback_tokens} tokens, whatever state you are in. The harness tells you when you pass each."
       ],
       "reviewer": [
         "You are a REVIEWER. Change no code. In order:",
-        "- Check the builder's claims first: {adsertio_view} <ids>; unverified or refuted is a finding.",
+        "- Check the builder's claims first: {adsertio_view} tag=<lane> compact=true; unverified or refuted is a finding.",
         "- Changed lines no test holds: {probatio_mutate_diff} with a budget in minutes; each survivor is a finding.",
         "- What the change reaches: {stele_impact_radius}, {wikifier_get_dependents}; read those callers, not the whole crate.",
         "- Where is X, who uses X: {stele_find_references}",
         "- Rules to judge against: {relatum_get} <ids>",
         "Write findings to your report file as you confirm them.",
-        "Context: plan to end by {plan_tokens} tokens; hand back at {handback_tokens} tokens."
+        "Context: plan to end by {plan_tokens} tokens; hand back at {handback_tokens} tokens. The harness tells you when you pass each."
       ],
       "finisher": [
         "You are a FINISHER: run and record, change nothing.",
@@ -310,31 +315,31 @@
         "- State each result so it can be checked: {adsertio_claim} with the run's receipt",
         "- A gate on a commit: {trammel_verify_step} in a clean copy",
         "Report commands, exit codes and passed/failed from the summary files, not from memory.",
-        "Context: plan to end by {plan_tokens} tokens; hand back at {handback_tokens} tokens."
+        "Context: plan to end by {plan_tokens} tokens; hand back at {handback_tokens} tokens. The harness tells you when you pass each."
       ],
       "checker": [
         "You are a CHECKER: judge, fail closed. Change nothing.",
         "- Judge only what you were given; when you cannot tell, the verdict is fail.",
-        "- Claims you were pointed at: {adsertio_view} <ids>",
+        "- Claims you were pointed at: {adsertio_view} tag=<lane> compact=true",
         "- Rules to judge against: {relatum_get} <ids>",
         "First line: pass | fail. Then one line per reason.",
-        "Context: plan to end by {plan_tokens} tokens; hand back at {handback_tokens} tokens."
+        "Context: plan to end by {plan_tokens} tokens; hand back at {handback_tokens} tokens. The harness tells you when you pass each."
       ],
       "handback": [
         "Lane <name>, <worktree>, head <commit>, git status: clean | <n> files uncommitted (why)",
         "Done:      <item> - <commit> - <test that fails without it>            (one line each)",
-        "Claims:    <{adsertio_claim} ids>: \"suite <cmd> passed on <commit>\" with the run's receipt",
+        "Claims:    {adsertio_claim} tag=<lane>: \"suite <cmd> passed on <commit>\" with the run's receipt",
         "Tests run: <cmd> -> exit <n>, <passed>/<failed>      (from the summary file, not from memory)",
         "Untested:  {probatio_mutate_diff} on this diff: <N> changed lines, <M> not held: <file:line> ...",
         "Reaches:   {chisel_diff_impact}: <k> tests reached; all run? yes | no (which not)",
         "Not done:  <item> - why",
         "Doubts:    <one line each>",
         "For the lead: <decisions only the lead or owner can make>",
-        "Handoff:   <path to the note, or the {hub_complete_handoff} id>"
+        "Handoff:   <path to the note, or {hub_hand_back} with the summary>"
       ],
       "review": [
         "Review <branch> <base>..<head> against <earlier review file>. Only the answer and what it added.",
-        "1. Check the builder's claims ({adsertio_view} <ids>): any unverified or refuted is a finding.",
+        "1. Check the builder's claims ({adsertio_view} tag=<lane> compact=true): any unverified or refuted is a finding.",
         "2. Changed lines no test holds ({probatio_mutate_diff}, 15-minute budget): each is a finding.",
         "3. What the change reaches ({stele_impact_radius}, {wikifier_get_dependents} on changed shared types): read those callers, not the whole crate.",
         "4. Then attack: <three to six specific questions for this lane>.",
@@ -348,7 +353,7 @@
         "Before starting a lane -> {relatum_ls} for its scope (the lane starts from notes, not memory)",
         "Before sending a brief -> harness_lint_brief (what the brief makes the agent read)",
         "A decision made -> {relatum_new} (later briefs cite the id instead of pasting it)",
-        "A lane hands back -> {adsertio_view} its claims; read the Untested line",
+        "A lane hands back -> {adsertio_view} tag=<lane>; read the Untested line; {hub_get_hand_backs}",
         "Before a merge -> {chisel_diff_impact} since the working line; {wikifier_check_changes}",
         "After a merge -> {stele_index} the changed files; {chisel_update}; {wikifier_record_change}",
         "Before a gate or a push -> {trammel_verify_step} on the commit (a clean copy passes, with a receipt)"

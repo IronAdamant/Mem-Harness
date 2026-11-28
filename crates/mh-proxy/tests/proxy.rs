@@ -573,7 +573,7 @@ fn builtin_config_instructions_fit() {
         "who breaks if I change this file -> wikifier_get_dependents",
         "what is waiting, running, blocked on what -> libellus_board",
         "check the commit before a push or merge, keep the receipt -> trammel_verify_step",
-        "hand back so it survives a restart -> hub_complete_handoff",
+        "hand back so it survives a restart -> hub_hand_back",
         "which agent has gone quiet -> hub_list_agents",
         "several agents share one working tree; with a worktree each, skip them",
         "harness_ask",

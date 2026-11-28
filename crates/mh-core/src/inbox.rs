@@ -173,14 +173,19 @@ pub fn read(dir: &Path) -> Vec<(PathBuf, Record)> {
     out
 }
 
-/// [`read`], then remove each file read: what a hook prints once.
+/// [`read`], then remove each file read: what a hook prints once. Only the
+/// records whose file this call removed are returned, so two hooks running
+/// at once (two sessions in one project) never both print one job.
 pub fn take(dir: &Path) -> Vec<Record> {
-    read(dir)
+    claim(read(dir))
+}
+
+/// Remove each record's file and keep the records whose removal this call
+/// made (another process that removed one first prints it instead).
+pub fn claim(found: Vec<(PathBuf, Record)>) -> Vec<Record> {
+    found
         .into_iter()
-        .map(|(p, r)| {
-            let _ = std::fs::remove_file(p);
-            r
-        })
+        .filter_map(|(p, r)| std::fs::remove_file(p).ok().map(|_| r))
         .collect()
 }
 
@@ -255,6 +260,33 @@ mod tests {
         assert_eq!(taken.len(), 2);
         assert_eq!(taken[0], rec("b/c", "failed", "2026-11-29T06:02:00Z"));
         assert!(read(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two hooks read the same records at once: the one whose removal
+    /// fails (the other removed the file first) prints nothing.
+    #[test]
+    fn a_record_another_hook_took_is_not_printed_twice() {
+        let dir = std::env::temp_dir().join(format!("mh-inbox-claim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for job in ["x", "y"] {
+            let r = Record {
+                backend: "chisel".into(),
+                job_id: job.into(),
+                tool: String::new(),
+                status: "completed".into(),
+                summary: String::new(),
+                failed: false,
+                status_tool: String::new(),
+                started_at: String::new(),
+                ended_at: String::new(),
+            };
+            write(&dir, &r).unwrap();
+        }
+        let first = read(&dir);
+        let second = read(&dir);
+        assert_eq!(claim(first).len(), 2);
+        assert!(claim(second).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

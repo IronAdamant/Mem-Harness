@@ -405,20 +405,30 @@ fn run_section(
     }
 }
 
-/// The Setup section: stores `harness_init` would create, and stores the
-/// tools refuse (which it cannot fix).
-fn setup_section(cfg: &Config, project: &Path) -> Option<Section> {
+/// The Setup section: readiness (when known), stores `harness_init` would
+/// create for tools too old to make them on their first write, stores the
+/// tools refuse (which it cannot fix), and where working files go.
+fn setup_section(
+    cfg: &Config,
+    project: &Path,
+    ready: Option<&[crate::ready::Readiness]>,
+) -> Option<Section> {
     let mut absent = Vec::new();
     let mut lines = vec!["## Setup".to_string()];
     let mut refused = Vec::new();
+    // C5: a tool whose readiness says ready makes its store by itself.
+    let self_made = ready
+        .map(crate::start::made_on_first_write)
+        .unwrap_or_default();
     for (tool, state) in crate::stores::missing(&cfg.stores, project) {
         match state {
             State::Refused(why) => refused.push(format!("- {tool}: {}", one_line(&why, 240))),
+            _ if self_made.contains(&tool) => {}
             _ => absent.push(tool),
         }
     }
-    if absent.is_empty() && refused.is_empty() {
-        return None;
+    if let Some(list) = ready {
+        lines.extend(crate::start::ready_lines(cfg, list));
     }
     if !absent.is_empty() {
         lines.push(format!(
@@ -427,16 +437,51 @@ fn setup_section(cfg: &Config, project: &Path) -> Option<Section> {
         ));
     }
     lines.extend(refused);
-    Some(Section::new(5, "harness_init", lines))
+    lines.extend(crate::start::place_lines(cfg));
+    lines.extend(crate::protect::lines(cfg));
+    if lines.len() == 1 {
+        return None;
+    }
+    Some(Section::new(5, "harness_status", lines))
 }
 
-type Runner<'a> = dyn Fn(&str, &[&str], &Path, Duration) -> Result<CmdOut, String> + Sync + 'a;
+/// Runs a command for a brief section: (program, args, working directory, time limit).
+pub type Runner<'a> = dyn Fn(&str, &[&str], &Path, Duration) -> Result<CmdOut, String> + Sync + 'a;
 
 /// Build the brief with an injectable command runner (for tests). The
 /// sections are `cfg.brief_sections`, in order, each run on its own thread.
 pub fn compose_brief_with(cfg: &Config, project: &Path, agent: &str, run: &Runner) -> String {
+    compose_brief_extras(cfg, project, agent, run, &Extras::default())
+}
+
+/// A readiness check to run beside the sections.
+pub type ReadyFn<'a> = dyn Fn() -> Vec<crate::ready::Readiness> + Sync + 'a;
+
+/// What a brief may add beyond its configured sections.
+#[derive(Default)]
+pub struct Extras<'a> {
+    /// Readiness, run concurrently with the sections (a fresh check at
+    /// session start, the saved one for other briefs).
+    pub ready: Option<&'a ReadyFn<'a>>,
+    /// Lines under `## Since last session`: jobs that ended while nobody
+    /// asked, last session's calls.
+    pub news: Vec<String>,
+}
+
+const NEWS_HEADING: &str = "## Since last session";
+
+/// [`compose_brief_with`] plus readiness and news.
+pub fn compose_brief_extras(
+    cfg: &Config,
+    project: &Path,
+    agent: &str,
+    run: &Runner,
+    extras: &Extras,
+) -> String {
     let timeout = Duration::from_secs(cfg.brief.command_timeout_s.max(1));
+    let mut ready = None;
     let built: Vec<Option<Section>> = std::thread::scope(|s| {
+        let check = extras.ready.map(|f| s.spawn(f));
         let handles: Vec<_> = cfg
             .brief_sections
             .iter()
@@ -447,7 +492,7 @@ pub fn compose_brief_with(cfg: &Config, project: &Path, agent: &str, run: &Runne
                 )
             })
             .collect();
-        handles
+        let out = handles
             .into_iter()
             .map(|(spec, h)| {
                 let lines = h
@@ -455,17 +500,32 @@ pub fn compose_brief_with(cfg: &Config, project: &Path, agent: &str, run: &Runne
                     .unwrap_or_else(|_| Some(vec![format!("- {}: section panicked", spec.name)]))?;
                 Some(Section::new(spec.weight, &spec.tool, lines))
             })
-            .collect()
+            .collect();
+        ready = check.and_then(|h| h.join().ok());
+        out
     });
     let mut sections: Vec<Section> = Vec::new();
-    sections.extend(setup_section(cfg, project));
+    sections.extend(setup_section(cfg, project, ready.as_deref()));
+    if !extras.news.is_empty() {
+        let mut lines = vec![NEWS_HEADING.to_string()];
+        lines.extend(extras.news.iter().cloned());
+        sections.push(Section::new(30, "harness_status", lines));
+    }
     sections.extend(built.into_iter().flatten());
     assemble(agent, &sections, cfg.brief.budget_chars)
 }
 
-/// Build the brief by running the real tools in `project`.
+/// Build the brief by running the real tools in `project`, with the
+/// readiness the last session start saved (when it is recent).
 pub fn compose_brief(cfg: &Config, project: &Path, agent: &str) -> String {
-    compose_brief_with(cfg, project, agent, &run_command)
+    let saved = mh_core::inbox::harness_dir(project)
+        .and_then(|h| crate::start::load_ready(&h, crate::start::READY_MAX_AGE));
+    let f = || saved.clone().unwrap_or_default();
+    let extras = Extras {
+        ready: saved.as_ref().map(|_| &f as &ReadyFn),
+        news: Vec::new(),
+    };
+    compose_brief_extras(cfg, project, agent, &run_command, &extras)
 }
 
 #[cfg(test)]
@@ -750,7 +810,9 @@ mod tests {
         let out = compose_brief_with(&cfg, &dir, "explore-1", &golden_runner);
         let want = "# Mem-Harness brief for explore-1\n\n\
 ## Setup\n\
-- Not created yet here: relatum, libellus, adsertio. Call harness_init once before writing notes or claims.\n\n\
+- Not created yet here: relatum, libellus, adsertio. Call harness_init once before writing notes or claims.\n\
+- Working files (briefs, reports, run output) go in `.swarmwork/`, never in `.swarmnotes/` (only notes go there).\n\
+- Hub locks matter when several agents share one working tree; with a worktree each, skip them.\n\n\
 # Libellus brief for explore-1\n\n## Current state\n- state\n\n\
 ## Claims unverified or refuted\n- [unverified] c1: s\n\n\
 - chisel: chisel db locked\n\n";
@@ -779,6 +841,7 @@ mod tests {
             spec("gated", "gated-cli", ".nope"),
         ];
         cfg.stores.clear();
+        cfg.backends.clear();
         let dir = std::env::temp_dir().join(format!("mh-hooks-{}-text", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let runner = |prog: &str, a: &[&str], _: &Path, _: Duration| -> Result<CmdOut, String> {

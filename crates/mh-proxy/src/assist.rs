@@ -427,7 +427,7 @@ mod tests {
                 "check the commit before a push or merge and keep the receipt",
                 "trammel_verify_step",
             ),
-            ("hand back so it survives a restart", "hub_complete_handoff"),
+            ("hand back so it survives a restart", "hub_hand_back"),
             ("which agent has gone quiet", "hub_list_agents"),
             ("where is stream_seed defined", "stele_find_references"),
         ] {
