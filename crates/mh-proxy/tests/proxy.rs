@@ -1823,7 +1823,11 @@ fn call(h: &Harness, id: i64, name: &str, args: &str) -> Value {
     )
 }
 
-fn jobs_waiting(h: &Harness, id: i64) -> usize {
+fn jobs_waiting(h: &Harness, _id: i64) -> usize {
+    // A fresh id per call: `request` finds a reply by id, and an older
+    // reply with the same id would be read again.
+    static NEXT: AtomicU32 = AtomicU32::new(10_000);
+    let id = i64::from(NEXT.fetch_add(1, Ordering::SeqCst));
     let v = call(h, id, "harness_status", "{}");
     let st = parse(&text_of(&v)).unwrap();
     st.get("jobs")

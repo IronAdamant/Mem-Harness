@@ -170,6 +170,8 @@ pub struct Shared {
     /// The harness's folder for the project: inbox and usage files.
     data_dir: Option<PathBuf>,
     jobs: jobs::Table,
+    /// Orders a record's write against the agent collecting the job (leaf lock).
+    inbox_lock: Mutex<()>,
     counts: Mutex<Counts>,
     job_wait_s: u64,
     job_poll: Duration,
@@ -253,6 +255,7 @@ pub fn run<R: BufRead, W: Write + Send + 'static>(
         project: opts.project.clone(),
         data_dir: opts.data_dir.clone(),
         jobs: jobs::Table::default(),
+        inbox_lock: Mutex::new(()),
         counts: Mutex::new(counts),
         job_wait_s: opts.job_wait_s,
         job_poll: opts.job_poll,
@@ -1460,6 +1463,8 @@ impl Shared {
 
     /// The agent has a job's end: no record, and none left in the inbox.
     fn collected(&self, i: usize, id: &str) {
+        // With finish_job's write, so a record cannot land after this removal.
+        let _g = lock(&self.inbox_lock);
         self.jobs.collect(i, id);
         if let Some(dir) = &self.data_dir {
             inbox::remove(&inbox::dir(dir), self.backends()[i].name(), id);
@@ -1634,13 +1639,15 @@ impl Shared {
         if let Some(t) = self.jobs.token(i, id) {
             t.cancel();
         }
+        let status_tool = self.status_tool_of(i);
+        // Held over the check and the write; see `collected`.
+        let _g = lock(&self.inbox_lock);
         let Some((tool, started_at)) = self.jobs.finish(i, id) else {
             return;
         };
         let Some(dir) = &self.data_dir else { return };
         let backend = self.backends()[i].name().to_string();
-        let status_tool = self
-            .status_tool_of(i)
+        let status_tool = status_tool
             .map(|n| self.cfg.exposed_name(&backend, &n))
             .unwrap_or_default();
         let rec = inbox::Record {
