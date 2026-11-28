@@ -193,7 +193,21 @@ fn cmd_init() -> Result<(), String> {
 /// recorded, and the store folder names are kept out of git. Problems
 /// here are reported, never fatal.
 fn prepare(root: &Path, cfg: &Config) {
-    mh_hooks::set_child_env(cfg.storage_env(root));
+    // Every command: the store variables and MEM_HARNESS=1; a tool's own
+    // CLI also its MEM_HARNESS_TOOL_PREFIX (contract C3).
+    let mut common = cfg.storage_env(root);
+    common.push(("MEM_HARNESS".to_string(), "1".to_string()));
+    mh_hooks::set_child_env(common);
+    mh_hooks::set_program_env(
+        cfg.backends
+            .iter()
+            .filter_map(|b| {
+                let cli = b.ready.as_ref()?.command.first()?;
+                let stem = Path::new(cli).file_stem()?.to_string_lossy().to_lowercase();
+                Some((stem, cfg.harness_env(&b.name)))
+            })
+            .collect(),
+    );
     let mut kinds: Vec<mh_core::storage::Kind> = Vec::new();
     for st in cfg.backends.iter().filter_map(|b| b.storage.as_ref()) {
         if !kinds.contains(&st.kind) {

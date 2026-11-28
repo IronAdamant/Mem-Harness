@@ -111,9 +111,27 @@ pub struct BackendSpec {
     /// Where the backend keeps its store, when the harness places it
     /// outside the project (see [`crate::storage`]).
     pub storage: Option<StorageSpec>,
+    /// How to ask the tool whether it can answer for this project
+    /// (`<cli> ready --json`, contract C1).
+    pub ready: Option<ReadySpec>,
     /// The whole JSON object of this backend; kind-specific settings live
     /// under its `settings` key.
     pub raw: Value,
+}
+
+/// A backend's `ready` setting.
+#[derive(Clone, Debug)]
+pub struct ReadySpec {
+    /// The program and arguments, run in the project with the server's
+    /// environment; it prints one line of JSON (`ready`, `state`,
+    /// `summary`, `fix`). The program is also the tool's CLI, which gets
+    /// the tool's `MEM_HARNESS_TOOL_PREFIX` when the harness runs it.
+    pub command: Vec<String>,
+    /// The first version of the tool with `ready` and tool annotations;
+    /// named in the "upgrade" message when an older one cannot answer.
+    pub since: String,
+    /// Seconds the command may take.
+    pub timeout_s: u64,
 }
 
 impl BackendSpec {
@@ -136,6 +154,7 @@ impl BackendSpec {
             only_tools: Vec::new(),
             keep_children: false,
             storage: None,
+            ready: None,
             raw: Value::obj(vec![]),
         }
     }
@@ -208,7 +227,29 @@ pub struct Route {
     pub question: String,
     /// The exposed (prefixed) tool name.
     pub tool: String,
+    /// More tools for the same question (`harness_ask` returns them after `tool`).
+    pub also: Vec<String>,
+    /// Other ways agents put the question; `harness_ask` matches them too.
+    /// Not shown in the instructions, which must stay short.
+    pub phrases: Vec<String>,
 }
+
+/// The `templates` setting: texts `harness_template` returns, with
+/// `{<exposed tool name>}`, `{plan_tokens}` and `{handback_tokens}` filled
+/// in. A line naming a tool that is not on in this session is left out.
+/// Only the user's own config may set it (it is text the model reads).
+#[derive(Clone, Debug)]
+pub struct Templates {
+    /// Context at which an agent should plan to have finished.
+    pub plan_tokens: u64,
+    /// Context at which an agent hands back whatever state it is in.
+    pub handback_tokens: u64,
+    /// Kind -> lines.
+    pub texts: BTreeMap<String, Vec<String>>,
+}
+
+/// The variables a template line may use besides tool names.
+pub const TEMPLATE_VARS: &[&str] = &["plan_tokens", "handback_tokens"];
 
 #[derive(Clone, Debug)]
 pub struct BriefConfig {
@@ -243,6 +284,11 @@ pub struct Config {
     /// [`crate::storage::ensure_git_exclude`]): store folders that must
     /// never be committed, should a tool write one there anyway.
     pub git_exclude: Vec<String>,
+    pub templates: Templates,
+    /// The name Claude Code knows this server by (`claude mcp add ...
+    /// mem-harness`), for the `mcp__<server>__<tool>` names of an
+    /// agent definition's allow-list.
+    pub server_name: String,
     /// Where the config came from (`built-in`, a file path, plus any
     /// project overlay).
     pub source: String,
@@ -253,7 +299,7 @@ pub struct Config {
 /// profile the user defined and change brief settings. Everything that
 /// runs commands, hides tools, or writes text the model reads as the
 /// harness's guidance (`backends`, `stores`, `brief_sections`, `profiles`,
-/// `ownership`, `routes`) comes only from the user's own config.
+/// `ownership`, `routes`, `templates`) comes only from the user's own config.
 pub const PROJECT_KEYS: &[&str] = &["version", "profile", "brief", "main_agent"];
 
 const ALL_KEYS: &[&str] = &[
@@ -268,6 +314,8 @@ const ALL_KEYS: &[&str] = &[
     "stores",
     "brief_sections",
     "git_exclude",
+    "templates",
+    "server_name",
     "$comment",
 ];
 
@@ -428,20 +476,92 @@ impl Config {
     /// The backend as started for the project at `root`, with its extra
     /// environment: [`Config::backend_env`], plus its store folder through
     /// its `storage` variable, or its `storage` flag appended to `args`.
+    ///
+    /// Every server also gets every other backend's store variable (so
+    /// Adsertio resolves `trammel:` and `chisel:` evidence in the stores
+    /// the harness keeps outside the project), `MEM_HARNESS=1`, and
+    /// `MEM_HARNESS_TOOL_PREFIX` (see [`Config::tool_prefix`]).
     pub fn launch(&self, spec: &BackendSpec, root: &Path) -> (BackendSpec, Vec<(String, String)>) {
         let mut spec = spec.clone();
         let mut env = self.backend_env(&spec.name);
+        let put = |env: &mut Vec<(String, String)>, k: String, v: String| {
+            env.retain(|(ek, _)| ek != &k);
+            env.push((k, v));
+        };
+        for (k, v) in self.storage_env(root) {
+            put(&mut env, k, v);
+        }
         if let (Some(st), Some(dir)) = (spec.storage.clone(), self.storage_dir(&spec.name, root)) {
-            let dir = dir.to_string_lossy().into_owned();
-            if !st.env.is_empty() {
-                env.retain(|(k, _)| k != &st.env);
-                env.push((st.env, dir));
-            } else {
+            if st.env.is_empty() {
                 spec.args.push(st.arg);
-                spec.args.push(dir);
+                spec.args.push(dir.to_string_lossy().into_owned());
             }
         }
+        for (k, v) in self.harness_env(&spec.name) {
+            put(&mut env, k, v);
+        }
         (spec, env)
+    }
+
+    /// The two variables of contract C3 for a backend: `MEM_HARNESS=1`
+    /// and, when its exposed names are a plain prefix plus its own names,
+    /// `MEM_HARNESS_TOOL_PREFIX`.
+    pub fn harness_env(&self, backend: &str) -> Vec<(String, String)> {
+        let mut env = vec![("MEM_HARNESS".to_string(), "1".to_string())];
+        if let Some(p) = self.tool_prefix(backend) {
+            env.push(("MEM_HARNESS_TOOL_PREFIX".to_string(), p));
+        }
+        env
+    }
+
+    /// What the agent sees a backend's tool `X` as, minus `X`: `<name>_`
+    /// with no `strip_prefix`, empty when `strip_prefix` is `<name>_`
+    /// (`relatum_get` stays `relatum_get`). `None` when the exposed name
+    /// is not a prefix plus the tool's own name (a `strip_prefix` that is
+    /// not `<name>_`), or the backend is unknown.
+    pub fn tool_prefix(&self, backend: &str) -> Option<String> {
+        let b = self.backend(backend)?;
+        let own = format!("{}_", b.name);
+        if b.strip_prefix.is_empty() {
+            Some(own)
+        } else if b.strip_prefix == own {
+            Some(String::new())
+        } else {
+            None
+        }
+    }
+
+    /// The backend whose CLI is `program` (the program of its `ready`
+    /// command, compared by file name without extension).
+    pub fn backend_of_cli(&self, program: &str) -> Option<&BackendSpec> {
+        let stem = |p: &str| {
+            Path::new(p)
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_lowercase())
+                .unwrap_or_default()
+        };
+        let want = stem(program);
+        if want.is_empty() {
+            return None;
+        }
+        self.backends.iter().find(|b| {
+            b.ready
+                .as_ref()
+                .and_then(|r| r.command.first())
+                .is_some_and(|c| stem(c) == want)
+        })
+    }
+
+    /// The extra environment of a command the harness runs itself (a brief
+    /// section, a store's `init`, a `ready` check): every store variable,
+    /// `MEM_HARNESS=1`, and the tool prefix of the backend whose CLI it is.
+    pub fn command_env(&self, program: &str, root: &Path) -> Vec<(String, String)> {
+        let mut env = self.storage_env(root);
+        match self.backend_of_cli(program) {
+            Some(b) => env.extend(self.harness_env(&b.name)),
+            None => env.push(("MEM_HARNESS".to_string(), "1".to_string())),
+        }
+        env
     }
 
     /// The store variables of every backend that takes one, for commands
@@ -760,18 +880,38 @@ impl Config {
             }
         }
         for r in &self.routes {
-            if !self
-                .backends
-                .iter()
-                .any(|b| r.tool.starts_with(&format!("{}_", b.name)))
-            {
-                return Err(format!(
-                    "route {:?}: tool {:?} names no backend",
-                    r.question, r.tool
-                ));
+            for tool in std::iter::once(&r.tool).chain(&r.also) {
+                if !self.names_a_backend(tool) {
+                    return Err(format!(
+                        "route {:?}: tool {tool:?} names no backend",
+                        r.question
+                    ));
+                }
             }
         }
+        for (kind, lines) in &self.templates.texts {
+            for name in lines.iter().flat_map(|l| placeholders(l)) {
+                if !TEMPLATE_VARS.contains(&name) && !self.names_a_backend(name) {
+                    return Err(format!(
+                        "templates.texts.{kind}: {{{name}}} is neither a tool of a backend nor one of {}",
+                        TEMPLATE_VARS.join(", ")
+                    ));
+                }
+            }
+        }
+        if self.templates.handback_tokens < self.templates.plan_tokens {
+            return Err("templates: handback_tokens must be at least plan_tokens".into());
+        }
         Ok(())
+    }
+
+    /// Does an exposed tool name start with `<backend>_` (or `harness_`)?
+    fn names_a_backend(&self, tool: &str) -> bool {
+        tool.starts_with("harness_")
+            || self
+                .backends
+                .iter()
+                .any(|b| tool.starts_with(&format!("{}_", b.name)))
     }
 }
 
@@ -857,6 +997,79 @@ fn known_keys(v: &Value, known: &[&str], ctx: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn ready_spec(v: &Value, ctx: &str) -> Result<ReadySpec, String> {
+    if v.as_object().is_none() {
+        return Err(format!("{ctx}: object expected"));
+    }
+    known_keys(v, &["command", "since", "timeout_s"], ctx)?;
+    let command = str_list(v.get("command"), &format!("{ctx}.command"))?;
+    if command.first().is_none_or(|c| c.trim().is_empty()) {
+        return Err(format!(
+            "{ctx}.command: the program and its arguments expected"
+        ));
+    }
+    Ok(ReadySpec {
+        command,
+        since: opt_str(v, "since"),
+        timeout_s: int_in(v, "timeout_s", 5, 1, 60, ctx)?,
+    })
+}
+
+fn templates(v: Option<&Value>) -> Result<Templates, String> {
+    let empty = Value::obj(vec![]);
+    let v = v.unwrap_or(&empty);
+    if v.as_object().is_none() {
+        return Err("\"templates\" must be an object".into());
+    }
+    known_keys(v, &["plan_tokens", "handback_tokens", "texts"], "templates")?;
+    let mut texts = BTreeMap::new();
+    if let Some(t) = v.get("texts") {
+        for (kind, lines) in t.as_object().ok_or("templates.texts: object expected")? {
+            if !valid_name(kind) {
+                return Err(format!(
+                    "templates.texts: kind {kind:?}: use a-z, 0-9 and '-'"
+                ));
+            }
+            texts.insert(
+                kind.clone(),
+                str_list(Some(lines), &format!("templates.texts.{kind}"))?,
+            );
+        }
+    }
+    Ok(Templates {
+        plan_tokens: int_in(v, "plan_tokens", 300_000, 1_000, 10_000_000, "templates")?,
+        handback_tokens: int_in(
+            v,
+            "handback_tokens",
+            350_000,
+            1_000,
+            10_000_000,
+            "templates",
+        )?,
+        texts,
+    })
+}
+
+/// The `{name}` placeholders of a template line, in order.
+pub fn placeholders(line: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = line;
+    while let Some(open) = rest.find('{') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('}') else { break };
+        let name = &after[..close];
+        if !name.is_empty()
+            && name
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_' || c == b'-')
+        {
+            out.push(name);
+        }
+        rest = &after[close + 1..];
+    }
+    out
 }
 
 /// An environment variable name: letters, digits and `_`, not starting with a digit.
@@ -1046,6 +1259,7 @@ fn parse_config(v: &Value, _source: &str) -> Result<Config, String> {
                 "only_tools",
                 "keep_children",
                 "storage",
+                "ready",
                 "settings",
             ],
             &ctx,
@@ -1111,6 +1325,10 @@ fn parse_config(v: &Value, _source: &str) -> Result<Config, String> {
                 None => None,
                 Some(st) => Some(storage_spec(st, &format!("{ctx}.storage"))?),
             },
+            ready: match b.get("ready") {
+                None | Some(Value::Null) => None,
+                Some(r) => Some(ready_spec(r, &format!("{ctx}.ready"))?),
+            },
             raw: b.clone(),
         });
     }
@@ -1156,10 +1374,12 @@ fn parse_config(v: &Value, _source: &str) -> Result<Config, String> {
             .enumerate()
         {
             let ctx = format!("routes[{i}]");
-            known_keys(r, &["question", "tool"], &ctx)?;
+            known_keys(r, &["question", "tool", "also", "phrases"], &ctx)?;
             routes.push(Route {
                 question: str_field(r, "question", &ctx)?,
                 tool: str_field(r, "tool", &ctx)?,
+                also: str_list(r.get("also"), &format!("{ctx}.also"))?,
+                phrases: str_list(r.get("phrases"), &format!("{ctx}.phrases"))?,
             });
         }
     }
@@ -1271,6 +1491,23 @@ fn parse_config(v: &Value, _source: &str) -> Result<Config, String> {
                 }
             }
             list
+        },
+        templates: templates(v.get("templates"))?,
+        server_name: match v.get("server_name") {
+            None => "mem-harness".to_string(),
+            Some(s) => {
+                let s = s.as_str().ok_or("\"server_name\" must be a string")?;
+                if s.is_empty()
+                    || !s
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+                {
+                    return Err(format!(
+                        "server_name {s:?}: letters, digits, '-' and '_' only"
+                    ));
+                }
+                s.to_string()
+            }
         },
         source: _source.to_string(),
     })
@@ -1509,6 +1746,69 @@ mod review_tests {
         assert!(e.contains("heading"), "{e}");
     }
 
+    #[test]
+    fn ready_routes_templates_and_excludes_are_in_config() {
+        let c = Config::builtin();
+        for b in &c.backends {
+            let r = b
+                .ready
+                .as_ref()
+                .unwrap_or_else(|| panic!("{} has no ready", b.name));
+            assert_eq!(&r.command[1..], ["ready", "--json"], "{}", b.name);
+            assert!(!r.since.is_empty());
+            assert_eq!(c.backend_of_cli(&r.command[0]).unwrap().name, b.name);
+        }
+        for want in [".probatio", ".swarmwork"] {
+            assert!(c.git_exclude.iter().any(|g| g == want), "{want}");
+        }
+        for kind in [
+            "builder", "reviewer", "finisher", "checker", "handback", "review", "lead",
+        ] {
+            assert!(c.templates.texts.contains_key(kind), "{kind}");
+        }
+        assert_eq!(
+            (c.templates.plan_tokens, c.templates.handback_tokens),
+            (300_000, 350_000)
+        );
+        let probatio = c
+            .routes
+            .iter()
+            .find(|r| r.tool == "probatio_mutate_diff")
+            .unwrap();
+        assert!(probatio
+            .phrases
+            .iter()
+            .any(|p| p == "tests that cannot fail"));
+        assert_eq!(c.server_name, "mem-harness");
+        // A template may only name tools of known backends.
+        let e = with(|v| {
+            let t = v.get_mut("templates").unwrap().get_mut("texts").unwrap();
+            t.set(
+                "builder",
+                mh_json::parse(r#"["use {nosuch_tool}"]"#).unwrap(),
+            );
+        })
+        .unwrap_err();
+        assert!(e.contains("nosuch_tool"), "{e}");
+        let e = with(|v| {
+            let Some(Value::Array(list)) = v.get_mut("routes") else {
+                panic!()
+            };
+            list[0].set("also", mh_json::parse(r#"["nosuch_x"]"#).unwrap());
+        })
+        .unwrap_err();
+        assert!(e.contains("names no backend"), "{e}");
+        let e = with(|v| {
+            backend_mut(v, "stele").set("ready", mh_json::parse(r#"{"command":[]}"#).unwrap())
+        })
+        .unwrap_err();
+        assert!(e.contains("ready.command"), "{e}");
+        assert_eq!(
+            placeholders("a {stele_x} b {plan_tokens} {Not} {}"),
+            ["stele_x", "plan_tokens"]
+        );
+    }
+
     /// Env and files are process-wide, so every `load` case runs here, in order.
     #[test]
     fn load_trusts_only_the_users_config() {
@@ -1531,6 +1831,11 @@ mod review_tests {
         let e = Config::load(&project).unwrap_err();
         assert!(e.contains("cannot set it"), "{e}");
         std::fs::write(&overlay, r#"{"brief_sections":[]}"#).unwrap();
+        assert!(Config::load(&project)
+            .unwrap_err()
+            .contains("cannot set it"));
+        // Nor write the role cards and templates the model reads.
+        std::fs::write(&overlay, r#"{"templates":{"texts":{"builder":["x"]}}}"#).unwrap();
         assert!(Config::load(&project)
             .unwrap_err()
             .contains("cannot set it"));

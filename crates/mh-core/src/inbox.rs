@@ -1,0 +1,260 @@
+//! The harness's own files for a project, and the job inbox.
+//!
+//! A backend's long call may answer early with a `job_id` (contract C6).
+//! The proxy then waits on that job itself and, when it ends, writes one
+//! small record here, so the next hook can tell the agent even though
+//! nobody asked. Records live in `<data base>/<project id>/_harness/inbox/`
+//! ([`dir`]), one JSON file per job ([`Record`]). The hooks print and
+//! remove them ([`take`]); a failed job comes first.
+
+use crate::storage::{self, Kind};
+use mh_json::Value;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// The harness's own folder for project `root`: `_harness` under the
+/// project's data folder (a backend name cannot start with `_`, so no
+/// backend's store is ever here).
+pub fn harness_dir(root: &Path) -> Option<PathBuf> {
+    storage::store_dir(Kind::Data, root, "_harness")
+}
+
+/// The inbox folder inside a harness folder.
+pub fn dir(harness: &Path) -> PathBuf {
+    harness.join("inbox")
+}
+
+/// One finished (or lost) job.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Record {
+    /// The backend's name (`probatio`).
+    pub backend: String,
+    pub job_id: String,
+    /// The exposed tool whose reply carried the job (`probatio_mutate_diff`).
+    pub tool: String,
+    /// The job's last status: `completed`, `failed`, `cancelled`,
+    /// `not_found`, or the harness's own `lost` (the backend stopped or
+    /// restarted before the job ended, or the session ended first) and
+    /// `unknown` (still running when the harness stopped watching).
+    pub status: String,
+    /// One line from the job's own answer, or the harness's reason.
+    pub summary: String,
+    /// True for `failed`, `not_found` and `lost`: printed first.
+    pub failed: bool,
+    /// The exposed name of the call that reads the full result.
+    pub status_tool: String,
+    /// UTC, `YYYY-MM-DDTHH:MM:SSZ`.
+    pub started_at: String,
+    pub ended_at: String,
+}
+
+/// Is `status` one the record marks as failed?
+pub fn is_failure(status: &str) -> bool {
+    matches!(status, "failed" | "not_found" | "lost")
+}
+
+impl Record {
+    pub fn to_value(&self) -> Value {
+        Value::obj(vec![
+            ("backend", Value::str(self.backend.clone())),
+            ("job_id", Value::str(self.job_id.clone())),
+            ("tool", Value::str(self.tool.clone())),
+            ("status", Value::str(self.status.clone())),
+            ("failed", Value::Bool(self.failed)),
+            ("summary", Value::str(self.summary.clone())),
+            ("status_tool", Value::str(self.status_tool.clone())),
+            ("started_at", Value::str(self.started_at.clone())),
+            ("ended_at", Value::str(self.ended_at.clone())),
+        ])
+    }
+
+    pub fn from_value(v: &Value) -> Option<Record> {
+        let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+        let status = s("status")?;
+        Some(Record {
+            backend: s("backend")?,
+            job_id: s("job_id")?,
+            tool: s("tool").unwrap_or_default(),
+            failed: v
+                .get("failed")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| is_failure(&status)),
+            status,
+            summary: s("summary").unwrap_or_default(),
+            status_tool: s("status_tool").unwrap_or_default(),
+            started_at: s("started_at").unwrap_or_default(),
+            ended_at: s("ended_at").unwrap_or_default(),
+        })
+    }
+
+    /// One line for a hook to print, for example
+    /// `probatio job j-7 FAILED: baseline tests fail (probatio_job_status job_id="j-7" for the rest)`.
+    pub fn line(&self) -> String {
+        let state = if self.failed {
+            self.status.to_uppercase()
+        } else {
+            self.status.clone()
+        };
+        let mut out = format!("{} job {} {state}", self.backend, self.job_id);
+        if !self.tool.is_empty() {
+            out.push_str(&format!(" (from {})", self.tool));
+        }
+        if !self.summary.is_empty() {
+            out.push_str(&format!(": {}", self.summary));
+        }
+        if !self.status_tool.is_empty() && self.status != "lost" {
+            out.push_str(&format!(
+                "; the result: {} job_id={:?} waitSeconds=0",
+                self.status_tool, self.job_id
+            ));
+        }
+        out
+    }
+}
+
+/// The file a job's record is kept in: backend, a cleaned job id, and a
+/// hash of the raw id (two ids that clean alike stay apart).
+pub fn file_name(backend: &str, job_id: &str) -> String {
+    let clean: String = job_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(40)
+        .collect();
+    let mut h: u32 = 0x811c_9dc5;
+    for b in job_id.bytes() {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    format!("{backend}-{clean}-{h:08x}.json")
+}
+
+/// Write a record into the inbox folder `dir`, creating it.
+pub fn write(dir: &Path, rec: &Record) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let path = dir.join(file_name(&rec.backend, &rec.job_id));
+    std::fs::write(&path, rec.to_value().to_json() + "\n")
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// Remove a job's record, if there is one (the agent read the result itself).
+pub fn remove(dir: &Path, backend: &str, job_id: &str) {
+    let _ = std::fs::remove_file(dir.join(file_name(backend, job_id)));
+}
+
+/// Every record in `dir` with its file: failed ones first, then by end time.
+/// A file that does not parse (being written) is skipped.
+pub fn read(dir: &Path) -> Vec<(PathBuf, Record)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(PathBuf, Record)> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .filter_map(|p| {
+            let text = std::fs::read_to_string(&p).ok()?;
+            let v = mh_json::parse(text.trim()).ok()?;
+            Some((p, Record::from_value(&v)?))
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.1.failed
+            .cmp(&a.1.failed)
+            .then_with(|| a.1.ended_at.cmp(&b.1.ended_at))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    out
+}
+
+/// [`read`], then remove each file read: what a hook prints once.
+pub fn take(dir: &Path) -> Vec<Record> {
+    read(dir)
+        .into_iter()
+        .map(|(p, r)| {
+            let _ = std::fs::remove_file(p);
+            r
+        })
+        .collect()
+}
+
+/// Now, in UTC, as `YYYY-MM-DDTHH:MM:SSZ`.
+pub fn utc_now() -> String {
+    utc(SystemTime::now())
+}
+
+/// A time in UTC as `YYYY-MM-DDTHH:MM:SSZ` (times before 1970 print as 1970).
+pub fn utc(t: SystemTime) -> String {
+    let secs = t
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (days, rest) = (secs / 86_400, secs % 86_400);
+    // Days to a civil date (H. Hinnant's algorithm), for days >= 0.
+    let z = days as i64 + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rest / 3600,
+        rest / 60 % 60,
+        rest % 60
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn utc_dates() {
+        assert_eq!(utc(UNIX_EPOCH), "1970-01-01T00:00:00Z");
+        let t = UNIX_EPOCH + Duration::from_secs(1_795_933_680);
+        assert_eq!(utc(t), "2026-11-29T06:28:00Z");
+        let leap = UNIX_EPOCH + Duration::from_secs(951_782_400);
+        assert_eq!(utc(leap), "2000-02-29T00:00:00Z");
+    }
+
+    #[test]
+    fn records_round_trip_failed_first_and_take_clears() {
+        let dir = std::env::temp_dir().join(format!("mh-inbox-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rec = |job: &str, status: &str, end: &str| Record {
+            backend: "probatio".into(),
+            job_id: job.into(),
+            tool: "probatio_mutate_diff".into(),
+            status: status.into(),
+            summary: format!("{status} summary"),
+            failed: is_failure(status),
+            status_tool: "probatio_job_status".into(),
+            started_at: "2026-11-29T06:00:00Z".into(),
+            ended_at: end.into(),
+        };
+        write(&dir, &rec("a", "completed", "2026-11-29T06:01:00Z")).unwrap();
+        write(&dir, &rec("b/c", "failed", "2026-11-29T06:02:00Z")).unwrap();
+        write(&dir, &rec("d", "completed", "2026-11-29T06:00:30Z")).unwrap();
+        std::fs::write(dir.join("half.json"), "{\"backend\":").unwrap();
+        let got: Vec<String> = read(&dir).into_iter().map(|(_, r)| r.job_id).collect();
+        assert_eq!(got, ["b/c", "d", "a"]);
+        assert!(read(&dir)[0].1.line().contains("FAILED"));
+        remove(&dir, "probatio", "d");
+        let taken = take(&dir);
+        assert_eq!(taken.len(), 2);
+        assert_eq!(taken[0], rec("b/c", "failed", "2026-11-29T06:02:00Z"));
+        assert!(read(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

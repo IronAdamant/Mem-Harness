@@ -118,6 +118,25 @@ pub fn set_child_env(env: Vec<(String, String)>) {
     let _ = CHILD_ENV.set(env);
 }
 
+/// Variables for one program only, applied after [`set_child_env`]'s:
+/// (program file name without extension, lower case; its variables).
+static PROGRAM_ENV: std::sync::OnceLock<Vec<(String, Vec<(String, String)>)>> =
+    std::sync::OnceLock::new();
+
+/// Give each named program its own extra variables from now on (a tool's
+/// CLI gets its `MEM_HARNESS_TOOL_PREFIX`, see `Config::command_env`).
+/// Programs are matched by file name without extension. The first call wins.
+pub fn set_program_env(env: Vec<(String, Vec<(String, String)>)>) {
+    let _ = PROGRAM_ENV.set(env);
+}
+
+fn program_stem(program: &str) -> String {
+    Path::new(program)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_lowercase())
+        .unwrap_or_default()
+}
+
 /// Set once [`adopt_orphans`] made this process a subreaper.
 static SUBREAPER: AtomicBool = AtomicBool::new(false);
 
@@ -228,12 +247,30 @@ pub fn run_command(
     cwd: &Path,
     timeout: Duration,
 ) -> Result<CmdOut, String> {
+    run_command_env(program, args, cwd, timeout, &[])
+}
+
+/// [`run_command`] with `env` set on top of the variables every command gets.
+pub fn run_command_env(
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+    timeout: Duration,
+    env: &[(String, String)],
+) -> Result<CmdOut, String> {
     let path = mh_core::project::find_command(program, cwd)
         .ok_or_else(|| format!("{program} not found on PATH or in ~/.cargo/bin; install it"))?;
     let mut cmd = Command::new(path);
-    if let Some(env) = CHILD_ENV.get() {
-        cmd.envs(env.iter().map(|(k, v)| (k, v)));
+    if let Some(common) = CHILD_ENV.get() {
+        cmd.envs(common.iter().map(|(k, v)| (k, v)));
     }
+    if let Some(per) = PROGRAM_ENV.get() {
+        let stem = program_stem(program);
+        for (_, vars) in per.iter().filter(|(p, _)| *p == stem) {
+            cmd.envs(vars.iter().map(|(k, v)| (k, v)));
+        }
+    }
+    cmd.envs(env.iter().map(|(k, v)| (k, v)));
     cmd.args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())

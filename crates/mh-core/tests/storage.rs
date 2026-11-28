@@ -110,7 +110,9 @@ fn launch_adds_the_store_by_variable_or_flag() {
     // A backend without the setting is started as configured.
     let (s, env) = cfg.launch(&spec("relatum"), &root);
     assert_eq!(s.args, spec("relatum").args);
-    assert_eq!(env, cfg.backend_env("relatum"));
+    for pair in cfg.backend_env("relatum") {
+        assert!(env.contains(&pair), "{pair:?} missing from {env:?}");
+    }
     // Commands the harness runs get every store variable.
     let vars: Vec<String> = cfg.storage_env(&root).into_iter().map(|(k, _)| k).collect();
     assert_eq!(
@@ -121,6 +123,67 @@ fn launch_adds_the_store_by_variable_or_flag() {
             "TRAMMEL_DB_PATH"
         ]
     );
+}
+
+/// C8: Adsertio's server finds the Trammel and Chisel stores the harness
+/// keeps outside the project, so `trammel:` and `chisel:` evidence resolves.
+#[test]
+fn adsertio_gets_the_trammel_and_chisel_stores() {
+    let root = project("evidence");
+    let cfg = Config::builtin();
+    let spec = cfg.backend("adsertio").unwrap().clone();
+    let (_, env) = cfg.launch(&spec, &root);
+    for (var, backend) in [
+        ("TRAMMEL_DB_PATH", "trammel"),
+        ("CHISEL_STORAGE_DIR", "chisel"),
+    ] {
+        let want = cfg.storage_dir(backend, &root).unwrap();
+        assert!(
+            env.iter().any(|(k, v)| k == var && Path::new(v) == want),
+            "{var} missing: {env:?}"
+        );
+    }
+    // And so do the Adsertio commands the harness runs itself.
+    let cmd = cfg.command_env("adsertio", &root);
+    assert!(cmd.iter().any(|(k, _)| k == "TRAMMEL_DB_PATH"));
+    assert!(cmd.iter().any(|(k, _)| k == "CHISEL_STORAGE_DIR"));
+}
+
+/// C3: every server and command learns it runs behind the harness and the
+/// prefix that turns its own tool names into the exposed ones.
+#[test]
+fn every_backend_is_told_its_prefix() {
+    let root = project("prefix");
+    let cfg = Config::builtin();
+    let get = |env: &[(String, String)], k: &str| {
+        env.iter().find(|(ek, _)| ek == k).map(|(_, v)| v.clone())
+    };
+    for b in &cfg.backends {
+        let (_, env) = cfg.launch(b, &root);
+        assert_eq!(get(&env, "MEM_HARNESS").as_deref(), Some("1"), "{}", b.name);
+        let prefix = get(&env, "MEM_HARNESS_TOOL_PREFIX").unwrap();
+        // The prefix plus a native name is the exposed name.
+        let native = format!("{}thing", b.strip_prefix);
+        assert_eq!(
+            format!("{prefix}{native}"),
+            cfg.exposed_name(&b.name, &native),
+            "{}",
+            b.name
+        );
+    }
+    assert_eq!(cfg.tool_prefix("stele").as_deref(), Some("stele_"));
+    assert_eq!(cfg.tool_prefix("relatum").as_deref(), Some(""));
+    // Commands: the CLI of a backend gets that backend's prefix.
+    let env = cfg.command_env("chisel", &root);
+    assert_eq!(
+        get(&env, "MEM_HARNESS_TOOL_PREFIX").as_deref(),
+        Some("chisel_")
+    );
+    let env = cfg.command_env("libellus.exe", &root);
+    assert_eq!(get(&env, "MEM_HARNESS_TOOL_PREFIX").as_deref(), Some(""));
+    let env = cfg.command_env("git", &root);
+    assert_eq!(get(&env, "MEM_HARNESS").as_deref(), Some("1"));
+    assert_eq!(get(&env, "MEM_HARNESS_TOOL_PREFIX"), None);
 }
 
 fn with_backend_storage(storage: &str) -> Result<Config, String> {

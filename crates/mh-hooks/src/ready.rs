@@ -1,0 +1,380 @@
+//! Readiness: can each backend answer for this project? (contract C1)
+//!
+//! "Up" only says a server process answered `initialize`; an empty index
+//! answers too. So each backend's `ready` command (`<cli> ready --json`,
+//! from its `ready` setting) is run in the project, with the environment
+//! and store setting its server gets, all at once and each under its own
+//! short time limit. It prints one line of JSON: `ready`, `state`,
+//! `summary`, `fix`. A tool too old to have the command, or one that
+//! cannot tell, is `unknown`, with the version to upgrade to: never a guess.
+//!
+//! `harness_status`, `mem-harness doctor` and the brief all call [`check`].
+
+use crate::run::{run_command_env, CmdOut};
+use mh_core::{BackendSpec, Config};
+use mh_json::Value;
+use std::path::Path;
+use std::time::Duration;
+
+/// The states of contract C1, plus the harness's own `unknown`.
+pub const STATES: &[&str] = &[
+    "ready", "empty", "missing", "stale", "building", "damaged", "unknown",
+];
+
+/// Longest `summary` or `fix` kept from a tool's answer.
+const MAX_TEXT: usize = 200;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Readiness {
+    pub backend: String,
+    /// The program run (the tool's CLI), empty without a `ready` setting.
+    pub cli: String,
+    /// `None`: unknown (no command, too old, or it could not tell).
+    pub ready: Option<bool>,
+    /// One of [`STATES`].
+    pub state: String,
+    pub summary: String,
+    /// The one call or command that makes it ready, as the tool gave it.
+    pub fix: Option<String>,
+    /// The tool's version, when its answer gave one.
+    pub version: Option<String>,
+}
+
+impl Readiness {
+    fn unknown(backend: &str, cli: &str, summary: String) -> Readiness {
+        Readiness {
+            backend: backend.to_string(),
+            cli: cli.to_string(),
+            ready: None,
+            state: "unknown".into(),
+            summary,
+            fix: None,
+            version: None,
+        }
+    }
+
+    pub fn to_value(&self) -> Value {
+        let opt = |s: &Option<String>| s.clone().map(Value::str).unwrap_or(Value::Null);
+        Value::obj(vec![
+            ("ready", self.ready.map(Value::Bool).unwrap_or(Value::Null)),
+            ("state", Value::str(self.state.clone())),
+            ("summary", Value::str(self.summary.clone())),
+            ("fix", opt(&self.fix)),
+            ("version", opt(&self.version)),
+        ])
+    }
+
+    /// One line: `stele: not ready (empty): 0 documents indexed; fix: stele_index ...`.
+    pub fn line(&self) -> String {
+        let head = match self.ready {
+            Some(true) => "ready".to_string(),
+            Some(false) => format!("not ready ({})", self.state),
+            None => "unknown".to_string(),
+        };
+        let mut out = format!("{}: {head}", self.backend);
+        if !self.summary.is_empty() {
+            out.push_str(&format!(": {}", self.summary));
+        }
+        if let Some(f) = &self.fix {
+            out.push_str(&format!("; fix: {f}"));
+        }
+        out
+    }
+}
+
+/// Runs a program: (program, args, working directory, time limit, extra
+/// environment). [`check`] uses the real one; tests pass their own.
+pub type Runner<'a> = dyn Fn(&str, &[&str], &Path, Duration, &[(String, String)]) -> Result<CmdOut, String>
+    + Sync
+    + 'a;
+
+/// Every backend's readiness, in config order, run concurrently.
+pub fn check(cfg: &Config, root: &Path) -> Vec<Readiness> {
+    check_with(cfg, root, &run_command_env)
+}
+
+/// [`check`] with another runner.
+pub fn check_with(cfg: &Config, root: &Path, run: &Runner<'_>) -> Vec<Readiness> {
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = cfg
+            .backends
+            .iter()
+            .map(|b| scope.spawn(move || check_one(cfg, b, root, run)))
+            .collect();
+        handles
+            .into_iter()
+            .zip(&cfg.backends)
+            .map(|(h, b)| {
+                h.join().unwrap_or_else(|_| {
+                    Readiness::unknown(&b.name, "", "the readiness check panicked".into())
+                })
+            })
+            .collect()
+    })
+}
+
+/// The command a backend's readiness is asked with, and its extra
+/// environment: the server's (store, disable list, `MEM_HARNESS`, tool
+/// prefix), and its store flag when the store is passed as one.
+pub fn command_for(
+    cfg: &Config,
+    b: &BackendSpec,
+    root: &Path,
+) -> Option<(Vec<String>, Vec<(String, String)>)> {
+    let spec = b.ready.as_ref()?;
+    let (_, env) = cfg.launch(b, root);
+    let mut argv = spec.command.clone();
+    if let (Some(st), Some(dir)) = (&b.storage, cfg.storage_dir(&b.name, root)) {
+        if !st.arg.is_empty() {
+            argv.push(st.arg.clone());
+            argv.push(dir.to_string_lossy().into_owned());
+        }
+    }
+    Some((argv, env))
+}
+
+fn check_one(cfg: &Config, b: &BackendSpec, root: &Path, run: &Runner<'_>) -> Readiness {
+    let Some(spec) = &b.ready else {
+        return Readiness::unknown(
+            &b.name,
+            "",
+            "unknown: no ready command is configured for it (backends[].ready)".into(),
+        );
+    };
+    let Some((argv, env)) = command_for(cfg, b, root) else {
+        return Readiness::unknown(&b.name, "", "unknown: no ready command".into());
+    };
+    let args: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
+    let res = run(
+        &argv[0],
+        &args,
+        root,
+        Duration::from_secs(spec.timeout_s),
+        &env,
+    );
+    parse(&b.name, &argv[0], &spec.since, res)
+}
+
+fn clean(s: &str) -> String {
+    let flat: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let flat = flat.trim();
+    if flat.len() <= MAX_TEXT {
+        return flat.to_string();
+    }
+    let mut cut = MAX_TEXT;
+    while !flat.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}...", &flat[..cut])
+}
+
+fn upgrade(backend: &str, since: &str) -> String {
+    if since.is_empty() {
+        format!("unknown: upgrade {backend} to a version with `ready --json`")
+    } else {
+        format!("unknown: upgrade {backend} to {since} or later")
+    }
+}
+
+/// Read a `ready` command's result. Exit 0 with a JSON line holding a
+/// boolean `ready` is an answer; anything else is `unknown`, and says why.
+pub fn parse(backend: &str, cli: &str, since: &str, res: Result<CmdOut, String>) -> Readiness {
+    let out = match res {
+        Ok(o) => o,
+        Err(e) if e.contains("not found") => {
+            return Readiness::unknown(
+                backend,
+                cli,
+                format!("unknown: {cli} is not installed ({e})"),
+            )
+        }
+        Err(e) => return Readiness::unknown(backend, cli, format!("unknown: {}", clean(&e))),
+    };
+    let answer = out.stdout.lines().find_map(|l| {
+        let v = mh_json::parse(l.trim()).ok()?;
+        v.get("ready")?.as_bool()?;
+        Some(v)
+    });
+    let Some(v) = answer else {
+        let why = out
+            .stderr
+            .lines()
+            .chain(out.stdout.lines())
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .map(clean)
+            .unwrap_or_default();
+        let mut summary = upgrade(backend, since);
+        if out.code != Some(0) || !why.is_empty() {
+            summary.push_str(&format!(
+                " (`{cli} ready --json` exited {}{}{})",
+                out.code
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "on a signal".into()),
+                if why.is_empty() { "" } else { ": " },
+                why
+            ));
+        }
+        return Readiness::unknown(backend, cli, summary);
+    };
+    let ready = v.get("ready").and_then(Value::as_bool);
+    let state = v
+        .get("state")
+        .and_then(Value::as_str)
+        .filter(|s| STATES.contains(s))
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if ready == Some(true) {
+                "ready"
+            } else {
+                "unknown"
+            }
+            .to_string()
+        });
+    let text = |k: &str| {
+        v.get(k)
+            .and_then(Value::as_str)
+            .map(clean)
+            .filter(|s| !s.is_empty())
+    };
+    Readiness {
+        backend: backend.to_string(),
+        cli: cli.to_string(),
+        ready,
+        state,
+        summary: text("summary").unwrap_or_default(),
+        fix: text("fix"),
+        version: text("version"),
+    }
+}
+
+/// `{"<backend>": {ready, state, summary, fix, version}, ...}` in order.
+pub fn to_json(list: &[Readiness]) -> Value {
+    let mut v = Value::obj(vec![]);
+    for r in list {
+        v.set(&r.backend, r.to_value());
+    }
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    fn out(code: i32, stdout: &str, stderr: &str) -> Result<CmdOut, String> {
+        Ok(CmdOut {
+            code: Some(code),
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        })
+    }
+
+    #[test]
+    fn answers_are_read_and_old_tools_are_unknown() {
+        let r = parse(
+            "stele",
+            "stele-context",
+            "2.6.0",
+            out(
+                0,
+                "{\"tool\":\"stele\",\"version\":\"2.6.0\",\"ready\":false,\"state\":\"empty\",\"summary\":\"0 documents indexed\",\"fix\":\"stele_index paths=[\\\"crates\\\"]\"}\n",
+                "",
+            ),
+        );
+        assert_eq!(r.ready, Some(false));
+        assert_eq!(r.state, "empty");
+        assert_eq!(r.fix.as_deref(), Some("stele_index paths=[\"crates\"]"));
+        assert!(r
+            .line()
+            .starts_with("stele: not ready (empty): 0 documents"));
+        // Today's tools have no `ready`: unknown, with the version to get.
+        let old = parse(
+            "stele",
+            "stele-context",
+            "2.6.0",
+            out(2, "", "error: unknown command 'ready'\n"),
+        );
+        assert_eq!(old.ready, None);
+        assert_eq!(old.state, "unknown");
+        assert!(
+            old.summary
+                .starts_with("unknown: upgrade stele to 2.6.0 or later"),
+            "{}",
+            old.summary
+        );
+        assert!(old.summary.contains("unknown command"));
+        let missing = parse(
+            "chisel",
+            "chisel",
+            "0.25.0",
+            Err("chisel not found on PATH".into()),
+        );
+        assert!(missing.summary.contains("not installed"));
+        let slow = parse(
+            "chisel",
+            "chisel",
+            "0.25.0",
+            Err("chisel timed out after 5s".into()),
+        );
+        assert_eq!(slow.ready, None);
+        // A state outside the contract is not passed on as one.
+        let odd = parse(
+            "hub",
+            "coordinationhub",
+            "",
+            out(0, "{\"ready\":true,\"state\":\"great\"}", ""),
+        );
+        assert_eq!((odd.ready, odd.state.as_str()), (Some(true), "ready"));
+    }
+
+    #[test]
+    fn every_backend_is_asked_at_once_with_its_servers_environment() {
+        let cfg = Config::builtin();
+        let root = PathBuf::from("/tmp/some-project");
+        let seen: Mutex<Vec<(String, Vec<String>, Vec<(String, String)>)>> = Mutex::new(Vec::new());
+        let run = |p: &str, a: &[&str], _: &Path, _: Duration, env: &[(String, String)]| {
+            seen.lock().unwrap().push((
+                p.to_string(),
+                a.iter().map(|s| s.to_string()).collect(),
+                env.to_vec(),
+            ));
+            // Long enough that running them one after another would show.
+            std::thread::sleep(Duration::from_millis(200));
+            out(
+                0,
+                "{\"ready\":true,\"state\":\"ready\",\"summary\":\"fine\"}",
+                "",
+            )
+        };
+        let t = std::time::Instant::now();
+        let list = check_with(&cfg, &root, &run);
+        assert!(
+            t.elapsed() < Duration::from_millis(1500),
+            "{:?}",
+            t.elapsed()
+        );
+        assert_eq!(list.len(), 9);
+        assert!(list.iter().all(|r| r.ready == Some(true)));
+        let seen = seen.lock().unwrap();
+        let hub = seen
+            .iter()
+            .find(|(p, _, _)| p == "coordinationhub")
+            .unwrap();
+        assert_eq!(&hub.1[..2], ["ready", "--json"]);
+        assert_eq!(hub.1[2], "--storage-dir");
+        let stele = seen.iter().find(|(p, _, _)| p == "stele-context").unwrap();
+        for k in [
+            "STELE_CONTEXT_STORAGE_DIR",
+            "STELE_DISABLE",
+            "MEM_HARNESS",
+            "MEM_HARNESS_TOOL_PREFIX",
+        ] {
+            assert!(stele.2.iter().any(|(ek, _)| ek == k), "{k}");
+        }
+    }
+}
