@@ -190,6 +190,7 @@ fn post_tool(cfg: &Config, stdin: &str, deps: &Deps) -> String {
                         t.plan_tokens,
                         t.handback_tokens,
                         before,
+                        agent.is_empty(),
                     ) {
                         crate::context::set_told(&file, level);
                         parts.push(msg);

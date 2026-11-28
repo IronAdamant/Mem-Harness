@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.1 (2026-11-29)
+
+- The context figures say something different to the main session. 0.6.0 told every agent past 350,000 tokens to "write your hand-off and hand back, whatever state the work is in". That is right for a sub-agent, which has a lead to hand back to. The main session has no one to hand back to, and being told to stop would drop the user's work. It is now told to keep the work going, save decisions and state as notes, give long reading and long runs to sub-agents, and tell the user that a compact or a fresh session is due. Sub-agents are told what they were told before.
+
 ## 0.6.0 (2026-11-29)
 
 **Upgrading.** Re-run `mem-harness install` and merge the hooks it prints: it now wires a `PostToolUse` hook (`mem-harness hook post-tool`). Upgrade the tools to the versions that answer `ready --json` and the new forms: Stele 2.6.0, Wikifier 5.7.0, Chisel 0.26.0, Trammel 4.6.0, Probatio 0.10.0, CoordinationHub 1.4.0, Relatum 1.5.0, Adsertio 1.6.0, Libellus 1.5.0. Older tools still work; the brief says "too old to report readiness", and an older Libellus is not fed spend (`doctor` says so). The stop check now asks only about configuration, rules and decisions; set `brief.nudge_when: "edits"` for the 0.5 rule.
