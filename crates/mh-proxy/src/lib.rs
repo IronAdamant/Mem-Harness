@@ -16,7 +16,9 @@
 //! backend share one start. A backend's `hide_tools` and
 //! `only_tools` are applied here, whatever the backend itself honours.
 
+mod assist;
 mod catalog;
+mod jobs;
 mod server;
 mod text;
 
@@ -26,9 +28,20 @@ use mh_json::Value;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
+pub use catalog::ReadOnly;
 pub use server::{DEFAULT_PROTOCOL, MAX_LINE, PROTOCOL_VERSIONS};
 pub use text::{instructions, INSTRUCTIONS_MAX};
+
+/// The read-only subset (contract C4) of what these backends list, as the
+/// proxy would expose it: for `mem-harness read-only-tools`, which lists
+/// the backends without serving.
+pub fn read_only(cfg: &Config, backends: &[(&str, &[Value])]) -> ReadOnly {
+    let (cat, _) = catalog::Catalog::build(cfg, &server::builtin_defs(cfg), backends);
+    let names: Vec<&str> = backends.iter().map(|(n, _)| *n).collect();
+    cat.read_only(cfg, &names)
+}
 
 /// A tool the harness answers itself.
 #[derive(Clone)]
@@ -56,6 +69,11 @@ pub fn serve<R: BufRead, W: Write + Send + 'static>(
         .iter()
         .map(|spec| cfg.launch(spec, &project))
         .collect();
+    let opts = Options {
+        project: Some(project.clone()),
+        data_dir: mh_core::inbox::harness_dir(&project),
+        ..Options::default()
+    };
     let make = move |sink: EventSink| {
         plan.into_iter()
             .map(
@@ -69,7 +87,7 @@ pub fn serve<R: BufRead, W: Write + Send + 'static>(
             )
             .collect()
     };
-    serve_with(cfg, natives, make, input, output)
+    serve_with_options(cfg, natives, make, input, output, opts)
 }
 
 /// [`serve`] with the backends made by `make_backends`, which gets the sink
@@ -99,11 +117,37 @@ pub struct Options {
     /// only a `tools/list` or a call under a backend's prefix starts a
     /// failed backend again; tests use this to be deterministic.
     pub retry_timer: bool,
+    /// The project root: readiness checks (`harness_status`) and
+    /// `harness_lint_brief` run here, and the store tools' "call
+    /// harness_init" hint checks its stores. `None`: readiness is unknown.
+    pub project: Option<PathBuf>,
+    /// The harness's own folder for the project
+    /// (`mh_core::inbox::harness_dir`): the job inbox and the usage
+    /// counts are written here. `None`: neither is written.
+    pub data_dir: Option<PathBuf>,
+    /// `waitSeconds` the job watcher passes to a backend's `job_status`.
+    pub job_wait_s: u64,
+    /// Least time between two `job_status` calls for one watched job when
+    /// the backend answers at once (an older tool that does not wait).
+    pub job_poll: Duration,
+    /// How long a job is watched at most.
+    pub job_max: Duration,
+    /// How often the usage counts are saved while calls come in (they are
+    /// always saved when the session ends).
+    pub usage_every: Duration,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { retry_timer: true }
+        Options {
+            retry_timer: true,
+            project: None,
+            data_dir: None,
+            job_wait_s: 600,
+            job_poll: Duration::from_secs(10),
+            job_max: Duration::from_secs(6 * 3600),
+            usage_every: Duration::from_secs(60),
+        }
     }
 }
 

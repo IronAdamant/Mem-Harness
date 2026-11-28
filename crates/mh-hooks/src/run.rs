@@ -120,8 +120,10 @@ pub fn set_child_env(env: Vec<(String, String)>) {
 
 /// Variables for one program only, applied after [`set_child_env`]'s:
 /// (program file name without extension, lower case; its variables).
-static PROGRAM_ENV: std::sync::OnceLock<Vec<(String, Vec<(String, String)>)>> =
-    std::sync::OnceLock::new();
+static PROGRAM_ENV: std::sync::OnceLock<Vec<(String, Env)>> = std::sync::OnceLock::new();
+
+/// Environment variables as (name, value) pairs.
+pub type Env = Vec<(String, String)>;
 
 /// Give each named program its own extra variables from now on (a tool's
 /// CLI gets its `MEM_HARNESS_TOOL_PREFIX`, see `Config::command_env`).

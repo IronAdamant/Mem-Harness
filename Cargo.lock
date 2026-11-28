@@ -53,6 +53,7 @@ version = "0.5.2"
 dependencies = [
  "mh-backend",
  "mh-core",
+ "mh-hooks",
  "mh-json",
 ]
 

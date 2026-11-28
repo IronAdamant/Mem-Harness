@@ -10,5 +10,4 @@ repository.workspace = true
 mh-json = { path = "../mh-json" }
 mh-core = { path = "../mh-core" }
 mh-backend = { path = "../mh-backend" }
-
-
+mh-hooks = { path = "../mh-hooks" }

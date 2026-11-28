@@ -13,11 +13,27 @@ pub const INSTRUCTIONS_MAX: usize = 2000;
 /// route lines that do not fit are dropped and the last line says so.
 pub fn instructions(cfg: &Config) -> String {
     let head = format!(
-        "Mem-Harness fronts {} tool servers as one. Tool names are <backend>_<tool>; \
-         harness_status shows which backends are up and why one is not.",
+        "Mem-Harness fronts {} tool servers as one; tool names are <backend>_<tool>. \
+         harness_status says per backend whether it can answer for this project, and the fix if not. \
+         Unsure which tool? harness_ask(question) names it, schema included.",
         cfg.backends.len()
     );
-    let tail = "After compaction, re-read claims and rules with their tools; never rely on remembered ones.";
+    let mut tail_lines: Vec<&str> = Vec::new();
+    if cfg.backend("hub").is_some() {
+        tail_lines.push(
+            "Hub locks matter only when several agents share one working tree; with a worktree each, skip them.",
+        );
+    }
+    if !cfg.stores.is_empty() {
+        tail_lines.push(
+            "Note, board and claim stores are made by their first write (older tools: call harness_init).",
+        );
+    }
+    tail_lines.push(
+        "After compaction, re-read claims and rules with their tools; never rely on remembered ones.",
+    );
+    let tail = tail_lines.join("\n");
+    let tail = tail.as_str();
     let mut lines = vec![head];
     if !cfg.ownership.is_empty() {
         lines.push("Owner of each feature (use only the owner's tools for it):".to_string());
@@ -69,18 +85,107 @@ pub fn status_def() -> Value {
         (
             "description",
             Value::str(
-                "Mem-Harness state as JSON: per backend whether it is up, how often it started, its last error, \
-                 server name and version, how many tools it exposes, what the ownership table hides there, \
-                 how many tools the harness hid (hide_tools/only_tools) and which disabled tools it still lists (ignored_disable); \
-                 plus the ownership table and where the config came from. Call it when a tool is missing or fails.",
+                "Can each backend answer for this project? Per backend: `ready` (true, false, or null when unknown), \
+                 its `state`, a one-line `summary` and the `fix` call; whether its server is up, its last error, \
+                 version and tool count, what is hidden there. Also `read_only_tools` and `allow_list`: the line \
+                 to paste into an agent definition for a reviewer; `jobs` the harness is waiting on; calls this \
+                 session. Call it at session start and when a tool is missing, fails or answers empty.",
             ),
         ),
-        (
-            "inputSchema",
-            Value::obj(vec![("type", Value::str("object")), ("properties", Value::obj(vec![]))]),
-        ),
-        ("annotations", Value::obj(vec![("readOnlyHint", Value::Bool(true))])),
+        ("inputSchema", empty_schema()),
+        ("annotations", read_only()),
     ])
+}
+
+fn empty_schema() -> Value {
+    Value::obj(vec![
+        ("type", Value::str("object")),
+        ("properties", Value::obj(vec![])),
+    ])
+}
+
+fn read_only() -> Value {
+    Value::obj(vec![("readOnlyHint", Value::Bool(true))])
+}
+
+fn one_string(name: &str, desc: &str) -> Value {
+    Value::obj(vec![
+        ("type", Value::str("object")),
+        (
+            "properties",
+            Value::obj(vec![(
+                name,
+                Value::obj(vec![
+                    ("type", Value::str("string")),
+                    ("description", Value::str(desc)),
+                ]),
+            )]),
+        ),
+        ("required", Value::Array(vec![Value::str(name)])),
+        ("additionalProperties", Value::Bool(false)),
+    ])
+}
+
+pub const ASK_TOOL: &str = "harness_ask";
+pub const TEMPLATE_TOOL: &str = "harness_template";
+pub const LINT_TOOL: &str = "harness_lint_brief";
+
+pub fn ask_def() -> Value {
+    Value::obj(vec![
+        ("name", Value::str(ASK_TOOL)),
+        (
+            "description",
+            Value::str(
+                "Which tool answers this? Give the question in your own words (\"would a test fail if this line \
+                 were wrong\", \"who breaks if I change this file\"); get up to three tools to call, each with its \
+                 input schema, so you can call it at once.",
+            ),
+        ),
+        ("inputSchema", one_string("question", "What you want to know or do.")),
+        ("annotations", read_only()),
+    ])
+}
+
+pub fn template_def(kinds: &[&str]) -> Value {
+    Value::obj(vec![
+        ("name", Value::str(TEMPLATE_TOOL)),
+        (
+            "description",
+            Value::str(format!(
+                "Ready text with this session's tool names: a role card to start a subagent with (builder, \
+                 reviewer, finisher: run and record, change nothing; checker: judge, fail closed), a builder's \
+                 hand-back (handback), a narrowed review brief (review), the lead's loop (lead). Kinds: {}.",
+                kinds.join(", ")
+            )),
+        ),
+        ("inputSchema", one_string("kind", "Which text, for example builder.")),
+        ("annotations", read_only()),
+    ])
+}
+
+pub fn lint_def() -> Value {
+    Value::obj(vec![
+        ("name", Value::str(LINT_TOOL)),
+        (
+            "description",
+            Value::str(
+                "How much will this brief make an agent read before it starts? Pass the brief you are about to \
+                 send; get the files it names (line ranges count only those lines), about how many tokens they \
+                 are (bytes / 4) and the largest ones.",
+            ),
+        ),
+        ("inputSchema", one_string("text", "The brief, as you would send it.")),
+        ("annotations", read_only()),
+    ])
+}
+
+/// Added to a failed call of a store tool whose store does not exist yet
+/// (an older tool that does not create it on first write).
+pub fn needs_init(tool: &str, store: &str) -> String {
+    format!(
+        "{tool} failed and this project has no {store} store yet. Fix: call harness_init (it creates the \
+         missing note, board and claim stores), then call {tool} again."
+    )
 }
 
 /// A tool result holding one text item.

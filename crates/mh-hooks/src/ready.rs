@@ -10,7 +10,7 @@
 //!
 //! `harness_status`, `mem-harness doctor` and the brief all call [`check`].
 
-use crate::run::{run_command_env, CmdOut};
+use crate::run::{run_command_env, CmdOut, Env};
 use mh_core::{BackendSpec, Config};
 use mh_json::Value;
 use std::path::Path;
@@ -116,11 +116,7 @@ pub fn check_with(cfg: &Config, root: &Path, run: &Runner<'_>) -> Vec<Readiness>
 /// The command a backend's readiness is asked with, and its extra
 /// environment: the server's (store, disable list, `MEM_HARNESS`, tool
 /// prefix), and its store flag when the store is passed as one.
-pub fn command_for(
-    cfg: &Config,
-    b: &BackendSpec,
-    root: &Path,
-) -> Option<(Vec<String>, Vec<(String, String)>)> {
+pub fn command_for(cfg: &Config, b: &BackendSpec, root: &Path) -> Option<(Vec<String>, Env)> {
     let spec = b.ready.as_ref()?;
     let (_, env) = cfg.launch(b, root);
     let mut argv = spec.command.clone();
@@ -336,7 +332,7 @@ mod tests {
     fn every_backend_is_asked_at_once_with_its_servers_environment() {
         let cfg = Config::builtin();
         let root = PathBuf::from("/tmp/some-project");
-        let seen: Mutex<Vec<(String, Vec<String>, Vec<(String, String)>)>> = Mutex::new(Vec::new());
+        let seen: Mutex<Vec<(String, Vec<String>, Env)>> = Mutex::new(Vec::new());
         let run = |p: &str, a: &[&str], _: &Path, _: Duration, env: &[(String, String)]| {
             seen.lock().unwrap().push((
                 p.to_string(),
