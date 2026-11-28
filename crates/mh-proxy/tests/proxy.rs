@@ -12,7 +12,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-const DEADLINE: Duration = Duration::from_secs(10);
+/// The longest any wait in these tests may take. Only a failing test
+/// waits this long; a loaded machine (several builds at once) needs more
+/// than 10 s to parse the two 64 MB lines of the MAX_LINE test.
+const DEADLINE: Duration = Duration::from_secs(30);
 
 // ---------- fake backend ----------
 

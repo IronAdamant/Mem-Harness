@@ -72,8 +72,16 @@ impl Readiness {
             None => "unknown".to_string(),
         };
         let mut out = format!("{}: {head}", self.backend);
-        if !self.summary.is_empty() {
-            out.push_str(&format!(": {}", self.summary));
+        // An unknown summary already starts "unknown: ...".
+        let summary = match self.ready {
+            None => self
+                .summary
+                .strip_prefix("unknown: ")
+                .unwrap_or(&self.summary),
+            _ => &self.summary,
+        };
+        if !summary.is_empty() {
+            out.push_str(&format!(": {summary}"));
         }
         if let Some(f) = &self.fix {
             out.push_str(&format!("; fix: {f}"));
@@ -140,14 +148,25 @@ fn check_one(cfg: &Config, b: &BackendSpec, root: &Path, run: &Runner<'_>) -> Re
     let Some((argv, env)) = command_for(cfg, b, root) else {
         return Readiness::unknown(&b.name, "", "unknown: no ready command".into());
     };
+    let limit = Duration::from_secs(spec.timeout_s);
+    // An older tool may take `ready` for something else (Trammel 4.5 runs
+    // it as a goal), so ask its version first and skip one that is older.
+    if let Some(since) = parse_version(&spec.since) {
+        if let Ok(out) = run(&argv[0], &["--version"], root, limit, &env) {
+            let found = out
+                .stdout
+                .lines()
+                .chain(out.stderr.lines())
+                .find_map(parse_version);
+            if let Some(v) = found.filter(|v| *v < since) {
+                let mut r = Readiness::unknown(&b.name, &argv[0], upgrade(&b.name, &spec.since));
+                r.version = Some(format!("{}.{}.{}", v.0, v.1, v.2));
+                return r;
+            }
+        }
+    }
     let args: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
-    let res = run(
-        &argv[0],
-        &args,
-        root,
-        Duration::from_secs(spec.timeout_s),
-        &env,
-    );
+    let res = run(&argv[0], &args, root, limit, &env);
     parse(&b.name, &argv[0], &spec.since, res)
 }
 
@@ -165,6 +184,19 @@ fn clean(s: &str) -> String {
         cut -= 1;
     }
     format!("{}...", &flat[..cut])
+}
+
+/// The first `x.y.z` (or `x.y`) in a line, as numbers.
+pub fn parse_version(line: &str) -> Option<(u64, u64, u64)> {
+    line.split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .filter(|t| t.contains('.'))
+        .find_map(|t| {
+            let mut parts = t.split('.').filter(|p| !p.is_empty());
+            let a = parts.next()?.parse().ok()?;
+            let b = parts.next()?.parse().ok()?;
+            let c = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+            Some((a, b, c))
+        })
 }
 
 fn upgrade(backend: &str, since: &str) -> String {
@@ -328,6 +360,42 @@ mod tests {
         assert_eq!((odd.ready, odd.state.as_str()), (Some(true), "ready"));
     }
 
+    /// An older tool is never sent `ready` (Trammel 4.5 would run it as a
+    /// goal): its version is asked first, and it is unknown with the
+    /// version to upgrade to.
+    #[test]
+    fn a_tool_older_than_ready_is_not_asked() {
+        let cfg = Config::builtin();
+        let root = PathBuf::from("/tmp/p");
+        let asked_ready = Mutex::new(Vec::new());
+        let run = |p: &str, a: &[&str], _: &Path, _: Duration, _: &[(String, String)]| {
+            if a == ["--version"] {
+                return out(0, &format!("{p} 4.5.1\n"), "");
+            }
+            asked_ready.lock().unwrap().push(p.to_string());
+            out(0, "{\"ready\":true}", "")
+        };
+        let list = check_with(&cfg, &root, &run);
+        let trammel = list.iter().find(|r| r.backend == "trammel").unwrap();
+        assert_eq!(trammel.ready, None);
+        assert_eq!(
+            trammel.summary,
+            "unknown: upgrade trammel to 4.6.0 or later"
+        );
+        assert_eq!(trammel.version.as_deref(), Some("4.5.1"));
+        assert_eq!(
+            trammel.line(),
+            "trammel: unknown: upgrade trammel to 4.6.0 or later"
+        );
+        let asked = asked_ready.lock().unwrap();
+        assert!(!asked.iter().any(|p| p == "trammel"), "{asked:?}");
+        // 4.5.1 is newer than chisel's 0.25.0 and stele's 2.6.0: those are asked.
+        assert!(asked.iter().any(|p| p == "chisel"));
+        assert_eq!(parse_version("libellus 1.4.1"), Some((1, 4, 1)));
+        assert_eq!(parse_version("v2.6"), Some((2, 6, 0)));
+        assert_eq!(parse_version("no version"), None);
+    }
+
     #[test]
     fn every_backend_is_asked_at_once_with_its_servers_environment() {
         let cfg = Config::builtin();
@@ -359,11 +427,14 @@ mod tests {
         let seen = seen.lock().unwrap();
         let hub = seen
             .iter()
-            .find(|(p, _, _)| p == "coordinationhub")
+            .find(|(p, a, _)| p == "coordinationhub" && a[0] == "ready")
             .unwrap();
         assert_eq!(&hub.1[..2], ["ready", "--json"]);
         assert_eq!(hub.1[2], "--storage-dir");
-        let stele = seen.iter().find(|(p, _, _)| p == "stele-context").unwrap();
+        let stele = seen
+            .iter()
+            .find(|(p, a, _)| p == "stele-context" && a[0] == "ready")
+            .unwrap();
         for k in [
             "STELE_CONTEXT_STORAGE_DIR",
             "STELE_DISABLE",

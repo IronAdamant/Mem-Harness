@@ -19,7 +19,9 @@ Usage:
   mem-harness brief [--agent NAME]      print the merged compaction brief
   mem-harness init                      create the Relatum, Libellus and Adsertio stores here if missing
   mem-harness ownership                 print who owns each feature and what is hidden where
-  mem-harness doctor                    check config, project, every backend's binary and where stores live
+  mem-harness doctor                    check config, project, every backend's binary, readiness, annotations
+                                        and where stores live
+  mem-harness read-only-tools [--json]  print the allow-list line of read-only tools for an agent definition
   mem-harness env [--powershell]        print the store variables, to run the tools by hand with the same stores
   mem-harness projects                  list the projects with stores kept by the harness
   mem-harness projects move OLD NEW     carry a renamed or moved project's stores to its new path
@@ -46,6 +48,7 @@ fn main() -> ExitCode {
         "ownership" => no_args(rest).and_then(|_| cmd_ownership()),
         "init" => no_args(rest).and_then(|_| cmd_init()),
         "doctor" => return cmd_doctor(rest),
+        "read-only-tools" => cmd_read_only(rest),
         "install" => no_args(rest).and_then(|_| cmd_install()),
         "env" => cmd_env(rest),
         "projects" => cmd_projects(rest),
@@ -127,6 +130,7 @@ fn natives(root: &Path, cfg: &Config) -> Vec<mh_proxy::NativeTool> {
                 ),
             ),
             ("inputSchema", schema(vec![("agent", string_prop("Agent name; default main. Sub-agents pass their own."))], &[])),
+            ("annotations", Value::obj(vec![("readOnlyHint", Value::Bool(true))])),
         ]),
         run: Arc::new(move |args: Value| {
             let agent = args.get("agent").and_then(Value::as_str).unwrap_or(&brief_cfg.main_agent).to_string();
@@ -144,7 +148,7 @@ fn natives(root: &Path, cfg: &Config) -> Vec<mh_proxy::NativeTool> {
             (
                 "description",
                 Value::str(
-                    "Create the Relatum, Libellus and Adsertio stores in this project if missing (one call; existing stores are never touched). Call when a note, board or claim tool says its store is missing.",
+                    "Create every missing note, board and claim store (Relatum, Libellus, Adsertio) in this project at once; existing stores are never touched. Current tools make their store on first write, so call this only when an older one refuses a write because its store is missing.",
                 ),
             ),
             ("inputSchema", schema(vec![], &[])),
@@ -397,6 +401,28 @@ fn cmd_doctor(rest: &[String]) -> ExitCode {
             }
         }
     }
+    // Readiness, not liveness: can each backend answer for this project?
+    prepare(&root, &cfg);
+    for r in mh_hooks::ready::check(&cfg, &root) {
+        let tag = if r.ready == Some(true) {
+            "ok  "
+        } else {
+            "warn"
+        };
+        println!("{tag} ready     {}", r.line());
+    }
+    // Annotations: the read-only subset needs them (contract C4).
+    let lists = list_backends(&cfg, &root);
+    let ro = read_only_of(&cfg, &root, &lists);
+    for (name, why) in &ro.unknown {
+        println!("warn annotate   {name}: {why}");
+    }
+    for (name, res) in &lists {
+        if let Err(e) = res {
+            ok = false;
+            println!("FAIL server    {name}: {e}");
+        }
+    }
     // Store folders left in the project by tools before the harness kept
     // them elsewhere (the opt-in memory stores are meant to be here).
     for name in &cfg.git_exclude {
@@ -414,6 +440,93 @@ fn cmd_doctor(rest: &[String]) -> ExitCode {
     } else {
         ExitCode::FAILURE
     }
+}
+
+/// Start every backend as the MCP server would (same command, store and
+/// environment), list its tools, and stop it. All at once.
+fn list_backends(cfg: &Config, root: &Path) -> Vec<(String, Result<Vec<Value>, String>)> {
+    let sink: mh_backend::EventSink = Arc::new(|_: &str, _: mh_backend::BackendEvent| {});
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = cfg
+            .backends
+            .iter()
+            .map(|spec| {
+                let sink = sink.clone();
+                scope.spawn(move || {
+                    let (spec, env) = cfg.launch(spec, root);
+                    let b = mh_backend::build(&spec, env, root, sink)?;
+                    let tools = b.list_tools().map_err(|e| e.to_string());
+                    b.shutdown();
+                    tools
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .zip(&cfg.backends)
+            .map(|(h, b)| {
+                let res = h
+                    .join()
+                    .unwrap_or_else(|_| Err("listing its tools panicked".to_string()));
+                (b.name.clone(), res)
+            })
+            .collect()
+    })
+}
+
+fn read_only_of(
+    cfg: &Config,
+    root: &Path,
+    lists: &[(String, Result<Vec<Value>, String>)],
+) -> mh_proxy::ReadOnly {
+    let pairs: Vec<(&str, &[Value])> = lists
+        .iter()
+        .map(|(n, r)| (n.as_str(), r.as_deref().unwrap_or(&[])))
+        .collect();
+    mh_proxy::read_only(cfg, &natives(root, cfg), &pairs)
+}
+
+fn cmd_read_only(rest: &[String]) -> Result<(), String> {
+    let json = match rest {
+        [] => false,
+        [f] if f == "--json" => true,
+        _ => return Err("read-only-tools takes only --json".into()),
+    };
+    let (root, cfg) = load()?;
+    prepare(&root, &cfg);
+    let lists = list_backends(&cfg, &root);
+    let ro = read_only_of(&cfg, &root, &lists);
+    if json {
+        let mut v = Value::obj(vec![
+            ("read_only_tools", ro.to_value()),
+            ("allow_list", Value::str(ro.allow_line())),
+        ]);
+        let failed: Vec<Value> = lists
+            .iter()
+            .filter_map(|(n, r)| r.as_ref().err().map(|e| Value::str(format!("{n}: {e}"))))
+            .collect();
+        if !failed.is_empty() {
+            v.set("not_listed", Value::Array(failed));
+        }
+        println!("{}", v.to_json());
+        return Ok(());
+    }
+    println!("{}", ro.allow_line());
+    println!("# Paste the line above into an agent definition (.claude/agents/<name>.md) for a reviewer.");
+    for (name, res) in &lists {
+        let count = ro
+            .by_backend
+            .iter()
+            .find(|(b, _)| b == name)
+            .map(|(_, v)| v.len())
+            .unwrap_or(0);
+        match (res, ro.unknown.iter().find(|(b, _)| b == name)) {
+            (Err(e), _) => println!("# {name}: not listed: {e}"),
+            (_, Some((_, why))) => println!("# {name}: {why}"),
+            _ => println!("# {name}: {count} read-only tools"),
+        }
+    }
+    Ok(())
 }
 
 fn cmd_env(rest: &[String]) -> Result<(), String> {

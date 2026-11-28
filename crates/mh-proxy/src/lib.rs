@@ -37,8 +37,15 @@ pub use text::{instructions, INSTRUCTIONS_MAX};
 /// The read-only subset (contract C4) of what these backends list, as the
 /// proxy would expose it: for `mem-harness read-only-tools`, which lists
 /// the backends without serving.
-pub fn read_only(cfg: &Config, backends: &[(&str, &[Value])]) -> ReadOnly {
-    let (cat, _) = catalog::Catalog::build(cfg, &server::builtin_defs(cfg), backends);
+pub fn read_only(cfg: &Config, natives: &[NativeTool], backends: &[(&str, &[Value])]) -> ReadOnly {
+    let mut defs = server::builtin_defs(cfg);
+    defs.extend(
+        natives
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.def.clone(), catalog::Target::Native(i))),
+    );
+    let (cat, _) = catalog::Catalog::build(cfg, &defs, backends);
     let names: Vec<&str> = backends.iter().map(|(n, _)| *n).collect();
     cat.read_only(cfg, &names)
 }
