@@ -285,6 +285,11 @@
         "Answers before you open files: {stele_find_references} (where is X, who uses it), {wikifier_get_dependents} (who breaks if this file changes), {chisel_diff_impact} (which tests to run). Not sure which tool: harness_ask.",
         "Context: plan to end by {plan_tokens} tokens; hand back at {handback_tokens} tokens. The harness tells you when you pass each."
       ],
+      "first-edit": [
+        "- Which tests to run for what you just changed: {chisel_diff_impact}",
+        "- Who breaks if this file or symbol changes: {wikifier_get_dependents} <file>, {stele_impact_radius} <symbol>",
+        "- Would a test fail if a changed line were wrong: {probatio_mutate_diff} estimate:true first (count and time, no scoring)"
+      ],
       "builder": [
         "You are a BUILDER in <worktree>. Tools that save you time, and when:",
         "- Before opening a file to find something: {stele_find_definition} / {stele_find_references} <symbol>",

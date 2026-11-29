@@ -1,0 +1,350 @@
+//! Sub-agents that have gone quiet: started, not stopped, and no tool call
+//! for `brief.quiet_minutes`.
+//!
+//! An agent that never stops to wait is invisible to its lead until it is
+//! done, so one stuck on a wait that cannot end looks the same as one at
+//! work. The hooks see every tool call of every agent (PostToolUse fires
+//! inside sub-agents with `agent_id`), so a call is the agent's heartbeat
+//! and the cost is one small file write.
+//!
+//! Files, under `<state>/agents/<session>/` (names cleaned to
+//! `[A-Za-z0-9_-]`, written in place, never renamed):
+//! - `<agent>.seen`: `1\t<last seen, Unix seconds>\t<type>\t<name>\t<agent id>`,
+//!   written at SubagentStart and at each of the agent's tool calls,
+//!   removed at SubagentStop. A call from an agent with no record (one
+//!   resumed after it stopped) makes one.
+//! - `<agent>.told`: `<level> <last seen>`: what the main agent was told
+//!   about this quiet spell (1 at the figure, 2 at three times it). A told
+//!   file whose last-seen time is not the record's belongs to an older
+//!   spell and counts as nothing told.
+//! - `.check`: when the session was last checked; the check runs at most
+//!   every [`CHECK_EVERY`] seconds.
+
+use mh_core::identity::subagent_name;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+/// The check runs at most this often (seconds); other calls read one stamp.
+pub const CHECK_EVERY: u64 = 180;
+/// Session folders with nothing newer than this are removed.
+pub const KEEP: Duration = Duration::from_secs(7 * 24 * 3600);
+
+fn clean(s: &str) -> String {
+    s.chars()
+        .take(100)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// A field of the record: no tabs, newlines or other control characters.
+fn plain(s: &str) -> String {
+    s.chars()
+        .take(100)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// The folder of one session's sub-agent records.
+pub fn session_dir(state: &Path, session: &str) -> PathBuf {
+    state.join("agents").join(clean(session))
+}
+
+/// Record that sub-agent `id` of `kind` was seen at `now`.
+pub fn seen(state: &Path, session: &str, id: &str, kind: &str, now: u64) {
+    let (session, id) = (session.trim(), id.trim());
+    if session.is_empty() || id.is_empty() {
+        return;
+    }
+    let dir = session_dir(state, session);
+    let file = dir.join(format!("{}.seen", clean(id)));
+    let text = format!(
+        "1\t{now}\t{}\t{}\t{}\n",
+        plain(kind),
+        plain(&subagent_name(kind, id)),
+        plain(id)
+    );
+    if std::fs::write(&file, &text).is_err() && std::fs::create_dir_all(&dir).is_ok() {
+        let _ = std::fs::write(&file, &text);
+    }
+}
+
+/// Sub-agent `id` stopped: forget it.
+pub fn gone(state: &Path, session: &str, id: &str) {
+    if session.trim().is_empty() || id.trim().is_empty() {
+        return;
+    }
+    let dir = session_dir(state, session.trim());
+    for ext in ["seen", "told"] {
+        let _ = std::fs::remove_file(dir.join(format!("{}.{ext}", clean(id.trim()))));
+    }
+}
+
+/// One sub-agent's record.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Seen {
+    pub last: u64,
+    pub kind: String,
+    pub name: String,
+    pub id: String,
+}
+
+fn parse_seen(text: &str) -> Option<Seen> {
+    let line = text.strip_suffix('\n')?;
+    let mut f = line.split('\t');
+    if f.next()? != "1" {
+        return None;
+    }
+    let last = f.next()?.parse().ok()?;
+    let (kind, name, id) = (f.next()?, f.next()?, f.next()?);
+    if f.next().is_some() {
+        return None;
+    }
+    Some(Seen {
+        last,
+        kind: kind.to_string(),
+        name: name.to_string(),
+        id: id.to_string(),
+    })
+}
+
+fn told(path: &Path, last: u64) -> u8 {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return 0;
+    };
+    let mut f = text.split_whitespace();
+    match (f.next().and_then(|l| l.parse().ok()), f.next()) {
+        (Some(level), Some(at)) if at == last.to_string() => level,
+        _ => 0,
+    }
+}
+
+fn minutes(secs: u64) -> String {
+    let m = secs / 60;
+    if m < 120 {
+        format!("{m} minutes")
+    } else {
+        format!("{} h {} min", m / 60, m % 60)
+    }
+}
+
+/// The main agent's check: the sub-agents of `session` quiet for at least
+/// `quiet_minutes`, each told once per quiet spell and once more at three
+/// times the figure, most quiet first. `None` when there is nothing new,
+/// the watch is off (0), or the last check was under [`CHECK_EVERY`] ago.
+pub fn check(state: &Path, session: &str, quiet_minutes: u64, now: u64) -> Option<String> {
+    let session = session.trim();
+    if quiet_minutes == 0 || session.is_empty() {
+        return None;
+    }
+    let dir = session_dir(state, session);
+    let stamp = dir.join(".check");
+    match std::fs::read_to_string(&stamp) {
+        Ok(t) => {
+            let at: u64 = t.trim().parse().unwrap_or(0);
+            if now.saturating_sub(at) < CHECK_EVERY && at <= now {
+                return None;
+            }
+        }
+        // No sub-agent was ever seen in this session: nothing to read.
+        Err(_) if !dir.is_dir() => return None,
+        Err(_) => {}
+    }
+    let _ = std::fs::write(&stamp, now.to_string());
+    let figure = quiet_minutes * 60;
+    let mut found: Vec<(u64, u8, Seen)> = Vec::new();
+    for e in std::fs::read_dir(&dir).ok()?.flatten() {
+        let path = e.path();
+        if path.extension().and_then(|x| x.to_str()) != Some("seen") {
+            continue;
+        }
+        // A half-written record does not parse; it is read at the next check.
+        let Some(rec) = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| parse_seen(&t))
+        else {
+            continue;
+        };
+        let quiet = now.saturating_sub(rec.last);
+        let told_file = path.with_extension("told");
+        let before = told(&told_file, rec.last);
+        let level = if quiet >= 3 * figure && before < 2 {
+            2
+        } else if quiet >= figure && before < 1 {
+            1
+        } else {
+            continue;
+        };
+        let _ = std::fs::write(&told_file, format!("{level} {}", rec.last));
+        found.push((quiet, level, rec));
+    }
+    if found.is_empty() {
+        return None;
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.name.cmp(&b.2.name)));
+    let lines: Vec<String> = found
+        .iter()
+        .map(|(quiet, level, r)| {
+            let who = format!("- `{}` ({}, agent id {})", r.name, r.kind, r.id);
+            if *level == 2 {
+                format!(
+                    "{who}: STILL no tool call, {} now; it is probably stuck on a wait that will not end. Look at its output, then stop it or message it.",
+                    minutes(*quiet)
+                )
+            } else {
+                format!("{who}: no tool call for {}", minutes(*quiet))
+            }
+        })
+        .collect();
+    Some(format!(
+        "Mem-Harness: sub-agents with no tool call for {quiet_minutes} minutes or more, most quiet first. One long tool call looks the same (a 25-minute build makes no call until it returns; nor does an agent waiting on its own sub-agent), so check before you act:\n{}",
+        lines.join("\n")
+    ))
+}
+
+/// SessionStart: a fresh start or a resume ends the sub-agents of the
+/// process before it, so this session's records go; after a compact they
+/// stay. Session folders with nothing newer than [`KEEP`] are removed.
+pub fn sweep(state: &Path, session: &str, source: &str) {
+    let session = session.trim();
+    if !session.is_empty() && matches!(source, "startup" | "resume") {
+        let _ = std::fs::remove_dir_all(session_dir(state, session));
+    }
+    let Ok(dirs) = std::fs::read_dir(state.join("agents")) else {
+        return;
+    };
+    let now = SystemTime::now();
+    let age = |p: &Path| {
+        std::fs::metadata(p)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| now.duration_since(t).ok())
+    };
+    for d in dirs.flatten() {
+        let path = d.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let mut newest = age(&path);
+        if let Ok(files) = std::fs::read_dir(&path) {
+            for f in files.flatten() {
+                newest = match (newest, age(&f.path())) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+            }
+        }
+        if newest.is_some_and(|a| a > KEEP) {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("mh-quiet-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    const M: u64 = 60;
+
+    #[test]
+    fn a_quiet_agent_is_told_once_then_once_more_plainly_at_three_times() {
+        let st = state("once");
+        let t0 = 1_000_000;
+        seen(&st, "s1", "a1b2c3d4e5", "Explore", t0);
+        assert!(check(&st, "s1", 30, t0 + 29 * M).is_none());
+        let t = check(&st, "s1", 30, t0 + 40 * M).unwrap();
+        assert!(
+            t.contains(
+                "- `explore-b2c3d4e5` (Explore, agent id a1b2c3d4e5): no tool call for 40 minutes"
+            ),
+            "{t}"
+        );
+        assert!(t.contains("25-minute build"), "{t}");
+        // Told once per spell, past the throttle too.
+        assert!(check(&st, "s1", 30, t0 + 50 * M).is_none());
+        assert!(check(&st, "s1", 30, t0 + 80 * M).is_none());
+        let t = check(&st, "s1", 30, t0 + 95 * M).unwrap();
+        assert!(t.contains("STILL no tool call, 95 minutes now"), "{t}");
+        assert!(check(&st, "s1", 30, t0 + 200 * M).is_none());
+        let _ = std::fs::remove_dir_all(&st);
+    }
+
+    #[test]
+    fn the_check_runs_at_most_every_few_minutes() {
+        let st = state("throttle");
+        let t0 = 1_000_000;
+        seen(&st, "s1", "a1", "Explore", t0);
+        assert!(check(&st, "s1", 30, t0 + 29 * M).is_none());
+        // 30 minutes passed, but the last check was a minute ago.
+        assert!(check(&st, "s1", 30, t0 + 30 * M).is_none());
+        assert!(check(&st, "s1", 30, t0 + 29 * M + CHECK_EVERY).is_some());
+        let _ = std::fs::remove_dir_all(&st);
+    }
+
+    #[test]
+    fn a_call_ends_the_spell_and_a_new_one_is_told_anew() {
+        let st = state("spell");
+        let t0 = 1_000_000;
+        seen(&st, "s1", "a1", "builder", t0);
+        assert!(check(&st, "s1", 30, t0 + 31 * M).is_some());
+        seen(&st, "s1", "a1", "builder", t0 + 35 * M);
+        assert!(check(&st, "s1", 30, t0 + 60 * M).is_none());
+        let t = check(&st, "s1", 30, t0 + 70 * M).unwrap();
+        assert!(t.contains("no tool call for 35 minutes"), "{t}");
+        let _ = std::fs::remove_dir_all(&st);
+    }
+
+    #[test]
+    fn most_quiet_first_and_stopped_agents_and_other_sessions_are_left_out() {
+        let st = state("order");
+        let t0 = 1_000_000;
+        seen(&st, "s1", "aaaa1111", "Explore", t0 + 10 * M);
+        seen(&st, "s1", "bbbb2222", "reviewer", t0);
+        seen(&st, "s1", "cccc3333", "Explore", t0);
+        gone(&st, "s1", "cccc3333");
+        seen(&st, "s2", "dddd4444", "Explore", t0);
+        let t = check(&st, "s1", 30, t0 + 50 * M).unwrap();
+        let (b, a) = (t.find("bbbb2222").unwrap(), t.find("aaaa1111").unwrap());
+        assert!(b < a, "{t}");
+        assert!(!t.contains("cccc3333") && !t.contains("dddd4444"), "{t}");
+        // Off.
+        assert!(check(&st, "s2", 0, t0 + 500 * M).is_none());
+        let _ = std::fs::remove_dir_all(&st);
+    }
+
+    #[test]
+    fn a_restart_drops_the_sessions_agents_and_a_compact_keeps_them() {
+        let st = state("sweep");
+        let t0 = 1_000_000;
+        seen(&st, "s1", "a1", "Explore", t0);
+        sweep(&st, "s1", "compact");
+        assert!(check(&st, "s1", 30, t0 + 40 * M).is_some());
+        seen(&st, "s1", "a2", "Explore", t0);
+        sweep(&st, "s1", "resume");
+        assert!(check(&st, "s1", 30, t0 + 500 * M).is_none());
+        let _ = std::fs::remove_dir_all(&st);
+    }
+
+    #[test]
+    fn a_half_written_record_is_skipped() {
+        assert!(parse_seen("1\t100\tExplore\texplore-1\ta1").is_none());
+        assert_eq!(
+            parse_seen("1\t100\tExplore\texplore-1\ta1\n").unwrap().last,
+            100
+        );
+        assert_eq!(plain("a\tb\nc"), "a b c");
+    }
+}
