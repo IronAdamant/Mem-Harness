@@ -2,9 +2,11 @@
 
 pub mod brief;
 pub mod context;
+pub mod first_edit;
 pub mod hook;
 pub mod memory;
 pub mod protect;
+pub mod quiet;
 pub mod ready;
 mod run;
 pub mod snapshot;

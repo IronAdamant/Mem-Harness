@@ -93,6 +93,16 @@ neither wrote down nor put in the summary.
 - **At a sub-agent's start**: its role card (builder, reviewer, finisher,
   checker, or a short general one), picked by `templates.roles`
   (`{"lane-reviewer": "reviewer"}`) or words in the agent type.
+- **When a sub-agent goes quiet**: a sub-agent that has made no tool call
+  for 30 minutes (`brief.quiet_minutes`) is named to the main agent at its
+  next tool call, prompt or stop, once, most quiet first, and once more at
+  three times the figure. One long tool call looks the same (a 25-minute
+  build), so the line says to check before acting.
+- **After the first edit**: the main agent and sub-agents with the general
+  card are told once which tests to run (`chisel_diff_impact`), who breaks
+  (`wikifier_get_dependents`, `stele_impact_radius`) and whether a test
+  would notice a wrong line (`probatio_mutate_diff` with `estimate: true`),
+  naming only tools that are on. Agents with a role card already have it.
 - **At a builder's hand-back**: if it has neither a `Claims:` nor an
   `Untested:` line, it is asked once for them.
 - **Spend**: each agent's token use is fed to the Libellus ledger
@@ -209,6 +219,16 @@ Brief settings added in 0.6.0 (a project's `.mem-harness/harness.json` may set t
 | `context_check` | `true` | Tell each agent once at `templates.plan_tokens` and once at `handback_tokens` |
 | `feed_spend` | `true` | Feed token use to `libellus spend --stdin` at each stop (only where `.libellus` exists) |
 | `ask_handback` | `true` | Ask a builder once for its `Claims:` and `Untested:` lines at its hand-back |
+
+Brief settings added in 0.7.0 (a project file may set these too):
+
+| Key under `brief` | Default | Does |
+|---|---|---|
+| `quiet_minutes` | `30` | Name a sub-agent to the main agent when it has made no tool call for this many minutes, and again at three times it; `0` turns the watch off |
+| `first_edit_hint` | `true` | After an agent's first edit-tool call of a session, give it the `first-edit` template once (main agent and `general` sub-agents only) |
+
+The hint's text is `templates.texts["first-edit"]` in your own config; when
+your config has no such kind, the built-in text is used.
 
 The harness's own files for a project are under
 `~/.mem-harness/projects/<project>/_harness/`: `inbox/` (finished jobs, one

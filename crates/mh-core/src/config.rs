@@ -369,6 +369,12 @@ pub struct BriefConfig {
     /// SubagentStop: ask a builder that edited files once for its claims
     /// and untested-lines line when its final message has neither.
     pub ask_handback: bool,
+    /// The main agent's hooks name a sub-agent of its session that has made
+    /// no tool call for this many minutes (again at three times it); 0 is off.
+    pub quiet_minutes: u64,
+    /// PostToolUse: after an agent's first edit-tool call of a session, give
+    /// it the `first-edit` template once (the main agent and `general` ones).
+    pub first_edit_hint: bool,
 }
 
 /// Default `brief.nudge_paths`: configuration, rules and agent definitions.
@@ -1423,6 +1429,8 @@ fn parse_config(v: &Value, _source: &str) -> Result<Config, String> {
             "context_check",
             "feed_spend",
             "ask_handback",
+            "quiet_minutes",
+            "first_edit_hint",
         ],
         "brief",
     )?;
@@ -1481,6 +1489,8 @@ fn parse_config(v: &Value, _source: &str) -> Result<Config, String> {
         context_check: bool_or(&b, "context_check", true, "brief")?,
         feed_spend: bool_or(&b, "feed_spend", true, "brief")?,
         ask_handback: bool_or(&b, "ask_handback", true, "brief")?,
+        quiet_minutes: int_in(&b, "quiet_minutes", 30, 0, 1440, "brief")?,
+        first_edit_hint: bool_or(&b, "first_edit_hint", true, "brief")?,
     };
 
     let mut backends = Vec::new();
@@ -2141,6 +2151,24 @@ mod round3_tests {
         let mut v = mh_json::parse(DEFAULT_JSON).unwrap();
         v.set("brief", mh_json::parse(brief).unwrap());
         Config::from_json(&v.to_json(), "test")
+    }
+
+    #[test]
+    fn quiet_watch_and_first_edit_settings() {
+        let c = Config::builtin();
+        assert_eq!(c.brief.quiet_minutes, 30);
+        assert!(c.brief.first_edit_hint);
+        assert!(c.templates.texts.contains_key("first-edit"));
+        let c = with_brief(r#"{"quiet_minutes":0,"first_edit_hint":false}"#).unwrap();
+        assert_eq!(c.brief.quiet_minutes, 0);
+        assert!(!c.brief.first_edit_hint);
+        for bad in [
+            r#"{"quiet_minutes":1441}"#,
+            r#"{"quiet_minutes":"30"}"#,
+            r#"{"first_edit_hint":"yes"}"#,
+        ] {
+            assert!(with_brief(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

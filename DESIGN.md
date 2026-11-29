@@ -259,13 +259,13 @@ model knows. Each event does what a hook can do (`mh_hooks::memory`):
 
 | Event | `mem-harness hook` | Does |
 |---|---|---|
-| SessionStart (startup, resume, clear, compact) | `session-start` | injects the brief, with a fresh readiness check (saved to `_harness/ready.json`), the jobs that ended and last session's calls |
-| UserPromptSubmit | `prompt-submit` | records the working tree's snapshot as the main agent's baseline; prints the jobs that ended, else `{}`; never fails |
-| PostToolUse | `post-tool` | the main agent: jobs that ended; every agent: the context figures, once each; `{}` otherwise; no command, no `prepare` |
-| SubagentStart | `subagent-start` | injects the sub-agent's name, its role card and its brief (saved readiness); records the sub-agent's baseline snapshot |
+| SessionStart (startup, resume, clear, compact) | `session-start` | injects the brief, with a fresh readiness check (saved to `_harness/ready.json`), the jobs that ended and last session's calls; on startup and resume drops the session's sub-agent records |
+| UserPromptSubmit | `prompt-submit` | records the working tree's snapshot as the main agent's baseline; prints the jobs that ended and quiet sub-agents, else `{}`; never fails |
+| PostToolUse | `post-tool` | a sub-agent: its last-seen time; the main agent: jobs that ended, quiet sub-agents; every agent: the context figures, once each, and the first-edit hint, once; `{}` otherwise; no command, no `prepare` |
+| SubagentStart | `subagent-start` | injects the sub-agent's name, its role card and its brief (saved readiness); records the sub-agent's baseline snapshot and its last-seen time |
 | PreCompact | `pre-compact` | prints instructions for the summary: end with `## Not yet recorded`, one `- <kind>: ...` line per unsaved decision, dead end, question or result |
 | PostCompact | `post-compact` | saves those lines as Libellus notes for `main`, tagged `from-compact` (`brief.save_unrecorded_on_compact`) |
-| Stop, SubagentStop | `stop`, `subagent-stop` | feeds new requests to `libellus spend --stdin`; asks once to save after a turn that changed configuration or rules or stated a decision (or any edit, `nudge_when: edits`); asks a builder for its Claims and Untested lines; the main Stop also delivers ended jobs; `stop_hook_active` lets it stop the second time (`brief.nudge_on_stop`) |
+| Stop, SubagentStop | `stop`, `subagent-stop` | feeds new requests to `libellus spend --stdin`; asks once to save after a turn that changed configuration or rules or stated a decision (or any edit, `nudge_when: edits`); asks a builder for its Claims and Untested lines; the main Stop also delivers ended jobs and quiet sub-agents; SubagentStop drops the sub-agent's last-seen record; `stop_hook_active` lets it stop the second time (`brief.nudge_on_stop`) |
 
 Hook outside reach goes through `hook::Deps` (commands, readiness, the
 harness folder, the state folder, the spend feed), so tests never touch
@@ -299,6 +299,64 @@ complete lines are read, at most 16 MB. Requests are deduplicated by
 model, tokens_in, tokens_out, cache_read, cache_write, context, key, at}`
 (`at` cut to seconds). The cursor moves on when Libellus answered, and
 stays when it could not run. Nothing is fed without a `.libellus` store.
+
+**Quiet sub-agents** (`mh_hooks::quiet`, `brief.quiet_minutes`, default
+30, 0 off). An agent that never stops to wait is invisible to its lead, so
+the hooks use each sub-agent tool call as its heartbeat. SubagentStart and
+every PostToolUse that carries an `agent_id` write
+`<temp>/mem-harness/agents/<session>/<agent>.seen` (`1 TAB <unix seconds>
+TAB <type> TAB <name> TAB <agent id>`, in place, no rename); SubagentStop
+removes it. The main agent's PostToolUse, UserPromptSubmit and Stop run
+the check, at most every 3 minutes (`.check` in the same folder holds the
+last time; the other calls read only that file, or find no folder): each
+record quiet for the figure is told once (`<agent>.told` = `1 <last
+seen>`), again at three times the figure (`2 <last seen>`, said plainly:
+probably stuck), most quiet first, under one header saying that a single
+long tool call looks the same (a 25-minute build, an agent waiting on its
+own sub-agent), so the lead checks before acting. A told file whose
+last-seen time is not the record's is an older spell: a call ends the
+spell and a later one is told anew. At Stop the news keeps the agent going
+once, as ended jobs do; with `stop_hook_active` nothing is checked, and a
+told agent is never told again in the same spell, so one piece of news
+holds one stop. The rules for the cases around it:
+- *Two main agents in one project* are two sessions; records are per
+  `session_id`, so each main agent hears only of its own sub-agents.
+- *A sub-agent's own sub-agents* run in the same session (their hook
+  input carries the same `session_id` and their own `agent_id`); they are
+  watched like the others and named to the main agent, not to the
+  sub-agent that started them: the input does not say who the parent is.
+  A parent waiting on its child makes no call either; the header's
+  long-call caveat covers it.
+- *A sub-agent resumed after it stopped* may get no SubagentStart; its
+  next tool call writes the record again, so it is watched from then on.
+- *A restart*: SessionStart with `source` `startup` or `resume` removes
+  that session's records (the old process's agents are gone); after a
+  compact they stay. A new session id has its own folder, so an older
+  session's agents are never named. Folders with nothing written for 7
+  days are removed at session start, as snapshots are.
+- *No call yet*: a sub-agent that hangs before its first tool call is
+  timed from its SubagentStart.
+- Not seen: while the main agent makes no hook call itself (idle between
+  turns) it hears nothing; it is told at its next tool call, prompt or stop.
+
+The hub heartbeat is not sent from the hook: `coordinationhub` costs about
+38 ms of process start on every tool call and would register every
+sub-agent in the hub; a file stamp costs a write.
+
+**The first-edit hint** (`mh_hooks::first_edit`, `brief.first_edit_hint`).
+The routes table is shown at session start, hours before the moment it
+helps. After an agent's first call of a `brief.edit_tools` tool in a
+session, PostToolUse gives it the `first-edit` template once (which tests
+to run, who breaks, would a test notice). The text is
+`templates.texts["first-edit"]` from the user's layer, else the built-in
+one (a project file cannot set `templates`); lines naming a tool that is
+off are left out, and when no line naming a tool is left (none of those
+backends configured, or all off) nothing is said. Only the main agent and
+sub-agents whose `role_for` kind is `general` (or have no card) get it;
+role cards already carry these moments. The stamp
+`<temp>/mem-harness/<session>-<agent or main>.edit` is written before the
+text is built; a call that is not an edit does no file work, a later edit
+one existence check.
 
 **Role cards.** `Templates::role_for(agent_type)`: `templates.roles`
 (any case), then `config::ROLE_WORDS` in the type (review, audit ->

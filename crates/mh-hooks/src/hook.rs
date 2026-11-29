@@ -78,6 +78,8 @@ pub struct Deps<'a> {
     pub state: PathBuf,
     /// Runs `libellus spend --stdin` with the given lines.
     pub feed: &'a crate::spend::Feed<'a>,
+    /// The time now, Unix seconds (the quiet-agent watch).
+    pub now: u64,
 }
 
 fn real_feed(input: &str, cwd: &Path, timeout: Duration) -> Result<crate::CmdOut, String> {
@@ -142,15 +144,36 @@ fn jobs_text(deps: &Deps) -> Option<String> {
     ))
 }
 
-/// The main agent's Stop: jobs that ended keep it going once to hear them
-/// (the owner's rule: a finished job reaches the agent unasked), added to
-/// the save nudge when there is one.
-fn with_jobs(out: String, stdin: &str, deps: &Deps) -> String {
+fn session_of(v: &Value) -> &str {
+    v.get("session_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+}
+
+/// What the main agent hears unasked: jobs that ended, then sub-agents of
+/// its session that have gone quiet (checked at most every few minutes).
+fn main_news(cfg: &Config, v: &Value, deps: &Deps) -> Option<String> {
+    let quiet = crate::quiet::check(
+        &deps.state,
+        session_of(v),
+        cfg.brief.quiet_minutes,
+        deps.now,
+    );
+    let parts: Vec<String> = jobs_text(deps).into_iter().chain(quiet).collect();
+    (!parts.is_empty()).then(|| parts.join("\n\n"))
+}
+
+/// The main agent's Stop: jobs that ended and quiet sub-agents keep it
+/// going once to hear them (the owner's rule: news reaches the agent
+/// unasked), added to the save nudge when there is one. Each piece of news
+/// is taken or marked told as it is said, so it blocks one stop only.
+fn with_news(cfg: &Config, out: String, stdin: &str, deps: &Deps) -> String {
     let v = mh_json::parse(stdin.trim()).unwrap_or(Value::Null);
     if v.get("stop_hook_active").and_then(Value::as_bool) == Some(true) {
         return out;
     }
-    let Some(jobs) = jobs_text(deps) else {
+    let Some(jobs) = main_news(cfg, &v, deps) else {
         return out;
     };
     let mut o = mh_json::parse(&out).unwrap_or_else(|_| Value::obj(vec![]));
@@ -163,10 +186,12 @@ fn with_jobs(out: String, stdin: &str, deps: &Deps) -> String {
     o.to_json()
 }
 
-/// PostToolUse, after every tool call of every agent: the main agent hears
-/// of ended jobs, and any agent is told once when its context passes the
-/// plan and hand-back figures. Prints `{}` when it has nothing to say, and
-/// never fails. It reads only the end of the agent's record.
+/// PostToolUse, after every tool call of every agent: a sub-agent's call
+/// is its heartbeat for the quiet watch; the main agent hears of ended jobs
+/// and quiet sub-agents; any agent is told once when its context passes the
+/// plan and hand-back figures, and once after its first edit. Prints `{}`
+/// when it has nothing to say, and never fails. It reads only the end of
+/// the agent's record.
 fn post_tool(cfg: &Config, stdin: &str, deps: &Deps) -> String {
     let Ok(v) = mh_json::parse(stdin.trim()) else {
         return "{}".to_string();
@@ -175,8 +200,12 @@ fn post_tool(cfg: &Config, stdin: &str, deps: &Deps) -> String {
     let agent = field("agent_id");
     let mut parts = Vec::new();
     if agent.is_empty() {
-        parts.extend(jobs_text(deps));
+        parts.extend(main_news(cfg, &v, deps));
+    } else if cfg.brief.quiet_minutes > 0 {
+        let (session, kind) = (field("session_id"), field("agent_type"));
+        crate::quiet::seen(&deps.state, session, agent, kind, deps.now);
     }
+    parts.extend(crate::first_edit::after_tool(cfg, &deps.state, &v));
     if cfg.brief.context_check {
         let session = field("session_id");
         if let (false, Some(rec)) = (session.is_empty(), crate::context::record_of(&v)) {
@@ -215,13 +244,19 @@ pub fn run_hook(cfg: &Config, project: &Path, event: &str, stdin: &str) -> Resul
         harness: mh_core::inbox::harness_dir(project),
         state: std::env::temp_dir().join("mem-harness"),
         feed: &real_feed,
+        now: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
     };
     run_hook_with(cfg, project, event, stdin, &deps)
 }
 
 /// The session-start brief: a fresh readiness check (saved for the briefs
 /// that do not run one), jobs that ended since, last session's calls.
-fn session_start(cfg: &Config, project: &Path, deps: &Deps) -> String {
+fn session_start(cfg: &Config, project: &Path, stdin: &str, deps: &Deps) -> String {
+    let v = mh_json::parse(stdin.trim()).unwrap_or(Value::Null);
+    let source = v.get("source").and_then(Value::as_str).unwrap_or("");
+    crate::quiet::sweep(&deps.state, session_of(&v), source);
     let check = || {
         let list = (deps.ready)(cfg, project);
         if let Some(h) = &deps.harness {
@@ -254,14 +289,17 @@ pub fn run_hook_with(
     // re-parented here, where a timeout can find them.
     crate::run::adopt_orphans();
     match event {
-        "session-start" => Ok(output("SessionStart", &session_start(cfg, project, deps))),
-        // UserPromptSubmit: a new turn of the main agent. Its stdout would
-        // be added to the prompt, so it prints only `{}`, and never fails.
+        "session-start" => Ok(output(
+            "SessionStart",
+            &session_start(cfg, project, stdin, deps),
+        )),
         // UserPromptSubmit: a new turn of the main agent. It says only what
-        // the harness itself has to say (jobs that ended), and never fails.
+        // the harness itself has to say (jobs that ended, quiet sub-agents),
+        // and never fails.
         "prompt-submit" => {
             record_baseline(cfg, project, stdin, false);
-            match jobs_text(deps) {
+            let v = mh_json::parse(stdin.trim()).unwrap_or(Value::Null);
+            match main_news(cfg, &v, deps) {
                 Some(t) => Ok(output("UserPromptSubmit", &t)),
                 None => Ok("{}".to_string()),
             }
@@ -279,14 +317,16 @@ pub fn run_hook_with(
                 ready: saved.as_ref().map(|_| &f as &crate::brief::ReadyFn),
                 news: Vec::new(),
             };
-            let kind = mh_json::parse(stdin.trim())
-                .ok()
-                .and_then(|v| {
-                    v.get("agent_type")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                })
-                .unwrap_or_default();
+            let v = mh_json::parse(stdin.trim()).unwrap_or(Value::Null);
+            let kind = v
+                .get("agent_type")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if cfg.brief.quiet_minutes > 0 {
+                let id = v.get("agent_id").and_then(Value::as_str).unwrap_or("");
+                crate::quiet::seen(&deps.state, session_of(&v), id, &kind, deps.now);
+            }
             let card = crate::start::role_card(cfg, &kind)
                 .map(|c| format!("{c}\n\n"))
                 .unwrap_or_default();
@@ -308,9 +348,12 @@ pub fn run_hook_with(
         "stop" => {
             feed_spend(cfg, project, stdin, false, deps);
             let out = crate::memory::stop_with(cfg, project, stdin, false, deps.run)?;
-            Ok(with_jobs(out, stdin, deps))
+            Ok(with_news(cfg, out, stdin, deps))
         }
         "subagent-stop" => {
+            let v = mh_json::parse(stdin.trim()).unwrap_or(Value::Null);
+            let id = v.get("agent_id").and_then(Value::as_str).unwrap_or("");
+            crate::quiet::gone(&deps.state, session_of(&v), id);
             feed_spend(cfg, project, stdin, true, deps);
             crate::memory::stop_with(cfg, project, stdin, true, deps.run)
         }
@@ -353,6 +396,7 @@ mod tests {
             harness: Some(dir.join("_harness")),
             state: dir.join("_state"),
             feed: &no_feed,
+            now: 1_000_000,
         };
         run_hook_with(cfg, dir, event, stdin, &deps)
     }
@@ -433,6 +477,7 @@ mod tests {
             harness: Some(harness.clone()),
             state: dir.join("_state"),
             feed: &no_feed,
+            now: 1_000_000,
         };
         let text = |out: String| {
             parse(&out)
@@ -621,6 +666,7 @@ mod tests {
             harness: Some(dir.join("_harness")),
             state: dir.join("_state"),
             feed: &feed,
+            now: 1_000_000,
         };
         let input = format!(
             r#"{{"session_id":"s1","transcript_path":{:?},"agent_id":"a9b8c7d6e5","agent_type":"Explore"}}"#,
@@ -648,6 +694,165 @@ mod tests {
             "{}",
             got[1]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The hook at a given time, nothing real reached.
+    fn at(cfg: &Config, dir: &Path, now: u64, event: &str, stdin: &str) -> String {
+        let ready = |_: &Config, _: &Path| Vec::new();
+        let deps = Deps {
+            run: &no_cmd,
+            ready: &ready,
+            harness: Some(dir.join("_harness")),
+            state: dir.join("_state"),
+            feed: &no_feed,
+            now,
+        };
+        run_hook_with(cfg, dir, event, stdin, &deps).unwrap()
+    }
+
+    /// A sub-agent's calls are its heartbeat; the main agent hears of a
+    /// quiet one at its tool call, prompt or Stop (Stop kept going once),
+    /// once per spell and again at three times the figure; a stopped agent
+    /// and a restarted session's agents are not named.
+    #[test]
+    fn quiet_sub_agents_reach_the_main_agent_once_per_spell() {
+        let (mut cfg, _) = cfg_project();
+        cfg.stores.clear();
+        let dir = std::env::temp_dir().join(format!("mh-hooks-{}-quiet", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let t0 = 2_000_000;
+        let m = 60;
+        let sub = |id: &str| {
+            format!(
+                r#"{{"session_id":"s1","agent_id":"{id}","agent_type":"Explore","tool_name":"Read"}}"#
+            )
+        };
+        let main = r#"{"session_id":"s1","tool_name":"Read"}"#;
+        at(
+            &cfg,
+            &dir,
+            t0,
+            "subagent-start",
+            r#"{"session_id":"s1","agent_id":"aaaa1111","agent_type":"Explore"}"#,
+        );
+        // Resumed after it stopped: no SubagentStart, the call makes the record.
+        at(&cfg, &dir, t0 + 5 * m, "post-tool", &sub("bbbb2222"));
+        // A sub-agent's own call never carries the main agent's news.
+        assert_eq!(
+            at(&cfg, &dir, t0 + 40 * m, "post-tool", &sub("cccc3333")),
+            "{}"
+        );
+        let t = context_of(&at(&cfg, &dir, t0 + 40 * m, "post-tool", main));
+        assert!(t.contains("aaaa1111") && t.contains("40 minutes"), "{t}");
+        assert!(t.contains("bbbb2222") && t.contains("35 minutes"), "{t}");
+        assert!(t.find("aaaa1111") < t.find("bbbb2222"), "{t}");
+        assert!(!t.contains("cccc3333"), "{t}");
+        // cccc3333 stops; aaaa1111 calls again; bbbb2222 stays quiet.
+        at(
+            &cfg,
+            &dir,
+            t0 + 50 * m,
+            "subagent-stop",
+            r#"{"session_id":"s1","agent_id":"cccc3333"}"#,
+        );
+        at(&cfg, &dir, t0 + 75 * m, "post-tool", &sub("aaaa1111"));
+        assert_eq!(
+            at(
+                &cfg,
+                &dir,
+                t0 + 80 * m,
+                "prompt-submit",
+                r#"{"session_id":"s1"}"#
+            ),
+            "{}"
+        );
+        // Three times the figure: said once more, plainly, at Stop.
+        let stop = |now: u64, active: bool| {
+            at(
+                &cfg,
+                &dir,
+                now,
+                "stop",
+                &format!(r#"{{"session_id":"s1","stop_hook_active":{active}}}"#),
+            )
+        };
+        assert_eq!(stop(t0 + 96 * m, true), "{}", "a second stop is never held");
+        let out = parse(&stop(t0 + 100 * m, false));
+        assert_eq!(out.get("decision").and_then(Value::as_str), Some("block"));
+        let r = out.get("reason").and_then(Value::as_str).unwrap();
+        assert!(r.contains("bbbb2222") && r.contains("STILL"), "{r}");
+        assert!(!r.contains("aaaa1111") && !r.contains("cccc3333"), "{r}");
+        assert_eq!(
+            stop(t0 + 104 * m, false),
+            "{}",
+            "the same news holds one stop"
+        );
+        // aaaa1111's new spell is told anew.
+        let t = context_of(&at(
+            &cfg,
+            &dir,
+            t0 + 120 * m,
+            "prompt-submit",
+            r#"{"session_id":"s1"}"#,
+        ));
+        assert!(
+            t.contains("aaaa1111") && t.contains("45 minutes") && !t.contains("STILL"),
+            "{t}"
+        );
+        // A restart: the old process's agents are gone.
+        at(
+            &cfg,
+            &dir,
+            t0 + 121 * m,
+            "session-start",
+            r#"{"session_id":"s1","source":"resume"}"#,
+        );
+        assert_eq!(at(&cfg, &dir, t0 + 500 * m, "post-tool", main), "{}");
+        // Off: no record is written.
+        cfg.brief.quiet_minutes = 0;
+        at(&cfg, &dir, t0, "post-tool", &sub("dddd4444"));
+        at(
+            &cfg,
+            &dir,
+            t0,
+            "subagent-start",
+            r#"{"session_id":"s1","agent_id":"eeee5555","agent_type":"Explore"}"#,
+        );
+        assert!(!crate::quiet::session_dir(&dir.join("_state"), "s1").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The first edit of the main agent and of a general sub-agent gets
+    /// the hint once; a builder with its card does not.
+    #[test]
+    fn the_first_edit_hint_follows_the_role_and_comes_once() {
+        let (mut cfg, _) = cfg_project();
+        cfg.brief.context_check = false;
+        let dir = std::env::temp_dir().join(format!("mh-hooks-{}-edit", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let call = |cfg: &Config, tool: &str, agent: &str, kind: &str| {
+            let mut v = Value::obj(vec![
+                ("session_id", Value::str("s1")),
+                ("tool_name", Value::str(tool)),
+            ]);
+            if !agent.is_empty() {
+                v.set("agent_id", Value::str(agent));
+                v.set("agent_type", Value::str(kind));
+            }
+            context_of(&at(cfg, &dir, 1, "post-tool", &v.to_json()))
+        };
+        assert_eq!(call(&cfg, "Read", "", ""), "");
+        assert!(call(&cfg, "Edit", "", "").contains("chisel_diff_impact"));
+        assert_eq!(call(&cfg, "Edit", "", ""), "");
+        assert_eq!(call(&cfg, "Edit", "b1", "lane-builder"), "");
+        assert!(
+            call(&cfg, "MultiEdit", "g1", "general-purpose").contains("wikifier_get_dependents")
+        );
+        cfg.brief.first_edit_hint = false;
+        assert_eq!(call(&cfg, "Edit", "g2", "Explore"), "");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
