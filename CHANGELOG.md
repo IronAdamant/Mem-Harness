@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.7.1 (2026-12-04)
+
+**Upgrading:** nothing to merge, no new hook event. One new setting, `brief.save_paths`.
+
+The stop check's decision nudge fired on the wrong turns (field report, section 13): on "Nothing has been decided yet", on a summary reporting a decision already saved and committed, and on an explanation of the check that quoted its words. Each false block cost a full extra request and showed as "Stop hook blocking error".
+
+- **A stated decision no longer blocks the stop.** When the main agent's last message states a decision and the turn saved and committed nothing, the next prompt carries a one-line note (UserPromptSubmit context), said once, in that session only. It costs no request, and a wrong guess costs a line. Blocking stays for what it was made for: a change to configuration, rules or agent definitions with nothing saved, and any edit under `nudge_when: "edits"`. A sub-agent's decision is left to its hand-back.
+- **More saves are seen.** An edit to a file matching the new `brief.save_paths` (Claude Code's memory folder `*/.claude/projects/*/memory/*`, `HANDOFF.md`, `ROADMAP.md`, `DESIGN.md`, `docs/design/`, `docs/decisions/`, `docs/adr/`) and a shell command that names the memory folder count as saves; a `git commit` in the turn counts as recorded.
+- **Claude Code's own files are not rules changes.** `*/.claude/*` in `nudge_paths` matched the whole path of `~/.claude/projects/.../memory/*.md`, so saving to Claude Code's memory beside a project edit could itself be reported as a rules change. Files outside the project and `save_paths` files are now never rules changes.
+- **The decision test reads the sentence.** A match does not count inside quotes or back-quotes, in a question, within six words after a negation, condition or contrast ("nothing has been decided", "if the turn settled a decision", "the opposite of a decision", "can't"), or in a sentence that reports it kept ("already saved", "committed"). A message that quotes one of `brief.decision_words` is talking about the words and does not count. The three messages from the report are tests.
+- **The note names where each kind belongs:** a decision about the project goes to its own records or Claude Code's memory; a rule for every agent to `relatum_new`; your own decisions and dead ends to `libellus_note`; a result to `adsertio_claim` (only stores that exist are named).
+
 ## 0.7.0 (2026-11-29)
 
 **Upgrading:** nothing to merge, no new hook event.

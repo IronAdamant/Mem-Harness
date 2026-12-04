@@ -19,6 +19,8 @@
 //!   spell and counts as nothing told.
 //! - `.check`: when the session was last checked; the check runs at most
 //!   every [`CHECK_EVERY`] seconds.
+//! - `.decision-note`: not this module's: the main agent's note for its
+//!   next prompt ([`crate::memory::NOTE_FILE`]), kept in the same folder.
 
 use mh_core::identity::subagent_name;
 use std::path::{Path, PathBuf};

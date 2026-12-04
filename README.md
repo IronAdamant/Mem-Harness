@@ -59,11 +59,21 @@ Two hooks cover what was not saved:
   Libellus notes tagged `from-compact`, so they also reach later sessions.
   A line saved by an earlier compact is not saved again, and one line
   Libellus refuses does not lose the others.
-- **When a turn changes configuration, rules or agent definitions, or its
-  last message states a decision, and saves nothing**, the agent is asked once to
-  save its decisions, rules or results before it stops. Plain code edits stay
-  quiet (`brief.nudge_paths` and `brief.decision_words` say what counts;
-  `"nudge_when": "edits"` asks after any edit, as 0.5 did). In a git
+- **When a turn changes configuration, rules or agent definitions and
+  saves nothing**, the agent is asked once to save its decisions, rules or
+  results before it stops. Plain code edits stay quiet (`brief.nudge_paths`
+  says what counts; `"nudge_when": "edits"` asks after any edit, as 0.5
+  did). A save is a save tool, an edit to a file in `brief.save_paths`
+  (Claude Code's memory folder, `HANDOFF.md`, `DESIGN.md`, `ROADMAP.md`,
+  `docs/design/`, ...), or a shell command that names the memory folder; a
+  `git commit` in the turn counts as recorded. Files outside the project
+  are never rules changes.
+- **When the main agent's last message states a decision and the turn saved
+  and committed nothing**, it is not stopped: its next prompt carries a
+  one-line note saying where each kind of thing belongs, which costs no
+  request. A sentence that denies, asks about, quotes or reports a kept
+  decision does not count, nor does a message that quotes one of
+  `brief.decision_words`. In a git
   repository, edits made with shell commands count too: the hook compares
   the working tree (as `git status` sees it) with where it stood when the
   turn began, and counts the change only when the turn ran an edit or shell
@@ -212,9 +222,10 @@ Brief settings added in 0.6.0 (a project's `.mem-harness/harness.json` may set t
 
 | Key under `brief` | Default | Does |
 |---|---|---|
-| `nudge_when` | `"rules"` | `rules`: the stop check asks only after a turn that edited a file in `nudge_paths` or whose last message states a decision; `edits`: after any turn that changed files (0.5) |
+| `nudge_when` | `"rules"` | `rules`: the stop check asks only after a turn that edited a file in `nudge_paths` (a stated decision only leaves a note for the next prompt, since 0.7.1); `edits`: after any turn that changed files (0.5) |
 | `nudge_paths` | `.claude/*`, `AGENTS.md`, `CLAUDE.md`, `.mem-harness/*`, `.swarmnotes/*`, `.github/workflows/*`, ... | Path patterns of configuration, rules and agent definitions; `*` matches anything, `/` included |
-| `decision_words` | `decided`, `decision`, `we chose`, `from now on`, `ruled out`, `dead end`, `do not use`, ... | Whole words or phrases, any case, that make a final message "state a decision" |
+| `decision_words` | `decided`, `decision`, `we chose`, `from now on`, `ruled out`, `dead end`, `do not use`, ... | Whole words or phrases, any case, that make a final message "state a decision" (not in a negation, question, quote or report of a kept decision) |
+| `save_paths` | `*/.claude/projects/*/memory/*`, `HANDOFF.md`, `ROADMAP.md`, `DESIGN.md`, `docs/design/*`, `docs/decisions/*`, `docs/adr/*` (and `*/` forms) | Files that keep decisions: an edit to one counts as a save and is never a rules change (0.7.1) |
 | `protected` | `[]` | Files a lead must never brief an edit to (guards, allow-lists, a gate's tables), as path patterns; listed in the brief |
 | `context_check` | `true` | Tell each agent once at `templates.plan_tokens` and once at `handback_tokens` |
 | `feed_spend` | `true` | Feed token use to `libellus spend --stdin` at each stop (only where `.libellus` exists) |

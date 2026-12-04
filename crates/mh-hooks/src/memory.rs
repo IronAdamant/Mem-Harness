@@ -8,11 +8,13 @@
 //!   fixed heading.
 //! - PostCompact: it receives the summary, and saves the lines under that
 //!   heading as Libellus notes, so they outlive this session too.
-//! - Stop and SubagentStop: when the turn changed files but saved no note,
-//!   rule or claim, it keeps the agent going once with a request to save
-//!   them. `stop_hook_active` stops it from asking twice, and the git
-//!   snapshot baseline ([`crate::snapshot`]) from asking again about the
-//!   same changes in a later turn.
+//! - Stop and SubagentStop: when the turn changed configuration or rules
+//!   (or any file, `nudge_when: edits`) but saved nothing, it keeps the
+//!   agent going once with a request to save. `stop_hook_active` stops it
+//!   from asking twice, and the git snapshot baseline ([`crate::snapshot`])
+//!   from asking again about the same changes in a later turn. A final
+//!   message that only states a decision never blocks: the main agent hears
+//!   of it at its next prompt ([`take_note`]), which costs no request.
 
 use crate::run::CmdOut;
 use mh_core::config::{BriefConfig, StoreSpec};
@@ -563,8 +565,12 @@ pub struct Turn {
     pub edited: bool,
     /// A shell tool ([`SHELL_TOOLS`]) ran.
     pub shell: bool,
-    /// A save tool (`brief.save_tools`) ran.
+    /// A save tool (`brief.save_tools`) ran, or a shell command named
+    /// Claude Code's memory folder. Edits to `brief.save_paths` are judged
+    /// by [`saved`], which knows the project.
     pub saved: bool,
+    /// A shell command ran `git commit`.
+    pub committed: bool,
     /// Files the edit tools named (`file_path`, `notebook_path`), as given.
     pub paths: Vec<String>,
     /// The text of the turn's last assistant message.
@@ -710,6 +716,15 @@ pub fn last_turn(jsonl: &str, brief: &BriefConfig) -> Turn {
                     turn.edited |= edit;
                     turn.shell |= SHELL_TOOLS.contains(&name);
                     turn.saved |= brief.save_tools.iter().any(|t| t == base);
+                    if SHELL_TOOLS.contains(&name) {
+                        let cmd = item
+                            .get("input")
+                            .and_then(|i| i.get("command"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        turn.committed |= runs_git_commit(cmd);
+                        turn.saved |= names_memory_folder(cmd);
+                    }
                     if edit {
                         let input = item.get("input");
                         for k in ["file_path", "notebook_path", "path"] {
@@ -727,6 +742,51 @@ pub fn last_turn(jsonl: &str, brief: &BriefConfig) -> Turn {
         }
     }
     turn
+}
+
+/// Whether a shell command runs `git commit` (a `commit` word after a `git`
+/// word, `git -C dir commit` included).
+pub fn runs_git_commit(cmd: &str) -> bool {
+    let mut git = false;
+    for w in cmd.split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')')) {
+        let w = w.trim_matches(|c| c == '"' || c == '\'');
+        let w = w.rsplit(['/', '\\']).next().unwrap_or(w).to_lowercase();
+        if w == "git" || w == "git.exe" {
+            git = true;
+        } else if git && w == "commit" {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a shell command names Claude Code's memory folder
+/// (`.claude/projects/<project>/memory`), as an append or a copy does.
+pub fn names_memory_folder(cmd: &str) -> bool {
+    let c = cmd.replace('\\', "/").to_lowercase();
+    c.match_indices("/.claude/projects/")
+        .any(|(i, _)| c[i..].contains("/memory"))
+}
+
+/// Whether an edited path is a record of decisions (`brief.save_paths`).
+pub fn is_save_path(cfg: &Config, project: &Path, p: &str) -> bool {
+    let rel = relative_path(project, p);
+    cfg.brief
+        .save_paths
+        .iter()
+        .any(|pat| mh_core::config::path_matches(pat, &rel))
+}
+
+/// Whether the turn saved: a save tool, a shell command naming Claude
+/// Code's memory folder, or an edit to a `brief.save_paths` file.
+pub fn saved(cfg: &Config, project: &Path, turn: &Turn) -> bool {
+    turn.saved || turn.paths.iter().any(|p| is_save_path(cfg, project, p))
+}
+
+/// Whether a path from [`relative_path`] lies outside the project (it is
+/// then kept whole: `/home/...` or `C:/...`).
+fn outside(rel: &str) -> bool {
+    rel.starts_with('/') || rel.as_bytes().get(1) == Some(&b':')
 }
 
 /// The last `TAIL_BYTES` of a file, starting at a line boundary.
@@ -787,11 +847,16 @@ pub fn relative_path(project: &Path, p: &str) -> String {
 }
 
 /// The turn's edited files that match `brief.nudge_paths` (configuration,
-/// rules, agent definitions), relative to the project.
+/// rules, agent definitions), relative to the project. Files outside the
+/// project (Claude Code's own memory and settings) and records of
+/// decisions (`brief.save_paths`) are never rule changes.
 pub fn rule_files(cfg: &Config, project: &Path, turn: &Turn) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for p in &turn.paths {
         let rel = relative_path(project, p);
+        if outside(&rel) || is_save_path(cfg, project, p) {
+            continue;
+        }
         if cfg
             .brief
             .nudge_paths
@@ -805,19 +870,115 @@ pub fn rule_files(cfg: &Config, project: &Path, turn: &Turn) -> Vec<String> {
     out
 }
 
+/// Words that, shortly before a decision word in its sentence, mean the
+/// sentence is not making a decision: a negation ("nothing has been
+/// decided"), a condition ("if the turn settled a decision") or a contrast
+/// ("the opposite of a decision"). Words ending in `n't` count too.
+const NOT_DECIDING: &[&str] = &[
+    "not", "no", "nothing", "never", "nor", "none", "neither", "cannot", "without", "if", "unless",
+    "whether", "until", "opposite", "instead",
+];
+/// Words that make a sentence a report of a decision already kept.
+const ALREADY_KEPT: &[&str] = &[
+    "already",
+    "saved",
+    "recorded",
+    "committed",
+    "earlier",
+    "previously",
+];
+/// How many words before a decision word are searched for [`NOT_DECIDING`].
+const NEGATION_REACH: usize = 6;
+
 /// The first of `words` (lower case words or phrases) found in `text` as
-/// whole words, ignoring case: how "the message states a decision" is
-/// judged. Plain and cheap on purpose; the list is `brief.decision_words`.
+/// whole words, ignoring case, in a sentence that makes the decision: how
+/// "the message states a decision" is judged. Plain and cheap on purpose;
+/// the list is `brief.decision_words`. Not counted:
+/// - a message that quotes one of the words (`"decided"`): it talks about
+///   the words, as a report on this check does;
+/// - a match inside quotes or back-quotes on its line;
+/// - a sentence that ends in `?`;
+/// - a sentence with one of [`NOT_DECIDING`] within [`NEGATION_REACH`]
+///   words before the match;
+/// - a sentence that reports the decision as kept ([`ALREADY_KEPT`]).
 pub fn decision_word<'a>(text: &str, words: &'a [String]) -> Option<&'a str> {
     let lower = text.to_lowercase();
     let boundary = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
-    words.iter().map(String::as_str).find(|w| {
-        !w.is_empty()
-            && lower.match_indices(w).any(|(i, _)| {
+    let hits = |w: &str| -> Vec<usize> {
+        if w.is_empty() {
+            return Vec::new();
+        }
+        lower
+            .match_indices(w)
+            .map(|(i, _)| i)
+            .filter(|&i| {
                 boundary(lower[..i].chars().next_back())
                     && boundary(lower[i + w.len()..].chars().next())
             })
-    })
+            .collect()
+    };
+    let quote =
+        |c: Option<char>| c.is_some_and(|c| "\"'`\u{201c}\u{201d}\u{2018}\u{2019}".contains(c));
+    let quoted_word = words.iter().any(|w| {
+        hits(w).into_iter().any(|i| {
+            quote(lower[..i].chars().next_back()) && quote(lower[i + w.len()..].chars().next())
+        })
+    });
+    if quoted_word {
+        return None;
+    }
+    words
+        .iter()
+        .map(String::as_str)
+        .find(|w| hits(w).into_iter().any(|i| states(&lower, i, w.len())))
+}
+
+/// Whether the match at `i..i + len` of `lower` sits in a sentence that
+/// makes a decision (see [`decision_word`]).
+fn states(lower: &str, i: usize, len: usize) -> bool {
+    let line_start = lower[..i].rfind('\n').map_or(0, |n| n + 1);
+    let before_on_line = &lower[line_start..i];
+    let odd = |c: char| before_on_line.matches(c).count() % 2 == 1;
+    let open_curly =
+        before_on_line.matches('\u{201c}').count() > before_on_line.matches('\u{201d}').count();
+    if odd('"') || odd('`') || open_curly {
+        return false;
+    }
+    let ends = |c: char| matches!(c, '.' | '!' | '?' | '\n' | ';');
+    // A full stop inside a word (`memory.rs`, `e.g`) does not end a sentence.
+    let is_end = |s: &str, k: usize, c: char| {
+        ends(c) && (c != '.' || s[k + 1..].chars().next().is_none_or(char::is_whitespace))
+    };
+    let start = lower[..i]
+        .char_indices()
+        .rev()
+        .find(|&(k, c)| is_end(lower, k, c))
+        .map_or(0, |(k, c)| k + c.len_utf8());
+    let end = lower[i + len..]
+        .char_indices()
+        .find(|&(k, c)| is_end(lower, i + len + k, c))
+        .map(|(k, c)| (i + len + k, c));
+    if matches!(end, Some((_, '?'))) {
+        return false;
+    }
+    let sentence = &lower[start..end.map_or(lower.len(), |(k, _)| k)];
+    let word_list = |s: &str| -> Vec<String> {
+        s.split(|c: char| !(c.is_alphanumeric() || c == '\'' || c == '\u{2019}'))
+            .filter(|w| !w.is_empty())
+            .map(|w| w.replace('\u{2019}', "'"))
+            .collect()
+    };
+    let before = word_list(&lower[start..i]);
+    let near = &before[before.len().saturating_sub(NEGATION_REACH)..];
+    if near
+        .iter()
+        .any(|w| NOT_DECIDING.contains(&w.as_str()) || w.ends_with("n't"))
+    {
+        return false;
+    }
+    !word_list(sentence)
+        .iter()
+        .any(|w| ALREADY_KEPT.contains(&w.as_str()))
 }
 
 /// Whether a hand-back already has a `Claims:` or an `Untested:` line.
@@ -873,9 +1034,41 @@ If the turn settled a decision, rule, convention or dead end, or produced a resu
 
 /// Stop / SubagentStop: the hook's stdout. `{}` lets the agent stop; a
 /// `decision: block` keeps it going once with [`nudge_text`]. Commands
-/// (git, for the snapshot) run with [`crate::run_command`].
+/// (git, for the snapshot) run with [`crate::run_command`]. No note is
+/// left for the next prompt (see [`stop_with`]).
 pub fn stop(cfg: &Config, project: &Path, stdin: &str, subagent: bool) -> Result<String, String> {
-    stop_with(cfg, project, stdin, subagent, &crate::run_command)
+    stop_with(cfg, project, stdin, subagent, &crate::run_command, None)
+}
+
+/// The file, in a session's state folder, that holds the note for the main
+/// agent's next prompt.
+pub const NOTE_FILE: &str = ".decision-note";
+
+/// The note [`stop_with`] left at `path`, removed as it is read: it is said
+/// once, at the next prompt.
+pub fn take_note(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let _ = std::fs::remove_file(path);
+    Some(text).filter(|t| !t.trim().is_empty())
+}
+
+/// The note for a turn whose last message stated a decision (`word`) and
+/// saved nothing: where each kind of thing belongs, naming only stores
+/// that exist.
+pub fn decision_note(stores: &[StoreSpec], agent: &str, present: &[&str], word: &str) -> String {
+    let mut homes = vec![
+        "a decision about this project -> its own records (hand-off, design notes, roadmap) or your Claude Code memory".to_string(),
+    ];
+    homes.extend(
+        stores
+            .iter()
+            .filter(|st| present.contains(&st.tool.as_str()) && !st.save_hint.trim().is_empty())
+            .map(|st| st.save_hint.replace("{agent}", agent)),
+    );
+    format!(
+        "Mem-Harness: your last reply said \"{word}\" and that turn saved nothing and committed nothing. If it settled something worth keeping, record it where it belongs: {}. If it only mentioned a decision, or it is already kept, ignore this.",
+        homes.join("; ")
+    )
 }
 
 /// [`stop`] with an injectable command runner.
@@ -888,12 +1081,20 @@ pub fn stop(cfg: &Config, project: &Path, stdin: &str, subagent: bool) -> Result
 /// agent is nudged or allowed to stop, so one set of changes is asked about
 /// once. A turn whose start is not in the part of the transcript read is
 /// not judged.
+///
+/// Saved: a save tool ran, an edit touched `brief.save_paths` or a shell
+/// command named Claude Code's memory folder. In `rules` mode a `git
+/// commit` in the turn counts as recorded too. A main-agent turn whose
+/// last message only states a decision is not blocked: the note goes to
+/// `note`, for the next prompt ([`take_note`]); a sub-agent's final
+/// message reaches its lead, so nothing is kept for it.
 pub fn stop_with(
     cfg: &Config,
     project: &Path,
     stdin: &str,
     subagent: bool,
     run: &Runner,
+    note: Option<&Path>,
 ) -> Result<String, String> {
     let allow = Ok("{}".to_string());
     if !cfg.brief.nudge_on_stop {
@@ -962,36 +1163,46 @@ pub fn stop_with(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| turn.last_text.clone());
     let mut parts = Vec::new();
+    let saved = saved(cfg, project, &turn);
     // `rules` (the default): turns that changed configuration, rules or
-    // agent definitions, or whose last message states a decision. Plain
-    // code edits stay quiet. `edits`: any turn that changed files.
+    // agent definitions block; a stated decision leaves a note for the next
+    // prompt. Plain code edits stay quiet. `edits`: any turn that changed
+    // files blocks.
     let why = if cfg.brief.nudge_when == "edits" {
-        edited.then(|| "this turn changed files".to_string())
+        (edited && !saved).then(|| "this turn changed files".to_string())
+    } else if saved || turn.committed {
+        None
     } else {
         let files = if edited {
             rule_files(cfg, project, &turn)
         } else {
             Vec::new()
         };
-        match (
-            files.first(),
-            decision_word(&last, &cfg.brief.decision_words),
-        ) {
-            (Some(f), _) => Some(format!(
+        if files.is_empty() {
+            if let (false, Some(path), Some(w)) = (
+                subagent,
+                note,
+                decision_word(&last, &cfg.brief.decision_words),
+            ) {
+                let text = decision_note(&cfg.stores, &agent, &present, w);
+                if let Some(dir) = path.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                let _ = std::fs::write(path, text);
+            }
+        }
+        files.first().map(|f| {
+            format!(
                 "this turn changed {f}{} (configuration, rules or agent definitions)",
                 if files.len() > 1 {
                     format!(" and {} more", files.len() - 1)
                 } else {
                     String::new()
                 }
-            )),
-            (None, Some(w)) => Some(format!(
-                "this turn's last message states a decision (\"{w}\")"
-            )),
-            (None, None) => None,
-        }
+            )
+        })
     };
-    if let (Some(why), false) = (why, turn.saved) {
+    if let Some(why) = why {
         parts.extend(nudge_reason(&cfg.stores, &agent, &present, &why));
     }
     // A builder's hand-back (report 10.2): claims and the untested lines.
@@ -1409,6 +1620,94 @@ mod tests {
         )
     }
 
+    fn shell(cmd: &str) -> String {
+        format!(
+            r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"8","name":"Bash","input":{{"command":{cmd:?}}}}}]}}}}"#
+        )
+    }
+
+    /// Report section 13: the decision check counts a sentence that makes
+    /// a decision, not one that mentions, denies, asks about, quotes or
+    /// reports one. The three messages of that session are cases here.
+    #[test]
+    fn decision_words_need_a_sentence_that_decides() {
+        let words = Config::builtin().brief.decision_words;
+        let w = |t: &str| decision_word(t, &words);
+        assert_eq!(
+            w("We decided to keep the cache per worktree."),
+            Some("decided")
+        );
+        assert_eq!(w("Decision: the lock stays per file."), Some("decision"));
+        assert_eq!(w("From now on, run the fixed step."), Some("from now on"));
+        assert_eq!(
+            w("Retrying the lock is a dead end. Moving on."),
+            Some("dead end")
+        );
+        assert_eq!(
+            w("See memory.rs. We decided on two passes."),
+            Some("decided")
+        );
+        // First firing: a negation, waiting on the person.
+        let first = "Here are the three options with their costs.\n\nNothing has been decided yet. Waiting on your answer.";
+        assert_eq!(w(first), None);
+        // Second firing: a report of a decision already saved and committed.
+        let second = "The plan is settled: the decision is already saved to memory and committed to FABRICA and the roadmap.";
+        assert_eq!(w(second), None);
+        // Third firing: an explanation of this check, quoting its words.
+        let third = "It finds a \"decision\" by matching bare words like \"decided\" or \"decision\". It can't tell making a decision from mentioning one. The first firing was on a message that said \"Nothing has been decided yet\" and asked you for an answer, which is the opposite of a decision. Nothing was decided this turn.";
+        assert_eq!(w(third), None);
+        assert_eq!(
+            w("It can't tell making a decision from mentioning one."),
+            None
+        );
+        assert_eq!(w("This is the opposite of a decision."), None);
+        assert_eq!(w("Have we decided on the cache?"), None);
+        assert_eq!(
+            w("Which decision do you want"),
+            Some("decision"),
+            "no `?`: kept"
+        );
+        assert_eq!(
+            w("She said \u{201c}we decided long ago\u{201d} at the start."),
+            None
+        );
+        assert_eq!(w("Run `decided` once."), None);
+        assert_eq!(w("If the turn settled a decision, save it."), None);
+        assert_eq!(w("We haven't decided."), None);
+        assert_eq!(w("We haven\u{2019}t decided."), None);
+        assert_eq!(w("Undecided so far."), None);
+        assert_eq!(
+            w("I decided this earlier and recorded it in HANDOFF.md."),
+            None
+        );
+    }
+
+    #[test]
+    fn shell_saves_and_commits_are_seen() {
+        assert!(runs_git_commit("git commit -m x"));
+        assert!(runs_git_commit(r#"cd "D:/x"; git -C . commit -am "y""#));
+        assert!(runs_git_commit(r"C:\Git\bin\git.exe commit -m z"));
+        assert!(runs_git_commit("git add -A && git commit -m z"));
+        assert!(!runs_git_commit("git log --oneline"));
+        assert!(!runs_git_commit("echo commit"));
+        assert!(names_memory_folder(
+            r"Add-Content $env:USERPROFILE\.claude\projects\D--x\memory\a.md 'x'"
+        ));
+        assert!(names_memory_folder(
+            "cat >> ~/.claude/projects/p/memory/MEMORY.md"
+        ));
+        assert!(!names_memory_folder("cat ~/.claude/settings.json"));
+        let mut b = Config::builtin().brief;
+        b.save_tools.clear();
+        let t = last_turn(&lines(&[PROMPT, &shell("git commit -m a"), RESULT]), &b);
+        assert!(t.committed && !t.saved && t.shell);
+        let t = last_turn(
+            &lines(&[PROMPT, &shell("echo x >> ~/.claude/projects/p/memory/m.md")]),
+            &b,
+        );
+        assert!(t.saved && !t.committed);
+    }
+
     fn says(text: &str) -> String {
         format!(
             r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":{text:?}}}]}}}}"#
@@ -1416,8 +1715,9 @@ mod tests {
     }
 
     /// Report 3.9: quiet for plain code edits; asks after a change to
-    /// configuration, rules or agent definitions, or a stated decision;
-    /// a builder's hand-back without claims or untested lines is asked once.
+    /// configuration, rules or agent definitions; a stated decision leaves a
+    /// note for the next prompt instead (report section 13); a builder's
+    /// hand-back without claims or untested lines is asked once.
     #[test]
     fn stop_asks_about_rules_and_decisions_not_plain_code() {
         if std::env::var_os("SWARMNOTES_DIR").is_some() {
@@ -1427,6 +1727,7 @@ mod tests {
         std::fs::create_dir_all(dir.join(".swarmnotes")).unwrap();
         let cfg = Config::builtin();
         let t = dir.join("t.jsonl");
+        let note = dir.join("_state").join(NOTE_FILE);
         let run = |turn: &[String], extra: &[(&str, &str)], subagent: bool| {
             let mut all = vec![PROMPT.to_string()];
             all.extend(turn.iter().cloned());
@@ -1438,7 +1739,15 @@ mod tests {
             for (k, x) in extra {
                 v.set(k, Value::str(*x));
             }
-            let out = stop(&cfg, &dir, &v.to_json(), subagent).unwrap();
+            let out = stop_with(
+                &cfg,
+                &dir,
+                &v.to_json(),
+                subagent,
+                &crate::run_command,
+                Some(&note),
+            )
+            .unwrap();
             mh_json::parse(&out)
                 .unwrap()
                 .get("reason")
@@ -1458,20 +1767,49 @@ mod tests {
             r.contains("this turn changed .claude/agents/lane.md (configuration"),
             "{r}"
         );
-        let r = run(
-            &[says("We decided to keep the cache per worktree.")],
-            &[],
-            false,
-        )
-        .unwrap();
-        assert!(r.contains("states a decision (\"decided\")"), "{r}");
-        assert!(run(&[says("Undecided so far.")], &[], false).is_none());
+        // A stated decision never blocks: it leaves a note for the next
+        // prompt, naming where each kind belongs.
+        let decided = says("We decided to keep the cache per worktree.");
+        assert_eq!(run(&[decided.clone()], &[], false), None);
+        let n = take_note(&note).expect("a note for the next prompt");
+        assert!(
+            n.contains("said \"decided\"")
+                && n.contains("Claude Code memory")
+                && n.contains("relatum_new for a rule every agent must follow"),
+            "{n}"
+        );
+        assert!(take_note(&note).is_none(), "said once");
+        assert_eq!(run(&[says("Undecided so far.")], &[], false), None);
+        assert!(take_note(&note).is_none());
         let r = run(
             &[],
             &[("last_assistant_message", "From now on, use the fixed step.")],
             false,
         );
-        assert!(r.unwrap().contains("\"from now on\""));
+        assert_eq!(r, None);
+        assert!(take_note(&note).unwrap().contains("\"from now on\""));
+        // A sub-agent's final message reaches its lead: no note.
+        assert_eq!(run(&[decided.clone()], &[("agent_id", "a9")], true), None);
+        assert!(take_note(&note).is_none());
+        // Saved through Claude Code's memory folder (an edit, or a shell
+        // append) or committed: no note.
+        let memory = "C:/Users/u/.claude/projects/D--x/memory/plan.md";
+        let append = shell(r#"echo '- keep cache' >> ~/.claude/projects/D--x/memory/plan.md"#);
+        let commit = shell(r#"git -C "D:/x" commit -m "plan: keep the cache""#);
+        for saving in [edit_of(memory), append, commit, edit_of("HANDOFF.md")] {
+            assert_eq!(run(&[saving.clone(), decided.clone()], &[], false), None);
+            assert!(take_note(&note).is_none(), "{saving}");
+        }
+        // Claude Code's memory and settings are never rules changes of the
+        // project (`*/.claude/*` matched their whole path before 0.7.1).
+        let settings = "C:/Users/u/.claude/settings.json";
+        let mixed = Turn {
+            paths: vec![memory.into(), settings.into(), agent_def.clone()],
+            ..Turn::default()
+        };
+        assert_eq!(rule_files(&cfg, &dir, &mixed), [".claude/agents/lane.md"]);
+        let r = run(&[edit_of(settings), edit_of(&code)], &[], false);
+        assert_eq!(r, None, "a file outside the project is not a rules change");
         let mut old = cfg.clone();
         old.brief.nudge_when = "edits".into();
         let mut all = vec![PROMPT.to_string(), edit_of(&code)];

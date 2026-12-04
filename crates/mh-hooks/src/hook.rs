@@ -151,6 +151,14 @@ fn session_of(v: &Value) -> &str {
         .trim()
 }
 
+/// Where the main agent's stop leaves its note for the next prompt: the
+/// session's state folder. `None` without a session id.
+fn note_path(v: &Value, deps: &Deps) -> Option<PathBuf> {
+    let session = session_of(v);
+    (!session.is_empty())
+        .then(|| crate::quiet::session_dir(&deps.state, session).join(crate::memory::NOTE_FILE))
+}
+
 /// What the main agent hears unasked: jobs that ended, then sub-agents of
 /// its session that have gone quiet (checked at most every few minutes).
 fn main_news(cfg: &Config, v: &Value, deps: &Deps) -> Option<String> {
@@ -296,12 +304,24 @@ pub fn run_hook_with(
         // UserPromptSubmit: a new turn of the main agent. It says only what
         // the harness itself has to say (jobs that ended, quiet sub-agents),
         // and never fails.
+        // The note a decision-only stop left is said here, once, as
+        // context: it costs no request of its own.
         "prompt-submit" => {
             record_baseline(cfg, project, stdin, false);
             let v = mh_json::parse(stdin.trim()).unwrap_or(Value::Null);
-            match main_news(cfg, &v, deps) {
-                Some(t) => Ok(output("UserPromptSubmit", &t)),
-                None => Ok("{}".to_string()),
+            let note = note_path(&v, deps).and_then(|p| crate::memory::take_note(&p));
+            let parts: Vec<String> = main_news(cfg, &v, deps).into_iter().chain(note).collect();
+            if parts.is_empty() {
+                Ok("{}".to_string())
+            } else {
+                Ok(output(
+                    "UserPromptSubmit",
+                    &parts.join(
+                        "
+
+",
+                    ),
+                ))
             }
         }
         "post-tool" => Ok(post_tool(cfg, stdin, deps)),
@@ -347,7 +367,10 @@ pub fn run_hook_with(
         }
         "stop" => {
             feed_spend(cfg, project, stdin, false, deps);
-            let out = crate::memory::stop_with(cfg, project, stdin, false, deps.run)?;
+            let v = mh_json::parse(stdin.trim()).unwrap_or(Value::Null);
+            let note = note_path(&v, deps);
+            let out =
+                crate::memory::stop_with(cfg, project, stdin, false, deps.run, note.as_deref())?;
             Ok(with_news(cfg, out, stdin, deps))
         }
         "subagent-stop" => {
@@ -355,7 +378,7 @@ pub fn run_hook_with(
             let id = v.get("agent_id").and_then(Value::as_str).unwrap_or("");
             crate::quiet::gone(&deps.state, session_of(&v), id);
             feed_spend(cfg, project, stdin, true, deps);
-            crate::memory::stop_with(cfg, project, stdin, true, deps.run)
+            crate::memory::stop_with(cfg, project, stdin, true, deps.run, None)
         }
         other => Err(format!("unknown hook event \"{other}\"; use {EVENTS}")),
     }
@@ -936,5 +959,52 @@ mod tests {
                 && l.contains("libellus_*")
                 && l.contains("hub_*")
         );
+    }
+
+    /// Report section 13: a final message that states a decision does not
+    /// block the stop; the next prompt hears of it once, as context.
+    #[test]
+    fn a_stated_decision_is_told_at_the_next_prompt_once() {
+        if std::env::var_os("SWARMNOTES_DIR").is_some() {
+            return;
+        }
+        let mut cfg = Config::builtin();
+        cfg.brief.command_timeout_s = 1;
+        cfg.brief.quiet_minutes = 0;
+        let dir = std::env::temp_dir().join(format!("mh-hooks-{}-note", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".swarmnotes")).unwrap();
+        let t = dir.join("t.jsonl");
+        std::fs::write(
+            &t,
+            concat!(
+                r#"{"type":"user","message":{"role":"user","content":"which cache?"}}"#,
+                "\n",
+                r#"{"type":"assistant","message":{"content":[{"type":"text","text":"We decided to keep the cache per worktree."}]}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let stop = Value::obj(vec![
+            ("session_id", Value::str("s1")),
+            ("transcript_path", Value::str(t.display().to_string())),
+        ])
+        .to_json();
+        assert_eq!(run_hook(&cfg, &dir, "stop", &stop).unwrap(), "{}");
+        let prompt = r#"{"session_id":"s1","prompt":"next"}"#;
+        let out = parse(&run_hook(&cfg, &dir, "prompt-submit", prompt).unwrap());
+        let h = out.get("hookSpecificOutput").unwrap();
+        assert_eq!(
+            h.get("hookEventName").and_then(Value::as_str),
+            Some("UserPromptSubmit")
+        );
+        let text = h.get("additionalContext").and_then(Value::as_str).unwrap();
+        assert!(text.contains("said \"decided\""), "{text}");
+        assert_eq!(run_hook(&cfg, &dir, "prompt-submit", prompt).unwrap(), "{}");
+        // Another session does not hear it.
+        assert_eq!(run_hook(&cfg, &dir, "stop", &stop).unwrap(), "{}");
+        let other = r#"{"session_id":"s2","prompt":"x"}"#;
+        assert_eq!(run_hook(&cfg, &dir, "prompt-submit", other).unwrap(), "{}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

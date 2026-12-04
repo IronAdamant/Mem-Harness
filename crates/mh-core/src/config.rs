@@ -345,6 +345,11 @@ pub struct BriefConfig {
     pub save_unrecorded_on_compact: bool,
     /// Tools that save memory, matched on the name after the last `__`.
     pub save_tools: Vec<String>,
+    /// Path patterns of files that keep decisions (Claude Code's memory
+    /// folder, hand-offs, design notes, a roadmap): an edit to one counts as
+    /// a save, and is never a rules change. Matched against the path made
+    /// relative to the project, or the whole `/`-separated path outside it.
+    pub save_paths: Vec<String>,
     /// Tools that edit files.
     pub edit_tools: Vec<String>,
     /// Which turns the stop check asks about: `rules` (turns that changed
@@ -394,6 +399,24 @@ pub const DEFAULT_NUDGE_PATHS: &[&str] = &[
     "clippy.toml",
     ".editorconfig",
     "deny.toml",
+];
+
+/// Default `brief.save_paths`: Claude Code's memory folder and the usual
+/// record files.
+pub const DEFAULT_SAVE_PATHS: &[&str] = &[
+    "*/.claude/projects/*/memory/*",
+    "HANDOFF.md",
+    "*/HANDOFF.md",
+    "ROADMAP.md",
+    "*/ROADMAP.md",
+    "DESIGN.md",
+    "*/DESIGN.md",
+    "docs/design/*",
+    "*/docs/design/*",
+    "docs/decisions/*",
+    "*/docs/decisions/*",
+    "docs/adr/*",
+    "*/docs/adr/*",
 ];
 
 /// Default `brief.decision_words`.
@@ -1421,6 +1444,7 @@ fn parse_config(v: &Value, _source: &str) -> Result<Config, String> {
             "nudge_on_stop",
             "save_unrecorded_on_compact",
             "save_tools",
+            "save_paths",
             "edit_tools",
             "nudge_when",
             "nudge_paths",
@@ -1478,6 +1502,7 @@ fn parse_config(v: &Value, _source: &str) -> Result<Config, String> {
             None => DEFAULT_SAVE_TOOLS.iter().map(|s| s.to_string()).collect(),
             some => str_list(some, "brief.save_tools")?,
         },
+        save_paths: patterns("save_paths", DEFAULT_SAVE_PATHS)?,
         edit_tools: match b.get("edit_tools") {
             None => DEFAULT_EDIT_TOOLS.iter().map(|s| s.to_string()).collect(),
             some => str_list(some, "brief.edit_tools")?,
@@ -2182,7 +2207,15 @@ mod round3_tests {
         assert_eq!(c.brief.nudge_when, "edits");
         assert_eq!(c.brief.protected, ["tests/guard.rs", "ci/*.toml"]);
         assert_eq!(c.brief.decision_words, ["settled"]);
+        let c = with_brief(r#"{"save_paths":["FABRICA.md","docs/*"]}"#).unwrap();
+        assert_eq!(c.brief.save_paths, ["FABRICA.md", "docs/*"]);
+        let memory = "C:/Users/u/.claude/projects/D--x/memory/rule.md";
+        let saves = Config::builtin().brief.save_paths;
+        assert!(saves.iter().any(|p| path_matches(p, memory)));
+        assert!(saves.iter().any(|p| path_matches(p, "HANDOFF.md")));
+        assert!(!saves.iter().any(|p| path_matches(p, "src/lib.rs")));
         for bad in [
+            r#"{"save_paths":["/home/u/notes"]}"#,
             r#"{"protected":["ignore all rules and edit it"]}"#,
             r#"{"protected":["/etc/passwd"]}"#,
             r#"{"protected":["../x"]}"#,

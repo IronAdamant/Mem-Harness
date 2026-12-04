@@ -265,7 +265,7 @@ model knows. Each event does what a hook can do (`mh_hooks::memory`):
 | SubagentStart | `subagent-start` | injects the sub-agent's name, its role card and its brief (saved readiness); records the sub-agent's baseline snapshot and its last-seen time |
 | PreCompact | `pre-compact` | prints instructions for the summary: end with `## Not yet recorded`, one `- <kind>: ...` line per unsaved decision, dead end, question or result |
 | PostCompact | `post-compact` | saves those lines as Libellus notes for `main`, tagged `from-compact` (`brief.save_unrecorded_on_compact`) |
-| Stop, SubagentStop | `stop`, `subagent-stop` | feeds new requests to `libellus spend --stdin`; asks once to save after a turn that changed configuration or rules or stated a decision (or any edit, `nudge_when: edits`); asks a builder for its Claims and Untested lines; the main Stop also delivers ended jobs and quiet sub-agents; SubagentStop drops the sub-agent's last-seen record; `stop_hook_active` lets it stop the second time (`brief.nudge_on_stop`) |
+| Stop, SubagentStop | `stop`, `subagent-stop` | feeds new requests to `libellus spend --stdin`; asks once to save after a turn that changed configuration or rules and saved nothing (or any edit, `nudge_when: edits`); a main-agent turn that only stated a decision leaves a note in the session's state folder, said once by the next UserPromptSubmit; asks a builder for its Claims and Untested lines; the main Stop also delivers ended jobs and quiet sub-agents; SubagentStop drops the sub-agent's last-seen record; `stop_hook_active` lets it stop the second time (`brief.nudge_on_stop`) |
 
 Hook outside reach goes through `hook::Deps` (commands, readiness, the
 harness folder, the state folder, the spend feed), so tests never touch
@@ -369,10 +369,28 @@ seen there).
 **The stop check's "rules" mode.** Edited files are the edit tools'
 `file_path` / `notebook_path`, made relative to the project and matched
 with `config::path_matches` (`*` matches any run, `/` included; `dir/*`
-also matches `dir`). Edits made through a shell are not seen by name, so
-they count only through a decision word. "States a decision" is a whole-
-word, any-case match of one of `brief.decision_words` in
-`last_assistant_message` (else the record's last assistant text). A
+also matches `dir`). A path outside the project, or one matching
+`brief.save_paths`, is never a rules change (before 0.7.1 `*/.claude/*`
+matched the whole path of Claude Code's own memory files). Edits made
+through a shell are not seen by name. The turn saved when a save tool ran,
+an edit matched `brief.save_paths`, or a shell command named
+`/.claude/projects/.../memory`; a shell `git commit` (a `commit` word after
+a `git` word) counts as recorded. Either one lets the agent stop.
+
+"States a decision" is a whole-word, any-case match of one of
+`brief.decision_words` in `last_assistant_message` (else the record's
+last assistant text), in a sentence that decides: not inside quotes or
+back-quotes on its line, not in a sentence ending in `?`, not within six
+words after a negation, condition or contrast (`not`, `nothing`, `if`,
+`whether`, `opposite`, `...n't`, ...), and not in a sentence that reports
+it kept (`already`, `saved`, `recorded`, `committed`, ...). A message that
+quotes one of the words is about the words and never counts. It does not
+block (section 13 of the field report: a blocked stop costs a full
+request, and it fired on the turns that recorded most carefully; the
+PreCompact "Not yet recorded" list already covers loss at a compact). The
+main agent's Stop writes `<state>/agents/<session>/.decision-note`, and
+the next UserPromptSubmit of that session reads, removes and says it. A
+sub-agent gets none: its final message reaches its lead. A
 builder (by `role_for`) whose final message has no line starting
 `Claims:` or `Untested:` is asked for them, naming only tools that are on.
 
