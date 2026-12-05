@@ -490,7 +490,11 @@ mod tests {
         std::fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_git.display())).unwrap();
         let names = vec![".chisel".to_string()];
         let line = ensure_git_exclude_noted(&wt, &names).unwrap().unwrap();
-        let file = common.canonicalize().unwrap().join("info").join("exclude");
+        // The note shows the plain path (C:\x on Windows, not \\?\C:\x).
+        let file = crate::project::canonical(&common)
+            .unwrap()
+            .join("info")
+            .join("exclude");
         assert_eq!(
             line,
             format!(
