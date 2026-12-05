@@ -1,6 +1,6 @@
 # Mem-Harness design
 
-A harness around Claude Code that fronts nine std-only Rust tools as one MCP
+A harness around Claude Code that fronts ten std-only Rust tools as one MCP
 server and one set of hooks. Goal: less drift and hallucination, and
 memories that survive compaction.
 
@@ -120,7 +120,16 @@ shell. The tools themselves are unchanged: each already takes the setting.
 opt-in memory stores, which must never be committed either). At each start
 the harness keeps a marked block of them in `<git common dir>/info/exclude`,
 found by reading `.git` and `commondir` files (no git process), so it covers
-every worktree. Lines outside the block are never touched.
+every worktree. Lines outside the block are never touched. In a linked
+worktree (`.git` is a file whose folder has a `commondir`) that file is the
+main repository's, which nothing in the worktree shows changed: the first
+time the block is added there (not when it is rewritten),
+`storage::ensure_git_exclude_noted` returns the line "Added tool-store
+ignores to `<common>/info/exclude`, shared by every worktree of this repo",
+and the process that wrote it (a hook or the MCP server, whichever starts
+first) keeps it in `<harness folder>/setup-notes`. The next session start
+takes the file (renamed first, so two readers never both print it) and puts
+its lines under `## Setup`, once.
 
 A new backend kind (for example local HTTP) is a name in `KNOWN_KINDS` plus
 an arm in `mh_backend::build`. Its own settings are read from
@@ -266,13 +275,13 @@ model knows. Each event does what a hook can do (`mh_hooks::memory`):
 | Event | `mem-harness hook` | Does |
 |---|---|---|
 | SessionStart (startup, resume, clear, compact) | `session-start` | injects the brief, with a fresh readiness check (saved to `_harness/ready.json`), the jobs that ended and last session's calls; on startup and resume drops the session's sub-agent records; registers `main` with the hub as a root agent, beside the brief |
-| PreToolUse (`Write\|Edit\|MultiEdit\|NotebookEdit`) | `pre-tool` | asks `coordinationhub gate` and passes its deny through (Ownership and integrity below); `{}` for any other tool, with no work |
+| PreToolUse (`Write\|Edit\|MultiEdit\|NotebookEdit`) | `pre-tool` | asks `coordinationhub gate` of the file's own project and passes its deny through (Ownership and integrity below); `{}` for any other tool, with no work |
 | UserPromptSubmit | `prompt-submit` | records the working tree's snapshot as the main agent's baseline; prints the jobs that ended and quiet sub-agents, else `{}`; never fails |
 | PostToolUse | `post-tool` | a sub-agent: its last-seen time; the main agent: jobs that ended, quiet sub-agents; every agent: the context figures, once each, and the first-edit hint, once; `{}` otherwise; no command, no `prepare` |
 | SubagentStart | `subagent-start` | injects the sub-agent's name, its role card and its brief (saved readiness); records the sub-agent's baseline snapshot and its last-seen time |
 | PreCompact | `pre-compact` | prints instructions for the summary: end with `## Not yet recorded`, one `- <kind>: ...` line per unsaved decision, dead end, question or result |
 | PostCompact | `post-compact` | saves those lines as Libellus notes for `main`, tagged `from-compact` (`brief.save_unrecorded_on_compact`) |
-| Stop, SubagentStop | `stop`, `subagent-stop` | feeds new requests to `libellus spend --stdin`; asks once to save after a turn that changed configuration or rules and saved nothing (or any edit, `nudge_when: edits`); a main-agent turn that only stated a decision leaves a note in the session's state folder, said once by the next UserPromptSubmit; asks a builder for its Claims and Untested lines; the main Stop also delivers ended jobs and quiet sub-agents; SubagentStop drops the sub-agent's last-seen record; `stop_hook_active` lets it stop the second time (`brief.nudge_on_stop`) |
+| Stop, SubagentStop | `stop`, `subagent-stop` | feeds new requests to `libellus spend --stdin`; asks once to save after a turn that changed configuration or rules and saved nothing (or any edit, `nudge_when: edits`); a main-agent turn that only stated a decision leaves a note in the session's state folder, said once by the next UserPromptSubmit; asks a builder for its Claims and Untested lines (unless the hub has a `done` seal of its own made since it started); the main Stop also delivers ended jobs and quiet sub-agents; SubagentStop drops the sub-agent's last-seen record; `stop_hook_active` lets it stop the second time (`brief.nudge_on_stop`) |
 
 Hook outside reach goes through `hook::Deps` (commands, readiness, the
 harness folder, the state folder, the spend feed), so tests never touch
@@ -516,7 +525,8 @@ harness, and only when the config has a backend named `hub`
 (CoordinationHub 1.5.0 or later). The hub is asked through its CLI (the
 program of the hub's `ready` command), with the store the server gets
 (`--storage-dir <data>/<project id>/hub`, `mh_hooks::hub::store_flag`) and
-`--project-root`, so the hook and the server read one store.
+`--project-root`, so the hook and the server read one store. The gate is
+the exception: it asks about the file's own project (below).
 
 **Identity.** One name per agent, as everywhere: `main` (`main_agent`) for
 the main session, `identity::subagent_name(agent_type, agent_id)` for a
@@ -549,7 +559,29 @@ Claude Code's own permission check. A hub that cannot answer (not found, a
 timeout, output that is not its answer) must never block the user's edits:
 the write is allowed and the session hears why once, as `systemMessage`
 (and a stderr line), marked by `.hub-gate-warned` in the session's state
-folder. Any other tool prints `{}` before any work. The hub denies a path
+folder. Any other tool prints `{}` before any work.
+
+*Whose hub the gate asks* (0.9.0; before, always the session's, so a
+session started in repo A could write into repo B's superseded area).
+`mh_core::project::file_root` resolves the project from the file:
+1. a relative `file_path` is taken against the hook input's `cwd` (the
+   session's root when that is empty);
+2. its nearest existing ancestor folder is canonicalised and the rest of
+   the path put back on (the file need not exist), and that full path is
+   what the hub is sent after `--`;
+3. if `MEM_HARNESS_PROJECT` is set and that folder is inside the session's
+   root (which the variable named), the session's root: the variable
+   decides the project for files in it, never for files outside it;
+4. else the nearest folder at or above it holding `.git` (a folder, or the
+   file of a linked worktree or submodule, so a worktree is its own
+   project, as its own sessions are);
+5. else, a file in no repository, the session's root.
+`--project-root`, the store flag (`<data>/<that project's id>/hub`) and the
+command's working folder are that project's. The hub's `gate` only reads,
+so a project with no hub store is allowed without one being made. The
+config stays the session's.
+
+The hub denies a path
 under a superseded plan area (`plan_supersede`) and a file another agent
 has locked; `main` is gated like everyone else (it lifts an area with
 `plan_supersede lift: true`).
@@ -581,10 +613,50 @@ stop and re-read when `hub_plan_get`'s `plan_stamp` differs from the one in
 the brief. A user config written before 0.8.0 lacks the entry; add it from
 `print-config`.
 
-Not built: the hand-back check accepting a `done` seal, and an "Open work"
-line from `seal_ls` in `harness_brief`. The hub has no CLI for seals (only
-MCP), and the hooks never hold an MCP connection, so the Stop hook cannot
-ask; `harness_brief` is a native tool of the binary with no backend access.
+**Done seals at a builder's hand-back** (0.9.0, CoordinationHub 1.6.0's
+read-only `coordinationhub seals`). SubagentStop's ask for `Claims:` and
+`Untested:` lines (`memory::stop_with`) is skipped when `coordinationhub
+seals --json --owner <name> --state done --limit 20 --project-root <root>
+--storage-dir <dir>` lists a seal owned by that sub-agent (its harness
+name) in state `done` whose `updated_at` (unix seconds, a number) is at or
+after the sub-agent's start. The start is written by SubagentStart as
+`<state>/agents/<session>/<id>.start` for a builder (role card `builder`)
+when `ask_handback` is on and a hub is configured, kept at its first value,
+read at SubagentStop and removed with the other records; without it any
+done seal of the agent counts. A hub that is missing, older (`invalid
+choice: 'seals'`), broken, or answers with something else counts as no
+seal, so the ask is made as before, silently. The ask itself adds "Or, if
+your delivery is stamped: hub_seal_put (agent_id=...) with state done and
+delivers [...]" when `hub_seal_put` is on.
+
+**Open work in the brief** (0.9.0). The built-in section `hub_open_work`
+(`parse: hub-open-work`, `coordinationhub seals --json --state open
+--limit 6` plus the store flag, `only_if_store: hub`, tool `hub_seal_ls`,
+weight 5) gives `## Open work (CoordinationHub)` and one line, "- Open
+work: N open (ref (owner), ...)" with each ref in back-quotes, naming the
+first five (the reply is
+newest first); `N+` and `...` when the hub says `more`. Nothing when none
+is open or the hub is older than `seals`; a failure is one line. Refs and
+owners go through `brief::neutralise`. A user config written before 0.9.0
+lacks the entry; add it from `print-config`.
+
+`harness_brief` still runs the sections as commands; the hooks never hold
+an MCP connection, which is why both features need the CLI.
+
+## Sigillum as a backend (0.9.0)
+
+`sigillum` is a stdio backend (`sigillum-mcp`, Sigillum 0.3.0 or later;
+`ready: sigillum ready --json`). It is stateless: no `storage`, nothing in
+`git_exclude`, no store in `stores`. It has no switch variable
+(`disable_env` empty, as for Adsertio: a `disable` trim of it is refused
+at load, and `hide_tools` still hides tools in the proxy) and `strip_prefix: "sigillum_"`, so its tools are exposed as
+`sigillum_hash`, `sigillum_verify`, and so on, not `sigillum_sigillum_*`.
+It owns no feature in the ownership table: nothing else offers stamps, so
+there is no duplicate to hide. The route "is this file or delivery
+unchanged since it was stamped" names `sigillum_verify`, then
+`sigillum_verify_manifest` and `sigillum_hash`. A missing binary is a
+backend that is not ready, like any other; Sigillum 0.2 (no `ready`) is
+"too old to report readiness".
 
 ## Claims about rules
 
