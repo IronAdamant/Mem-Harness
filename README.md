@@ -15,15 +15,51 @@ Measured against nine of the tools wired up separately (before Sigillum): [bench
 
 The ten tools must be on `PATH` or in `~/.cargo/bin` (a missing one shows as
 not ready, and the rest work). Adsertio must be 1.5.0 or later (Relatum
-evidence). Prebuilt binaries for Linux, macOS and
-Windows are on the [releases page](https://github.com/IronAdamant/Mem-Harness/releases),
-or build from source:
+evidence).
+
+From npm (Linux x64 and arm64, macOS x64 and arm64, Windows x64; Node 18 or
+later only runs the launcher, the harness itself is the native binary):
+
+```sh
+npm install -g @iron_adamant/mem-harness
+mem-harness doctor                                 # every backend binary and CLI found?
+```
+
+Use `npm install -g` rather than `npx` when you wire the hooks (below):
+`mem-harness install` prints the path of the native binary it runs as, and
+under a global install that path
+(`<npm prefix>/.../node_modules/@iron_adamant/mem-harness-<os>-<cpu>/mem-harness`)
+has no version in it, so `npm install -g @iron_adamant/mem-harness@latest`
+upgrades in place and the hooks keep working. Hooks run that binary
+directly, never Node. Run from an `npx` (or `pnpm dlx`, `bunx`) cache,
+`install` warns: that path goes when the cache is cleared or the version
+changes. Two more cases change the path, and need `mem-harness install` run
+again and its paths replaced: switching Node versions under a version
+manager such as nvm (each Node version has its own global prefix), and an
+install inside one project's `node_modules`. On Windows, quit Claude Code
+before upgrading: a running `mem-harness.exe` cannot be replaced.
+
+Prebuilt archives for the same five platforms are on the
+[releases page](https://github.com/IronAdamant/Mem-Harness/releases)
+(with `SHA256SUMS`), or build from source:
 
 ```sh
 git clone https://github.com/IronAdamant/Mem-Harness && cd Mem-Harness
 cargo install --path crates/mem-harness --locked   # -> ~/.cargo/bin/mem-harness
 mem-harness doctor                                 # every backend binary and CLI found?
 ```
+
+The MCP server is `mem-harness mcp` on stdio. `mem-harness install` below
+prints the exact entry; by hand, for a client other than Claude Code:
+
+```json
+{ "mcpServers": { "mem-harness": { "command": "mem-harness", "args": ["mcp"] } } }
+```
+
+It is also listed in the MCP Registry as `io.github.IronAdamant/mem-harness`
+(npm package `@iron_adamant/mem-harness`, argument `mcp`). The hooks are
+Claude Code settings, so the registry entry alone gives the tools without
+the briefs; wire the hooks as below.
 
 ## Wire it into Claude Code (once, for every project)
 

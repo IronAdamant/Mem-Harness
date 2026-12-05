@@ -12,3 +12,7 @@ target/
 .trammel/
 .wikifier/
 .wikifier_staging/
+
+# Native binaries copied into the npm platform packages at release time
+npm/*/mem-harness
+npm/*/mem-harness.exe

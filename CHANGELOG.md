@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.9.1 (2026-12-06)
+
+**Upgrading:** nothing to merge, no new hook event, no config change. A copy installed with cargo or from a release archive keeps working; to move to npm, `npm install -g @iron_adamant/mem-harness`, run `mem-harness install` and replace the paths in the MCP entry and the hooks.
+
+- **On npm.** `npm install -g @iron_adamant/mem-harness` installs a Node launcher (`mem-harness`) and, as an optional dependency, the native binary for the platform: `@iron_adamant/mem-harness-linux-x64`, `-linux-arm64`, `-darwin-x64`, `-darwin-arm64` or `-windows-x64`. The release workflow publishes them after the GitHub Release, with provenance (an `NPM_TOKEN` secret if npm accepts it, else trusted publishing), and a manual run republishes an existing release.
+- **In the MCP Registry** as `io.github.IronAdamant/mem-harness` (`server.json`: the npm package, run with the argument `mcp`, stdio). The release lists it after npm serves the new version.
+- **`install` under npm.** It prints the native binary in the platform package, so hooks never start Node, and under a global install that path has no version in it and survives `npm install -g` upgrades. Run from a package runner's cache (`npx`, `pnpm dlx`, `bunx`), it warns on stderr that the path will not last and names `npm install -g`, then prints the settings as before.
+- **Linux arm64 release archive.** The release now builds `aarch64-unknown-linux-gnu` beside the other four targets; archives keep their names, `mem-harness-<version>-<target>.tar.gz` (`.zip` for Windows).
+- The release's first job also checks that `server.json` and every npm package carry the tag's version. CI packs every npm package and runs the launcher against the release build (`npm/pack-check.sh`): `--version`, an MCP `initialize`, and `install` from a global and an npx layout.
+
 ## 0.9.0 (2026-12-06)
 
 **Upgrading:** nothing to re-install, no new hook event. Upgrade CoordinationHub to 1.6.0 (`coordinationhub seals`) and Sigillum to 0.3.0 (`sigillum ready --json`, `sigillum-mcp`); with older ones the new parts are skipped silently, and Sigillum shows as too old or not installed. A `~/.mem-harness/harness.json` of your own gets none of the new defaults by itself; copy these from `mem-harness print-config`:
