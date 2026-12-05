@@ -661,8 +661,35 @@ const HOOKS: &[(&str, Option<&str>, &str)] = &[
     ("SubagentStop", None, "subagent-stop"),
 ];
 
+/// Whether `exe` lies in a one-off package runner's cache (`npx`, `pnpm
+/// dlx`, `bunx`), which the runner may clear or replace at any time. Under
+/// `npm install -g` the native binary sits at a path with no version in it
+/// (`.../node_modules/@iron_adamant/mem-harness-<os>-<cpu>/mem-harness`),
+/// which an upgrade keeps; a cache path does not survive.
+fn in_runner_cache(exe: &Path) -> bool {
+    let parts: Vec<String> = exe
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    parts.iter().enumerate().any(|(i, p)| {
+        p == "_npx"
+            || p.starts_with("bunx-")
+            || (p == "dlx" && parts[..i].iter().any(|q| q.contains("pnpm")))
+    })
+}
+
+const RUNNER_CACHE_WARNING: &str = "\
+warning: this mem-harness runs from a package runner's cache (npx, pnpm dlx or bunx).
+The path printed below stops working when that cache is cleared or the version changes,
+and every hook would then fail. Install it for good and run install again:
+  npm install -g @iron_adamant/mem-harness
+  mem-harness install";
+
 fn cmd_install() -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("cannot find own path: {e}"))?;
+    if in_runner_cache(&exe) {
+        eprintln!("{RUNNER_CACHE_WARNING}\n");
+    }
     let exe = exe.display().to_string();
     let hooks = Value::obj(vec![(
         "hooks",
@@ -776,6 +803,93 @@ mod tests {
             Some("Write|Edit|MultiEdit|NotebookEdit"),
             "pre-tool"
         )));
+    }
+
+    #[test]
+    fn runner_caches_are_told_apart_from_installs() {
+        let p = |parts: &[&str]| -> PathBuf { parts.iter().collect() };
+        let bin = "mem-harness";
+        let plat = "mem-harness-linux-x64";
+        let scope = "@iron_adamant";
+        // npx caches: ~/.npm/_npx/<hash>/... and %LOCALAPPDATA%\npm-cache\_npx\...
+        assert!(in_runner_cache(&p(&[
+            "home",
+            "u",
+            ".npm",
+            "_npx",
+            "0a1b",
+            "node_modules",
+            scope,
+            plat,
+            bin
+        ])));
+        assert!(in_runner_cache(&p(&[
+            "AppData",
+            "Local",
+            "npm-cache",
+            "_NPX",
+            "9f",
+            "node_modules",
+            scope,
+            plat,
+            bin
+        ])));
+        assert!(in_runner_cache(&p(&[
+            "home",
+            "u",
+            ".cache",
+            "pnpm",
+            "dlx",
+            "abc",
+            "node_modules",
+            scope,
+            plat,
+            bin
+        ])));
+        assert!(in_runner_cache(&p(&[
+            "tmp",
+            "bunx-501-@iron_adamant",
+            "node_modules",
+            scope,
+            plat,
+            bin
+        ])));
+        // Global installs, a project's node_modules, cargo and a release
+        // archive are kept paths.
+        for kept in [
+            p(&[
+                "usr",
+                "local",
+                "lib",
+                "node_modules",
+                scope,
+                "mem-harness",
+                "node_modules",
+                scope,
+                plat,
+                bin,
+            ]),
+            p(&[
+                "Users",
+                "u",
+                "AppData",
+                "Roaming",
+                "npm",
+                "node_modules",
+                scope,
+                "mem-harness",
+                "node_modules",
+                scope,
+                plat,
+                bin,
+            ]),
+            p(&["home", "u", "proj", "node_modules", scope, plat, bin]),
+            p(&["home", "u", ".cargo", "bin", bin]),
+            p(&["home", "u", "dlx", bin]),
+            p(&["home", "u", "my_npx_tools", bin]),
+        ] {
+            assert!(!in_runner_cache(&kept), "{}", kept.display());
+        }
     }
 
     #[test]

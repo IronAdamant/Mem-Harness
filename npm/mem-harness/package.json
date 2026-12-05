@@ -1,0 +1,27 @@
+{
+  "name": "@iron_adamant/mem-harness",
+  "version": "0.9.1",
+  "description": "Launcher for the Mem-Harness binary: one MCP server and one set of Claude Code hooks in front of the suite tools. The Rust build has no npm dependencies.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/IronAdamant/Mem-Harness.git"
+  },
+  "mcpName": "io.github.IronAdamant/mem-harness",
+  "bin": {
+    "mem-harness": "bin/mem-harness.js"
+  },
+  "files": [
+    "bin"
+  ],
+  "optionalDependencies": {
+    "@iron_adamant/mem-harness-linux-x64": "0.9.1",
+    "@iron_adamant/mem-harness-linux-arm64": "0.9.1",
+    "@iron_adamant/mem-harness-darwin-x64": "0.9.1",
+    "@iron_adamant/mem-harness-darwin-arm64": "0.9.1",
+    "@iron_adamant/mem-harness-windows-x64": "0.9.1"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
