@@ -1,20 +1,21 @@
 # Mem-Harness
 
-One MCP server and one set of Claude Code hooks in front of nine std-only Rust
+One MCP server and one set of Claude Code hooks in front of ten std-only Rust
 tools: Probatio, CoordinationHub, Wikifier, Stele-context, Adsertio, Libellus,
-Chisel, Trammel and Relatum. Each shared feature has one owner, so there are
+Chisel, Trammel, Relatum and Sigillum. Each shared feature has one owner, so there are
 no duplicate tools. Rules, claims, notes and the task board come back as one
 brief at session start, after compaction, and for every sub-agent.
 Claude Code still runs the loop, the tools and compaction; the harness sits
 in front of the tools.
 
 Zero dependencies (std only). MIT licensed. Design and contracts: [DESIGN.md](DESIGN.md).
-Measured against the nine tools wired up separately: [bench/](bench/).
+Measured against nine of the tools wired up separately (before Sigillum): [bench/](bench/).
 
 ## Install
 
-The nine tools must be on `PATH` or in `~/.cargo/bin`. Adsertio must be
-1.5.0 or later (Relatum evidence). Prebuilt binaries for Linux, macOS and
+The ten tools must be on `PATH` or in `~/.cargo/bin` (a missing one shows as
+not ready, and the rest work). Adsertio must be 1.5.0 or later (Relatum
+evidence). Prebuilt binaries for Linux, macOS and
 Windows are on the [releases page](https://github.com/IronAdamant/Mem-Harness/releases),
 or build from source:
 
@@ -115,13 +116,23 @@ neither wrote down nor put in the summary.
   would notice a wrong line (`probatio_mutate_diff` with `estimate: true`),
   naming only tools that are on. Agents with a role card already have it.
 - **At a builder's hand-back**: if it has neither a `Claims:` nor an
-  `Untested:` line, it is asked once for them.
+  `Untested:` line, it is asked once for them, unless the hub has a `done`
+  seal owned by that sub-agent, made since it started (CoordinationHub
+  1.6.0: `coordinationhub seals --owner <name> --state done`). The ask
+  names that option too.
 - **The plan** (CoordinationHub 1.5.0 or later): a `## Plan
   (CoordinationHub)` section with the objective, the next step, each
   superseded area (paths, what replaced it, why) and the plan stamp, when
   the plan has any of the first three. A sub-agent is also told to restate
   the objective and the areas it must not touch before acting, and to stop
   and re-read when `hub_plan_get` shows another plan stamp.
+- **Open work** (CoordinationHub 1.6.0 or later): a line such as "Open
+  work: 3 open (note:main/cache (main), ...)" under `## Open work
+  (CoordinationHub)`, naming up to five open seals, newest first, with
+  their owners; nothing when none is open.
+- **In a linked git worktree**: the first time the harness writes its
+  tool-store ignores to the repository's shared `info/exclude`, the next
+  session start says so once under `## Setup`.
 - **Spend**: each agent's token use is fed to the Libellus ledger
   (`libellus spend --stdin`) at every stop, where the project has a
   Libellus store.
@@ -138,7 +149,10 @@ still works alone, and nothing here runs outside the harness.
 - **Paused work stays paused.** Before every `Write`, `Edit`, `MultiEdit`
   and `NotebookEdit` the PreToolUse hook asks `coordinationhub gate` about
   the file, for the agent making the edit (`main`, or the sub-agent's
-  harness name). A file under a superseded area, or locked by another
+  harness name). The hub asked is the file's own repository's (its root
+  and store), so a session started in one repository cannot write into
+  another's superseded area; a file in no repository is checked against
+  the session's project. A file under a superseded area, or locked by another
   agent, is refused with the hub's reason ("paused: do not resume; replaced
   by ..."). A hub that is missing, too old or broken never blocks an edit:
   the edit goes ahead and the session is told once why it was not checked.
@@ -153,7 +167,18 @@ still works alone, and nothing here runs outside the harness.
   carry stamps.
 
 If your own `~/.mem-harness/harness.json` predates 0.8.0, add the
-`hub_plan` entry from `mem-harness print-config` to its `brief_sections`.
+`hub_plan` entry from `mem-harness print-config` to its `brief_sections`;
+if it predates 0.9.0, also the `hub_open_work` entry there, and the
+`sigillum` entry under `backends` and its route under `routes`.
+
+## Stamps (Sigillum)
+
+Sigillum 0.3.0 or later is a backend (`sigillum-mcp`, no store): its tools
+`sigillum_hash`, `sigillum_canonicalise`, `sigillum_verify`,
+`sigillum_manifest` and `sigillum_verify_manifest` answer "is this file or
+delivery unchanged since it was stamped" (`harness_ask` routes it to
+`sigillum_verify`). It owns no feature in the ownership table and has no
+switch variable.
 
 ## Start in a project
 
@@ -321,7 +346,9 @@ the config, which also names Probatio's `.probatio` and `.swarmwork`, the
 scratch folder beside the notes store for working files that are not notes)
 in the repository's `.git/info/exclude`. That file belongs to your
 clone and is never committed, so a store folder a tool writes anyway still
-cannot be committed by accident.
+cannot be committed by accident. In a linked worktree it is the main
+repository's file, shared by every worktree; the first write there is said
+once in the next session start's brief.
 
 ### Adding a tool or a third-party MCP server
 

@@ -179,8 +179,9 @@ pub struct StoreSpec {
 /// One section of the brief. `parse` picks the reader for the command's
 /// output: `text` (stdout lines under `heading`), or one of the built-in
 /// readers `libellus`, `relatum-rules` (no command; read natively),
-/// `adsertio-claims`, `chisel-issues` and `hub-plan` (`coordinationhub
-/// plan --json`, given the hub's store flag).
+/// `adsertio-claims`, `chisel-issues`, `hub-plan` (`coordinationhub plan
+/// --json`) and `hub-open-work` (`coordinationhub seals --json --state
+/// open`); the two hub readers get the hub's store flag.
 #[derive(Clone, Debug)]
 pub struct SectionSpec {
     pub name: String,
@@ -209,6 +210,7 @@ pub const SECTION_PARSERS: &[&str] = &[
     "adsertio-claims",
     "chisel-issues",
     "hub-plan",
+    "hub-open-work",
 ];
 
 #[derive(Clone, Debug)]
@@ -1807,9 +1809,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builtin_is_valid_and_has_nine_backends() {
+    fn builtin_is_valid_and_has_ten_backends() {
         let c = Config::builtin();
-        assert_eq!(c.backends.len(), 9);
+        assert_eq!(c.backends.len(), 10);
+        // Sigillum: stateless, no store, no switch, no owned feature; its
+        // tools keep one prefix (sigillum_verify, not sigillum_sigillum_verify).
+        let s = c.backend("sigillum").unwrap();
+        assert!(s.storage.is_none());
+        assert_eq!(s.disable_env, "");
+        assert_eq!(
+            c.exposed_name("sigillum", "sigillum_verify"),
+            "sigillum_verify"
+        );
+        assert_eq!(
+            s.ready.as_ref().unwrap().command,
+            ["sigillum", "ready", "--json"]
+        );
+        assert!(!c.ownership.iter().any(|o| o.owner == "sigillum"));
+        assert!(c.routes.iter().any(|r| r.tool == "sigillum_verify"));
     }
 
     #[test]
@@ -2023,13 +2040,22 @@ mod review_tests {
                 "relatum_ls",
                 "adsertio_view",
                 "issues",
-                "hub_plan"
+                "hub_plan",
+                "hub_open_work"
             ]
         );
         let plan = &c.brief_sections[4];
         assert_eq!(plan.parse, "hub-plan");
         assert_eq!(plan.only_if_store, "hub");
         assert_eq!(plan.tool, "hub_plan_get");
+        let open = &c.brief_sections[5];
+        assert_eq!(open.parse, "hub-open-work");
+        assert_eq!(
+            open.args,
+            ["seals", "--json", "--state", "open", "--limit", "6"]
+        );
+        assert_eq!(open.only_if_store, "hub");
+        assert_eq!(open.tool, "hub_seal_ls");
         assert_eq!(c.stores.len(), 3);
         let clis: Vec<String> = c.cli_commands().into_iter().map(|(c, _)| c).collect();
         for want in [
@@ -2155,7 +2181,7 @@ mod review_tests {
         assert_eq!(c.profile, "full");
         assert!(!c.brief.nudge_on_stop);
         assert_eq!(c.brief.budget_chars, 8000);
-        assert_eq!(c.backends.len(), 9);
+        assert_eq!(c.backends.len(), 10);
         assert!(c.source.contains(" + "), "{}", c.source);
 
         // The user's own file may name commands.

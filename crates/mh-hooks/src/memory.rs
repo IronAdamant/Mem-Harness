@@ -990,9 +990,10 @@ pub fn has_handback_lines(text: &str) -> bool {
     })
 }
 
-/// The request to a builder whose hand-back has neither line, naming only
-/// tools that are on. `None` when neither tool is.
-pub fn handback_ask(cfg: &Config) -> Option<String> {
+/// The request to a builder (`agent`) whose hand-back has neither line,
+/// naming only tools that are on. `None` when neither tool is. With the
+/// hub's `seal_put` on, a `done` seal of the delivery is offered too.
+pub fn handback_ask(cfg: &Config, agent: &str) -> Option<String> {
     let mut asks = Vec::new();
     if crate::start::tool_on(cfg, "adsertio_claim") {
         asks.push("`Claims: <ids>` (adsertio_claim each result, with its receipt)");
@@ -1003,8 +1004,15 @@ pub fn handback_ask(cfg: &Config) -> Option<String> {
     if asks.is_empty() {
         return None;
     }
+    let seal = if crate::start::tool_on(cfg, "hub_seal_put") {
+        format!(
+            " Or, if your delivery is stamped: hub_seal_put (agent_id=\"{agent}\") with state \"done\" and delivers [<ref>@<stamp>]; a done seal of yours counts as the hand-back's record."
+        )
+    } else {
+        String::new()
+    };
     Some(format!(
-        "Mem-Harness: your hand-back has no Claims or Untested line. Add {} to it, then hand back.",
+        "Mem-Harness: your hand-back has no Claims or Untested line. Add {} to it, then hand back.{seal}",
         asks.join(" and ")
     ))
 }
@@ -1037,7 +1045,15 @@ If the turn settled a decision, rule, convention or dead end, or produced a resu
 /// (git, for the snapshot) run with [`crate::run_command`]. No note is
 /// left for the next prompt (see [`stop_with`]).
 pub fn stop(cfg: &Config, project: &Path, stdin: &str, subagent: bool) -> Result<String, String> {
-    stop_with(cfg, project, stdin, subagent, &crate::run_command, None)
+    stop_with(
+        cfg,
+        project,
+        stdin,
+        subagent,
+        &crate::run_command,
+        None,
+        None,
+    )
 }
 
 /// The file, in a session's state folder, that holds the note for the main
@@ -1088,6 +1104,11 @@ pub fn decision_note(stores: &[StoreSpec], agent: &str, present: &[&str], word: 
 /// last message only states a decision is not blocked: the note goes to
 /// `note`, for the next prompt ([`take_note`]); a sub-agent's final
 /// message reaches its lead, so nothing is kept for it.
+///
+/// A builder's hand-back with no Claims or Untested line is also complete
+/// when the hub has a `done` seal owned by that sub-agent, updated at or
+/// after `started` (its start, unix seconds, when known); see
+/// [`crate::hub::done_seal`].
 pub fn stop_with(
     cfg: &Config,
     project: &Path,
@@ -1095,6 +1116,7 @@ pub fn stop_with(
     subagent: bool,
     run: &Runner,
     note: Option<&Path>,
+    started: Option<u64>,
 ) -> Result<String, String> {
     let allow = Ok("{}".to_string());
     if !cfg.brief.nudge_on_stop {
@@ -1207,8 +1229,14 @@ pub fn stop_with(
     }
     // A builder's hand-back (report 10.2): claims and the untested lines.
     let builder = cfg.templates.role_for(&kind) == Some("builder");
-    if subagent && cfg.brief.ask_handback && builder && edited && !has_handback_lines(&last) {
-        parts.extend(handback_ask(cfg));
+    if subagent
+        && cfg.brief.ask_handback
+        && builder
+        && edited
+        && !has_handback_lines(&last)
+        && !crate::hub::done_seal(cfg, project, &agent, started, run)
+    {
+        parts.extend(handback_ask(cfg, &agent));
     }
     if parts.is_empty() {
         return allow;
@@ -1728,6 +1756,22 @@ mod tests {
         let cfg = Config::builtin();
         let t = dir.join("t.jsonl");
         let note = dir.join("_state").join(NOTE_FILE);
+        // git for real; the hub's `seals` as the reply in `hub` (no hub
+        // until a case sets one).
+        let hub: std::sync::Mutex<Result<CmdOut, String>> =
+            std::sync::Mutex::new(Err("coordinationhub not found on PATH".into()));
+        let asked: std::sync::Mutex<Vec<Vec<String>>> = std::sync::Mutex::default();
+        let runner = |p: &str, a: &[&str], d: &Path, to: Duration| {
+            if p == "coordinationhub" {
+                asked
+                    .lock()
+                    .unwrap()
+                    .push(a.iter().map(|s| s.to_string()).collect());
+                return hub.lock().unwrap().clone();
+            }
+            crate::run_command(p, a, d, to)
+        };
+        let started: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
         let run = |turn: &[String], extra: &[(&str, &str)], subagent: bool| {
             let mut all = vec![PROMPT.to_string()];
             all.extend(turn.iter().cloned());
@@ -1744,8 +1788,9 @@ mod tests {
                 &dir,
                 &v.to_json(),
                 subagent,
-                &crate::run_command,
+                &runner,
                 Some(&note),
+                *started.lock().unwrap(),
             )
             .unwrap();
             mh_json::parse(&out)
@@ -1852,6 +1897,65 @@ mod tests {
         );
         let done = says("Done.\nClaims: c1, c2\nUntested: 0 of 40 lines");
         assert!(run(&[edit_of(&code), done], &builder, true).is_none());
+        // The ask offers a done seal; the hub was asked for this builder's.
+        assert!(
+            r.contains("hub_seal_put (agent_id=\"mesh-builder-a1\")"),
+            "{r}"
+        );
+        let q = asked.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(
+            q[..8],
+            [
+                "seals",
+                "--json",
+                "--owner",
+                "mesh-builder-a1",
+                "--state",
+                "done",
+                "--limit",
+                "20"
+            ]
+        );
+        assert!(q.iter().any(|x| x == "--storage-dir"), "{q:?}");
+        // A done seal of its own stands for the two lines.
+        let sealed = r#"{"seals":[{"ref":"file:src/lib.rs","stamp":"sha256-c1:aa","owner":"mesh-builder-a1","state":"done","delivers":["file:src/lib.rs@sha256-c1:aa"],"updated_at":1800000100.5}]}"#;
+        let reply = |o: &str| {
+            Ok(CmdOut {
+                code: Some(0),
+                stdout: o.to_string(),
+                stderr: String::new(),
+            })
+        };
+        let plain_done = || [edit_of(&code), says("Done: all of it.")];
+        *hub.lock().unwrap() = reply(sealed);
+        assert!(run(&plain_done(), &builder, true).is_none());
+        // Only one made since the sub-agent started counts.
+        *started.lock().unwrap() = Some(1_800_000_100);
+        assert!(run(&plain_done(), &builder, true).is_none());
+        *started.lock().unwrap() = Some(1_800_000_200);
+        assert!(run(&plain_done(), &builder, true).is_some());
+        *started.lock().unwrap() = None;
+        // Another agent's seal, or an open one, does not count.
+        *hub.lock().unwrap() =
+            reply(&sealed.replace("\"owner\":\"mesh-builder-a1\"", "\"owner\":\"main\""));
+        assert!(run(&plain_done(), &builder, true).is_some());
+        *hub.lock().unwrap() = reply(&sealed.replace("\"done\"", "\"open\""));
+        assert!(run(&plain_done(), &builder, true).is_some());
+        // A hub older than `seals`, broken, or saying nothing: asked as before.
+        for bad in [
+            Ok(CmdOut {
+                code: Some(2),
+                stdout: String::new(),
+                stderr: "coordinationhub: error: argument command: invalid choice: 'seals'".into(),
+            }),
+            reply("not json"),
+            reply(r#"{"seals":[]}"#),
+            Err("coordinationhub timed out after 3 s".to_string()),
+        ] {
+            *hub.lock().unwrap() = bad;
+            let r = run(&plain_done(), &builder, true).unwrap();
+            assert!(r.contains("no Claims or Untested line"), "{r}");
+        }
         let reviewer = [("agent_type", "lane-reviewer"), ("agent_id", "a2")];
         assert!(run(&[edit_of(&code), says("Findings.")], &reviewer, true).is_none());
         let _ = std::fs::remove_dir_all(&dir);

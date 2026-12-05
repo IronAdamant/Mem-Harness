@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.9.0 (2026-12-06)
+
+**Upgrading:** nothing to re-install, no new hook event. Upgrade CoordinationHub to 1.6.0 (`coordinationhub seals`) and Sigillum to 0.3.0 (`sigillum ready --json`, `sigillum-mcp`); with older ones the new parts are skipped silently, and Sigillum shows as too old or not installed. A `~/.mem-harness/harness.json` of your own gets none of the new defaults by itself; copy these from `mem-harness print-config`:
+- under `brief_sections`: the `hub_open_work` entry (the Open work line);
+- under `backends`: the `sigillum` entry;
+- under `routes`: the entry whose `tool` is `sigillum_verify`.
+
+The write gate fix and the done-seal check need nothing from your config.
+
+- **The write gate asks the file's own repository.** Found in live testing: a session started in repo A could write into repo B's superseded area, because the PreToolUse gate asked the hub about the session's project. The gate now resolves the project from the file: a relative path against the hook input's `cwd`, then the nearest existing folder of the path (resolved, so the file need not exist), then the nearest folder holding `.git` (a linked worktree is its own project). It sends that root, that project's hub store and the resolved path. When `MEM_HARNESS_PROJECT` is set, it decides the project only for files inside the folder it names; a file in no repository is checked against the session's project.
+- **A done seal completes a builder's hand-back.** At SubagentStop a builder that edited files and handed back without a `Claims:` or `Untested:` line is not asked when `coordinationhub seals --json --owner <its name> --state done` lists a seal of its own made since it started (SubagentStart notes a builder's start time). A hub that is missing, older than 1.6.0 or broken leaves the check as it was, silently. The ask now also offers `hub_seal_put` with state `done` and `delivers`.
+- **Open work in the brief.** New section parser `hub-open-work` and built-in section `hub_open_work` (`coordinationhub seals --json --state open --limit 6`, only with a hub store): `## Open work (CoordinationHub)` with "- Open work: N open (ref (owner), ...)", up to five, newest first; nothing when none is open.
+- **Sigillum is a backend.** `sigillum-mcp` over stdio, readiness from `sigillum ready --json` (0.3.0), no store, no switch variable, tools exposed as `sigillum_hash`, `sigillum_verify`, `sigillum_canonicalise`, `sigillum_manifest` and `sigillum_verify_manifest`. It owns no feature. `harness_ask` routes "is this file or delivery unchanged since it was stamped" to `sigillum_verify` (also `sigillum_verify_manifest`, `sigillum_hash`). A missing binary is a backend that is not ready, as for the others.
+- **Linked worktrees say where their ignores went.** In a linked worktree the tool-store block goes to the main repository's shared `info/exclude` (as before). The first time it is added there, the next session start's `## Setup` says once: "Added tool-store ignores to <common>/info/exclude, shared by every worktree of this repo."
+
 ## 0.8.0 (2026-12-06)
 
 **Upgrading:** re-run `mem-harness install` and merge the new `PreToolUse` entry (matcher `Write|Edit|MultiEdit|NotebookEdit`, `mem-harness hook pre-tool`). Upgrade CoordinationHub to 1.5.0, Libellus to 1.6.0 and Relatum to 1.6.0 together (Sigillum stamps). A `~/.mem-harness/harness.json` of your own needs the new `hub_plan` entry from `print-config` under `brief_sections`. With an older hub everything below is skipped or allowed, and said once.

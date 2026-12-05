@@ -280,9 +280,18 @@ fn session_start(cfg: &Config, project: &Path, stdin: &str, deps: &Deps) -> Stri
     }
     // `main` registers with the hub as a root agent (it may set the plan),
     // beside the brief's sections so the start is no slower.
+    // Notes the harness kept for this brief (a linked worktree's first
+    // write of the shared git exclude file), then `main` registers.
+    let notes = deps
+        .harness
+        .as_deref()
+        .map(mh_core::inbox::take_setup_notes)
+        .unwrap_or_default();
     let register = || {
-        crate::hub::register_main(cfg, project, deps.run)
-            .into_iter()
+        notes
+            .iter()
+            .cloned()
+            .chain(crate::hub::register_main(cfg, project, deps.run))
             .collect()
     };
     let extras = Extras {
@@ -353,8 +362,16 @@ pub fn run_hook_with(
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
+            let id = v.get("agent_id").and_then(Value::as_str).unwrap_or("");
+            // A builder's start time: its hand-back check counts only the
+            // hub seals made after it.
+            if cfg.brief.ask_handback
+                && crate::hub::backend(cfg).is_some()
+                && cfg.templates.role_for(&kind) == Some("builder")
+            {
+                crate::quiet::started(&deps.state, session_of(&v), id, deps.now);
+            }
             if cfg.brief.quiet_minutes > 0 {
-                let id = v.get("agent_id").and_then(Value::as_str).unwrap_or("");
                 crate::quiet::seen(&deps.state, session_of(&v), id, &kind, deps.now);
             }
             let card = crate::start::role_card(cfg, &kind)
@@ -379,16 +396,24 @@ pub fn run_hook_with(
             feed_spend(cfg, project, stdin, false, deps);
             let v = mh_json::parse(stdin.trim()).unwrap_or(Value::Null);
             let note = note_path(&v, deps);
-            let out =
-                crate::memory::stop_with(cfg, project, stdin, false, deps.run, note.as_deref())?;
+            let out = crate::memory::stop_with(
+                cfg,
+                project,
+                stdin,
+                false,
+                deps.run,
+                note.as_deref(),
+                None,
+            )?;
             Ok(with_news(cfg, out, stdin, deps))
         }
         "subagent-stop" => {
             let v = mh_json::parse(stdin.trim()).unwrap_or(Value::Null);
             let id = v.get("agent_id").and_then(Value::as_str).unwrap_or("");
+            let started = crate::quiet::start_of(&deps.state, session_of(&v), id);
             crate::quiet::gone(&deps.state, session_of(&v), id);
             feed_spend(cfg, project, stdin, true, deps);
-            crate::memory::stop_with(cfg, project, stdin, true, deps.run, None)
+            crate::memory::stop_with(cfg, project, stdin, true, deps.run, None, started)
         }
         other => Err(format!("unknown hook event \"{other}\"; use {EVENTS}")),
     }
@@ -486,6 +511,9 @@ mod tests {
             });
         }
         mh_core::usage::save(&mh_core::usage::dir(&harness), &s).unwrap();
+        // A linked worktree's first write of the shared exclude file.
+        let shared = "- Added tool-store ignores to /r/.git/info/exclude, shared by every worktree of this repo.";
+        mh_core::inbox::add_setup_note(&harness, shared).unwrap();
         let ready = |_: &Config, _: &Path| {
             vec![
                 rd("stele", Some(false), "empty", "0 documents indexed"),
@@ -543,9 +571,12 @@ mod tests {
             "{t}"
         );
         assert!(t.contains("0 calls: probatio; stele 4"), "{t}");
+        let setup = t.split("\n\n").find(|p| p.starts_with("## Setup")).unwrap();
+        assert!(setup.contains(shared), "{t}");
         // Delivered once; readiness saved for the sub-agents' briefs.
         let again = text(run_hook_with(&cfg, &dir, "session-start", "{}", &deps).unwrap());
         assert!(!again.contains("j-7"), "{again}");
+        assert!(!again.contains("tool-store ignores"), "{again}");
         let sub = text(
             run_hook_with(
                 &cfg,
@@ -742,6 +773,42 @@ mod tests {
             now,
         };
         run_hook_with(cfg, dir, event, stdin, &deps).unwrap()
+    }
+
+    /// A builder's start time is kept for its hand-back check and dropped
+    /// at its stop; other sub-agents leave nothing.
+    #[test]
+    fn a_builders_start_is_kept_until_it_stops() {
+        let (mut cfg, _) = cfg_project();
+        cfg.stores.clear();
+        cfg.brief.quiet_minutes = 0;
+        let dir =
+            std::env::temp_dir().join(format!("mh-hooks-{}-builder-start", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = dir.join("_state");
+        let start = |t: &str, id: &str| {
+            format!(r#"{{"session_id":"s1","agent_id":"{id}","agent_type":"{t}"}}"#)
+        };
+        at(
+            &cfg,
+            &dir,
+            500,
+            "subagent-start",
+            &start("mesh-builder", "b1"),
+        );
+        at(&cfg, &dir, 501, "subagent-start", &start("Explore", "e1"));
+        assert_eq!(crate::quiet::start_of(&st, "s1", "b1"), Some(500));
+        assert_eq!(crate::quiet::start_of(&st, "s1", "e1"), None);
+        at(
+            &cfg,
+            &dir,
+            900,
+            "subagent-stop",
+            &start("mesh-builder", "b1"),
+        );
+        assert_eq!(crate::quiet::start_of(&st, "s1", "b1"), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A sub-agent's calls are its heartbeat; the main agent hears of a
@@ -1036,7 +1103,7 @@ mod tests {
             Some("plan") => ok(
                 r#"{"objective":"ship 2.0","next_step":null,"superseded":[{"slug":"old","paths":["src/old"],"replaced_by":"file:src/new","reason":"rewritten"}],"plan_stamp":"sha256-c1:ab"}"#,
             ),
-            Some("gate") if a.last().is_some_and(|p| p.contains("/src/old/")) => {
+            Some("gate") if a.last().is_some_and(|p| p.replace('\\', "/").contains("/src/old/")) => {
                 Ok(crate::CmdOut {
                     code: Some(1),
                     stdout: r#"{"allow":false,"reason":"src/old/a.rs: paused: do not resume; replaced by file:src/new (rewritten)","superseded":"old"}"#.into(),
@@ -1044,6 +1111,9 @@ mod tests {
                 })
             }
             Some("gate") => ok(r#"{"allow":true}"#),
+            Some("seals") if a.contains(&"open") => ok(
+                r#"{"seals":[{"ref":"note:main/cache","stamp":"sha256-c1:aa","owner":"main","state":"open","delivers":[],"updated_at":2.0},{"ref":"rule:_shared/x","stamp":"sha256-c1:bb","owner":"builder-1234abcd","state":"open","delivers":[],"updated_at":1.0}]}"#,
+            ),
             _ => Err("unexpected".into()),
         }
     }
@@ -1064,9 +1134,11 @@ mod tests {
     fn hub_cfg() -> Config {
         let mut cfg = Config::builtin();
         cfg.brief.command_timeout_s = 1;
-        cfg.brief_sections.retain(|s| s.parse == "hub-plan");
-        // The test has no hub store folder; the section runs anyway.
-        cfg.brief_sections[0].only_if_store.clear();
+        cfg.brief_sections.retain(|s| s.parse.starts_with("hub-"));
+        // The test has no hub store folder; the sections run anyway.
+        for s in &mut cfg.brief_sections {
+            s.only_if_store.clear();
+        }
         cfg
     }
 
@@ -1132,6 +1204,7 @@ mod tests {
         );
         assert!(text.contains("## Plan (CoordinationHub)\n- Objective: ship 2.0\n- Next step: (not set)\n- Superseded old: `src/old`; replaced by file:src/new (rewritten). Paused: do not resume.\n- Plan stamp: sha256-c1:ab"), "{text}");
         assert!(!text.contains("Before acting"), "{text}");
+        assert!(text.contains("## Open work (CoordinationHub)\n- Open work: 2 open (`note:main/cache` (main), `rule:_shared/x` (builder-1234abcd))"), "{text}");
         let sub = hub_hook(
             &cfg,
             &dir,

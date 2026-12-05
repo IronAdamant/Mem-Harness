@@ -23,14 +23,83 @@ pub fn root_from(start: &Path) -> Result<PathBuf, String> {
             };
         }
     }
-    let mut dir = Some(start.as_path());
-    while let Some(d) = dir {
-        if d.join(".git").exists() {
-            return Ok(d.to_path_buf());
+    Ok(git_root(&start).unwrap_or(start))
+}
+
+/// The nearest directory at or above `start` holding `.git` (a folder, or
+/// the file a linked worktree or submodule has). `None` outside git.
+pub fn git_root(start: &Path) -> Option<PathBuf> {
+    start
+        .ancestors()
+        .find(|d| d.join(".git").exists())
+        .map(Path::to_path_buf)
+}
+
+/// Whether `MEM_HARNESS_PROJECT` is set (not empty): the session's root is
+/// then that folder, not the one git discovery finds.
+pub fn pinned() -> bool {
+    std::env::var("MEM_HARNESS_PROJECT").is_ok_and(|p| !p.trim().is_empty())
+}
+
+/// The project a file belongs to, for checks about that file (the
+/// CoordinationHub write gate), and the file's full path as resolved.
+/// [`file_root_with`] with [`pinned`].
+pub fn file_root(file: &Path, cwd: &Path, session: &Path) -> (PathBuf, PathBuf) {
+    file_root_with(file, cwd, session, pinned())
+}
+
+/// [`file_root`] with `pinned` given (tests do not touch the environment).
+/// `session` is the session's project root (canonical, as [`root_from`]
+/// gives it).
+///
+/// 1. A relative `file` is taken against `cwd` (the hook input's `cwd`;
+///    `session` when that is empty).
+/// 2. Its nearest existing ancestor folder is resolved (symlinks too) and
+///    the rest of the path put back on, so the file need not exist yet.
+///    That is the second value.
+/// 3. When the session's root is pinned by `MEM_HARNESS_PROJECT` and the
+///    file is inside it: the session's root. The variable names the
+///    project for files in it, never for files outside it.
+/// 4. Else the nearest folder at or above that ancestor holding `.git` (a
+///    linked worktree is its own root, as for its own sessions).
+/// 5. Else (the file is in no repository): `session`.
+pub fn file_root_with(file: &Path, cwd: &Path, session: &Path, pinned: bool) -> (PathBuf, PathBuf) {
+    use std::path::Component;
+    let base = if cwd.as_os_str().is_empty() {
+        session
+    } else {
+        cwd
+    };
+    let full = base.join(file);
+    let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
+    let mut found: Option<PathBuf> = None;
+    let mut at: Option<&Path> = Some(full.as_path());
+    while let Some(p) = at {
+        if p.is_dir() {
+            if let Ok(c) = canonical(p) {
+                found = Some(c);
+                break;
+            }
         }
-        dir = d.parent();
+        match p.components().next_back() {
+            Some(Component::Normal(n)) => rest.push(n),
+            Some(Component::ParentDir) => rest.push(std::ffi::OsStr::new("..")),
+            _ => {}
+        }
+        at = p.parent();
     }
-    Ok(start)
+    let Some(dir) = found else {
+        return (session.to_path_buf(), full);
+    };
+    let mut path = dir.clone();
+    for c in rest.iter().rev() {
+        path.push(c);
+    }
+    if pinned && dir.starts_with(session) {
+        return (session.to_path_buf(), path);
+    }
+    let root = git_root(&dir).unwrap_or_else(|| session.to_path_buf());
+    (root, path)
 }
 
 /// `canonicalize`, then on Windows [`plain`].
@@ -198,6 +267,75 @@ mod tests {
         );
         assert!(same(&got, &dir));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `<tmp>/a` (a repository, the session's), `<tmp>/b` (another one),
+    /// `<tmp>/loose` (no repository), `<tmp>/wt` (a linked worktree of a).
+    fn repos(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("mh-core-file-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        for p in [
+            "a/.git",
+            "a/src",
+            "b/.git",
+            "b/src/old",
+            "loose/x",
+            "wt/src",
+        ] {
+            std::fs::create_dir_all(d.join(p)).unwrap();
+        }
+        std::fs::write(d.join("wt/.git"), "gitdir: ../a/.git/worktrees/wt\n").unwrap();
+        canonical(&d).unwrap()
+    }
+
+    #[test]
+    fn a_file_belongs_to_its_own_repository() {
+        let d = repos("own");
+        let (a, b) = (d.join("a"), d.join("b"));
+        // A file in another repository: that repository, not the session's.
+        let (root, path) = file_root_with(&b.join("src/old/new.rs"), &a, &a, false);
+        assert_eq!(root, b);
+        assert_eq!(path, b.join("src/old/new.rs"));
+        // One whose folders do not exist yet still finds its repository.
+        let (root, path) = file_root_with(&b.join("src/old/x/y/z.rs"), &a, &a, false);
+        assert_eq!((root, path), (b.clone(), b.join("src/old/x/y/z.rs")));
+        // In the session's own repository.
+        assert_eq!(file_root_with(&a.join("src/m.rs"), &a, &a, false).0, a);
+        // A relative path is taken against the hook's cwd.
+        let (root, path) =
+            file_root_with(Path::new("../../b/src/old/r.rs"), &a.join("src"), &a, false);
+        assert_eq!((root, path), (b.clone(), b.join("src/old/r.rs")));
+        let (root, path) = file_root_with(Path::new("src/old/r.rs"), &b, &a, false);
+        assert_eq!((root, path), (b.clone(), b.join("src/old/r.rs")));
+        // No cwd: the session's root.
+        let (root, _) = file_root_with(Path::new("src/q.rs"), Path::new(""), &a, false);
+        assert_eq!(root, a);
+        // In no repository: the session's project (when the temp folder
+        // itself is outside git).
+        if git_root(&d).is_none() {
+            let (root, path) = file_root_with(&d.join("loose/x/f.txt"), &a, &a, false);
+            assert_eq!((root, path), (a.clone(), d.join("loose/x/f.txt")));
+        }
+        // A linked worktree is its own project.
+        let wt = d.join("wt");
+        assert_eq!(file_root_with(&wt.join("src/w.rs"), &a, &a, false).0, wt);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_pinned_project_holds_only_its_own_files() {
+        let d = repos("pinned");
+        let (a, b) = (d.join("a"), d.join("b"));
+        // Pinned to `a/src`: its files are its own, though git says `a`.
+        let pin = a.join("src");
+        assert_eq!(file_root_with(&pin.join("x.rs"), &pin, &pin, true).0, pin);
+        // Files outside it go by git.
+        assert_eq!(file_root_with(&a.join("README"), &pin, &pin, true).0, a);
+        assert_eq!(
+            file_root_with(&b.join("src/old/y.rs"), &pin, &pin, true).0,
+            b
+        );
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     fn same(a: &Path, b: &Path) -> bool {

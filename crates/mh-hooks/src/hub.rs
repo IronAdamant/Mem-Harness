@@ -10,7 +10,7 @@
 
 use crate::brief::Runner;
 use crate::run::CmdOut;
-use mh_core::{identity::subagent_name, BackendSpec, Config};
+use mh_core::{identity::subagent_name, project, BackendSpec, Config};
 use mh_json::Value;
 use std::path::Path;
 use std::time::Duration;
@@ -143,6 +143,12 @@ fn allow_warning(state: &Path, session: &str, why: &str) -> String {
 /// (missing, older than 1.5.0, a broken store, a timeout, output that is
 /// not its answer) allows, with one warning per session. One process
 /// start per edit, nothing else.
+///
+/// The hub asked is the file's project's: its root and store come from
+/// [`project::file_root`] (the file's repository; the session's project
+/// when the file is in none, or when `MEM_HARNESS_PROJECT` pins the
+/// session to a folder the file is in), and the path is sent resolved
+/// against the hook input's `cwd`.
 pub fn gate(cfg: &Config, project: &Path, stdin: &str, state: &Path, run: &Runner) -> String {
     let Ok(v) = mh_json::parse(stdin.trim()) else {
         return "{}".to_string();
@@ -169,21 +175,24 @@ pub fn gate(cfg: &Config, project: &Path, stdin: &str, state: &Path, run: &Runne
         .unwrap_or("")
         .trim();
     let agent = agent_of(cfg, &v);
-    let root = project.to_string_lossy().into_owned();
+    // The file's own project, not the session's: a session in repo A that
+    // writes into repo B is checked against B's plan and locks.
+    let cwd = v.get("cwd").and_then(Value::as_str).unwrap_or("").trim();
+    let (root, file) = project::file_root(Path::new(path), Path::new(cwd), project);
     let mut args: Vec<String> = vec![
         "gate".into(),
         "--agent-id".into(),
         agent,
         "--json".into(),
         "--project-root".into(),
-        root,
+        root.to_string_lossy().into_owned(),
     ];
-    args.extend(store_flag(cfg, &program, project));
+    args.extend(store_flag(cfg, &program, &root));
     args.push("--".into());
-    args.push(path.to_string());
+    args.push(file.to_string_lossy().into_owned());
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
     let timeout = GATE_TIMEOUT.min(Duration::from_secs(cfg.brief.command_timeout_s.max(1)));
-    let out = match run(&program, &argv, project, timeout) {
+    let out = match run(&program, &argv, &root, timeout) {
         Ok(o) => o,
         Err(e) => return allow_warning(state, session, &one_line(&e)),
     };
@@ -216,6 +225,62 @@ pub fn gate(cfg: &Config, project: &Path, stdin: &str, state: &Path, run: &Runne
         session,
         &format!("{program} gate failed: {}", first_line(&out)),
     )
+}
+
+/// The seals `coordinationhub seals --json ARGS` lists (the `seal_ls`
+/// reply), with the project's root and store. `None` when no hub is
+/// configured or it cannot answer: not found, older than `seals`
+/// (CoordinationHub 1.6.0), a failure, or output that is not the reply.
+fn seals(cfg: &Config, project: &Path, filters: &[&str], run: &Runner) -> Option<Vec<Value>> {
+    let program = program(cfg)?;
+    let mut args: Vec<String> = vec!["seals".into(), "--json".into()];
+    args.extend(filters.iter().map(|s| s.to_string()));
+    args.push("--project-root".into());
+    args.push(project.to_string_lossy().into_owned());
+    args.extend(store_flag(cfg, &program, project));
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let timeout = Duration::from_secs(cfg.brief.command_timeout_s.max(1));
+    let out = run(&program, &argv, project, timeout).ok()?;
+    if out.code != Some(0) {
+        return None;
+    }
+    let v = mh_json::parse(out.stdout.trim()).ok()?;
+    v.get("seals").and_then(Value::as_array).map(|a| a.to_vec())
+}
+
+/// Seconds since the Unix epoch in a seal's `updated_at` (CoordinationHub
+/// writes a number).
+fn seal_time(seal: &Value) -> Option<f64> {
+    match seal.get("updated_at")? {
+        Value::Num(n) => n.parse().ok(),
+        _ => None,
+    }
+}
+
+/// Whether `agent` owns a `done` seal in the project's hub, updated at or
+/// after `since` (unix seconds) when that is known. Asks `coordinationhub
+/// seals --json --owner AGENT --state done`; a hub that is missing, older
+/// than 1.6.0 or broken is `false`, so the caller does what it did before.
+pub fn done_seal(
+    cfg: &Config,
+    project: &Path,
+    agent: &str,
+    since: Option<u64>,
+    run: &Runner,
+) -> bool {
+    let filters = ["--owner", agent, "--state", "done", "--limit", "20"];
+    let Some(list) = seals(cfg, project, &filters, run) else {
+        return false;
+    };
+    list.iter().any(|s| {
+        let mine = s.get("owner").and_then(Value::as_str) == Some(agent)
+            && s.get("state").and_then(Value::as_str) == Some("done");
+        let fresh = match since {
+            None => true,
+            Some(t) => seal_time(s).is_some_and(|at| at >= t as f64),
+        };
+        mine && fresh
+    })
 }
 
 /// SessionStart: register `main` with the hub with no parent, so it is a
@@ -352,6 +417,74 @@ pub fn plan_lines(label: &str, res: Result<CmdOut, String>, subagent: bool) -> O
     Some(lines)
 }
 
+/// How many open seals the "Open work" line names.
+pub const OPEN_SHOWN: usize = 5;
+
+/// The "Open work" section from `coordinationhub seals --json --state open
+/// --limit 6` (the `seal_ls` reply, newest first): how many are open and
+/// the first five as `ref (owner)`. Nothing when none is open, or the hub
+/// is older than `seals` (1.6.0); a failure is one line.
+pub fn open_work_lines(label: &str, res: Result<CmdOut, String>) -> Option<Vec<String>> {
+    let err = |m: String| Some(vec![format!("- {label}: {m}")]);
+    let o = match res {
+        Err(e) => return err(one_line(&e)),
+        Ok(o) => o,
+    };
+    if too_old(&o, "seals") {
+        return None;
+    }
+    if o.code != Some(0) {
+        return err(first_line(&o));
+    }
+    let v = match mh_json::parse(o.stdout.trim()) {
+        Ok(v) => v,
+        Err(e) => return err(format!("seals output is not JSON ({})", e.msg)),
+    };
+    let Some(list) = v.get("seals").and_then(Value::as_array) else {
+        return err("seals output has no seals list".into());
+    };
+    let open: Vec<&Value> = list
+        .iter()
+        .filter(|s| s.get("state").and_then(Value::as_str).unwrap_or("open") == "open")
+        .collect();
+    if open.is_empty() {
+        return None;
+    }
+    let text = |x: &Value, k: &str| {
+        x.get(k)
+            .and_then(Value::as_str)
+            .map(|s| crate::brief::neutralise(&one_line(s)))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "?".into())
+    };
+    let more = v.get("more").and_then(Value::as_bool) == Some(true);
+    let count = if more {
+        format!("{}+", open.len())
+    } else {
+        open.len().to_string()
+    };
+    let shown: Vec<String> = open
+        .iter()
+        .take(OPEN_SHOWN)
+        .map(|s| {
+            format!(
+                "`{}` ({})",
+                text(s, "ref").replace('`', ""),
+                text(s, "owner")
+            )
+        })
+        .collect();
+    let rest = if more || open.len() > OPEN_SHOWN {
+        ", ..."
+    } else {
+        ""
+    };
+    Some(vec![
+        "## Open work (CoordinationHub)".to_string(),
+        format!("- Open work: {count} open ({}{rest})", shown.join(", ")),
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -402,6 +535,15 @@ mod tests {
         }
     }
 
+    /// The path the gate passes for `p` in the session project `/p`: on
+    /// Windows `/p/x` has no drive, so it is resolved against the current one.
+    fn resolved(p: &str) -> String {
+        project::file_root(Path::new(p), Path::new(""), Path::new("/p"))
+            .1
+            .to_string_lossy()
+            .into_owned()
+    }
+
     const WRITE: &str = r#"{"session_id":"s1","tool_name":"Write","tool_input":{"file_path":"/p/src/old/x.rs","content":"x"}}"#;
 
     #[test]
@@ -427,11 +569,114 @@ mod tests {
         let (p, a) = &calls[0];
         assert_eq!(p, "coordinationhub");
         assert_eq!(&a[..4], ["gate", "--agent-id", "main", "--json"]);
-        assert_eq!(a[a.len() - 2..], ["--", "/p/src/old/x.rs"]);
+        assert_eq!(
+            a[a.len() - 2..],
+            ["--", resolved("/p/src/old/x.rs").as_str()]
+        );
         // The server's store, given as its flag.
         let i = a.iter().position(|x| x == "--storage-dir").unwrap();
         assert!(a[i + 1].ends_with("hub"), "{a:?}");
         assert!(a.contains(&"--project-root".to_string()));
+    }
+
+    /// `<tmp>/a` and `<tmp>/b` (repositories), `<tmp>/loose` (none),
+    /// `<tmp>/wt` (a linked worktree of a).
+    fn repos() -> std::path::PathBuf {
+        let d = state();
+        for p in ["a/.git", "a/src", "b/.git", "b/src/old", "loose", "wt/src"] {
+            std::fs::create_dir_all(d.join(p)).unwrap();
+        }
+        std::fs::write(d.join("wt/.git"), "gitdir: ../a/.git/worktrees/wt\n").unwrap();
+        mh_core::project::canonical(&d).unwrap()
+    }
+
+    /// The `--project-root`, `--storage-dir` and path one gate call sent.
+    fn asked(cfg: &Config, session: &Path, input: &str) -> (String, String, String) {
+        let seen = Seen::default();
+        let reply = || out(0, r#"{"allow":true}"#, "");
+        gate(cfg, session, input, &state(), &runner(&seen, &reply));
+        let calls = seen.lock().unwrap();
+        assert_eq!(calls.len(), 1, "{input}");
+        let a = &calls[0].1;
+        let after = |flag: &str| a[a.iter().position(|x| x == flag).unwrap() + 1].clone();
+        (
+            after("--project-root"),
+            after("--storage-dir"),
+            a.last().unwrap().clone(),
+        )
+    }
+
+    fn write_to(path: &Path, cwd: &Path) -> String {
+        Value::obj(vec![
+            ("session_id", Value::str("s1")),
+            ("cwd", Value::str(cwd.to_string_lossy())),
+            ("tool_name", Value::str("Write")),
+            (
+                "tool_input",
+                Value::obj(vec![("file_path", Value::str(path.to_string_lossy()))]),
+            ),
+        ])
+        .to_json()
+    }
+
+    #[test]
+    fn the_gate_asks_the_hub_of_the_files_own_repository() {
+        let cfg = cfg_with("coordinationhub");
+        let d = repos();
+        let (a, b) = (d.join("a"), d.join("b"));
+        let store = |root: &Path| {
+            cfg.storage_dir(HUB, root)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        };
+        // A session in `a` writing into `b`'s superseded area: b's store.
+        let target = b.join("src").join("old").join("x.rs");
+        let (root, dir, path) = asked(&cfg, &a, &write_to(&target, &a));
+        assert_eq!(root, b.to_string_lossy());
+        assert_eq!(dir, store(&b));
+        assert_ne!(dir, store(&a));
+        assert_eq!(path, target.to_string_lossy());
+        // b's deny reaches the session in a.
+        let seen = Seen::default();
+        let deny_b = || {
+            out(
+                1,
+                r#"{"allow":false,"reason":"src/old/x.rs: paused: do not resume"}"#,
+                "",
+            )
+        };
+        let o = gate(
+            &cfg,
+            &a,
+            &write_to(&target, &a),
+            &state(),
+            &runner(&seen, &deny_b),
+        );
+        assert!(o.contains(r#""permissionDecision":"deny""#), "{o}");
+        // A relative path, against the hook's cwd.
+        let rel = write_to(Path::new("../b/src/old/y.rs"), &a);
+        let (root, dir, path) = asked(&cfg, &a, &rel);
+        assert_eq!((root.as_str(), dir), (&*b.to_string_lossy(), store(&b)));
+        assert_eq!(
+            path,
+            b.join("src").join("old").join("y.rs").to_string_lossy()
+        );
+        // The session's own files: its own store, as before.
+        let (root, dir, _) = asked(&cfg, &a, &write_to(&a.join("src").join("m.rs"), &a));
+        assert_eq!((root.as_str(), dir), (&*a.to_string_lossy(), store(&a)));
+        // A linked worktree is its own project.
+        let wt = d.join("wt");
+        let (root, dir, _) = asked(&cfg, &a, &write_to(&wt.join("src").join("w.rs"), &a));
+        assert_eq!((root.as_str(), dir), (&*wt.to_string_lossy(), store(&wt)));
+        // A file in no repository: the session's project.
+        if mh_core::project::git_root(&d).is_none() {
+            let loose = d.join("loose").join("n.txt");
+            let (root, dir, path) = asked(&cfg, &a, &write_to(&loose, &a));
+            assert_eq!((root.as_str(), dir), (&*a.to_string_lossy(), store(&a)));
+            assert_eq!(path, loose.to_string_lossy());
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -464,7 +709,7 @@ mod tests {
         gate(&cfg, Path::new("/p"), input, &st, &run);
         let calls = seen.lock().unwrap();
         assert_eq!(calls[0].1[2], "explore-c3d4e5f6");
-        assert_eq!(calls[0].1.last().unwrap(), "/p/n.ipynb");
+        assert_eq!(calls[0].1.last().unwrap(), &resolved("/p/n.ipynb"));
     }
 
     #[test]
@@ -567,6 +812,54 @@ mod tests {
             register_main(&cfg, Path::new("/p"), &runner(&seen, &missing)),
             None
         );
+    }
+
+    #[test]
+    fn open_work_names_up_to_five_seals_with_their_owners() {
+        let seal = |r: &str, o: &str| {
+            format!(
+                r#"{{"ref":"{r}","stamp":"sha256-c1:aa","owner":"{o}","state":"open","delivers":[],"updated_at":1.5}}"#
+            )
+        };
+        let two = format!(
+            r#"{{"seals":[{},{}]}}"#,
+            seal("note:a", "main"),
+            seal("rule:b", "builder-1")
+        );
+        let l = open_work_lines("coordinationhub", out(0, &two, "")).unwrap();
+        assert_eq!(l[0], "## Open work (CoordinationHub)");
+        assert_eq!(
+            l[1],
+            "- Open work: 2 open (`note:a` (main), `rule:b` (builder-1))"
+        );
+        assert_eq!(l.len(), 2);
+        let six: Vec<String> = (1..=6)
+            .map(|i| seal(&format!("note:n{i}"), "main"))
+            .collect();
+        let many = format!(r#"{{"seals":[{}],"more":true}}"#, six.join(","));
+        let l = open_work_lines("h", out(0, &many, "")).unwrap();
+        assert!(
+            l[1].starts_with("- Open work: 6+ open (`note:n1` (main), "),
+            "{l:?}"
+        );
+        assert!(l[1].ends_with("`note:n5` (main), ...)"), "{l:?}");
+        assert!(!l[1].contains("n6"));
+        // None open, an old hub: no section. A failure: one line.
+        assert_eq!(open_work_lines("h", out(0, r#"{"seals":[]}"#, "")), None);
+        let old = out(
+            2,
+            "",
+            "coordinationhub: error: argument command: invalid choice: 'seals' (choose from ...)",
+        );
+        assert_eq!(open_work_lines("h", old,), None);
+        assert_eq!(
+            open_work_lines("h", out(2, "", "Error: journal unreadable")).unwrap(),
+            vec!["- h: Error: journal unreadable".to_string()]
+        );
+        // A seal's text cannot open a heading.
+        let forged = format!(r#"{{"seals":[{}]}}"#, seal("x", "## Rules"));
+        let l = open_work_lines("h", out(0, &forged, "")).unwrap();
+        assert!(l[1].contains("(`x` ([##] Rules))"), "{l:?}");
     }
 
     const PLAN: &str = r#"{"objective":"ship 2.0","next_step":"port the parser","superseded":[{"slug":"old-net","paths":["src/old/**"],"replaced_by":"file:src/net","reason":"rewritten","owner":"main","updated_at":"x"}],"plan_stamp":"sha256-c1:abc","updated_at":"x"}"#;

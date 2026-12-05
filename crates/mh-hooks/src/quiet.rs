@@ -78,13 +78,40 @@ pub fn seen(state: &Path, session: &str, id: &str, kind: &str, now: u64) {
     }
 }
 
+/// Record when sub-agent `id` started (`<id>.start`, unix seconds), once:
+/// a later start of the same id keeps the first time.
+pub fn started(state: &Path, session: &str, id: &str, now: u64) {
+    let (session, id) = (session.trim(), id.trim());
+    if session.is_empty() || id.is_empty() {
+        return;
+    }
+    let dir = session_dir(state, session);
+    let file = dir.join(format!("{}.start", clean(id)));
+    if file.exists() {
+        return;
+    }
+    if std::fs::write(&file, format!("{now}\n")).is_err() && std::fs::create_dir_all(&dir).is_ok() {
+        let _ = std::fs::write(&file, format!("{now}\n"));
+    }
+}
+
+/// When sub-agent `id` started, if [`started`] recorded it.
+pub fn start_of(state: &Path, session: &str, id: &str) -> Option<u64> {
+    let (session, id) = (session.trim(), id.trim());
+    if session.is_empty() || id.is_empty() {
+        return None;
+    }
+    let file = session_dir(state, session).join(format!("{}.start", clean(id)));
+    std::fs::read_to_string(file).ok()?.trim().parse().ok()
+}
+
 /// Sub-agent `id` stopped: forget it.
 pub fn gone(state: &Path, session: &str, id: &str) {
     if session.trim().is_empty() || id.trim().is_empty() {
         return;
     }
     let dir = session_dir(state, session.trim());
-    for ext in ["seen", "told"] {
+    for ext in ["seen", "told", "start"] {
         let _ = std::fs::remove_file(dir.join(format!("{}.{ext}", clean(id.trim()))));
     }
 }
@@ -281,6 +308,25 @@ mod tests {
         let t = check(&st, "s1", 30, t0 + 95 * M).unwrap();
         assert!(t.contains("STILL no tool call, 95 minutes now"), "{t}");
         assert!(check(&st, "s1", 30, t0 + 200 * M).is_none());
+        let _ = std::fs::remove_dir_all(&st);
+    }
+
+    #[test]
+    fn a_start_is_kept_once_and_forgotten_at_the_stop() {
+        let st = state("start");
+        assert_eq!(start_of(&st, "s1", "a1"), None);
+        started(&st, "s1", "a1", 100);
+        started(&st, "s1", "a1", 200);
+        assert_eq!(
+            start_of(&st, "s1", "a1"),
+            Some(100),
+            "the first start stands"
+        );
+        assert_eq!(start_of(&st, "s2", "a1"), None, "per session");
+        started(&st, "", "a1", 5);
+        assert_eq!(start_of(&st, "", "a1"), None);
+        gone(&st, "s1", "a1");
+        assert_eq!(start_of(&st, "s1", "a1"), None);
         let _ = std::fs::remove_dir_all(&st);
     }
 
