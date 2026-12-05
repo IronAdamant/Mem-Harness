@@ -458,7 +458,7 @@ fn run_section(
         .iter()
         .map(|a| a.replace("{agent}", agent))
         .collect();
-    if spec.parse == "hub-plan" {
+    if matches!(spec.parse.as_str(), "hub-plan" | "hub-open-work") {
         // The hub takes its store as a flag: read the one its server writes.
         args.extend(crate::hub::store_flag(cfg, &spec.command, project));
     }
@@ -469,6 +469,7 @@ fn run_section(
         "adsertio-claims" => claims_lines(&label(spec), res),
         "chisel-issues" => text_section_lines(&label(spec), CHISEL_HEADING, res),
         "hub-plan" => crate::hub::plan_lines(&label(spec), res, agent != cfg.main_agent),
+        "hub-open-work" => crate::hub::open_work_lines(&label(spec), res),
         "text" => text_section_lines(&spec.name, &spec.heading, res),
         other => Some(vec![format!("- {}: unknown parse {other:?}", spec.name)]),
     }

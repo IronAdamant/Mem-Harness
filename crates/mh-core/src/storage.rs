@@ -306,13 +306,20 @@ const EXCLUDE_END: &str = "# <<< mem-harness";
 /// `root` (`.git`, or the common folder a worktree's `.git` file points
 /// to). Read from files only; `None` outside git.
 pub fn git_common_dir(root: &Path) -> Option<PathBuf> {
+    common_dir(root).map(|(dir, _)| dir)
+}
+
+/// [`git_common_dir`], and whether `root` is in a linked worktree (its
+/// `.git` file points to a folder with a `commondir`), whose common folder
+/// every worktree of the repository shares.
+fn common_dir(root: &Path) -> Option<(PathBuf, bool)> {
     for dir in root.ancestors() {
         let dot = dir.join(".git");
         let Ok(m) = std::fs::metadata(&dot) else {
             continue;
         };
         if m.is_dir() {
-            return Some(dot);
+            return Some((dot, false));
         }
         // A worktree or submodule: `gitdir: <path>`, and in that folder a
         // `commondir` file naming the shared one (relative to it).
@@ -320,8 +327,8 @@ pub fn git_common_dir(root: &Path) -> Option<PathBuf> {
         let git = text.lines().find_map(|l| l.strip_prefix("gitdir:"))?.trim();
         let git = dir.join(git);
         return Some(match std::fs::read_to_string(git.join("commondir")) {
-            Ok(c) => git.join(c.trim()),
-            Err(_) => git,
+            Ok(c) => (git.join(c.trim()), true),
+            Err(_) => (git, false),
         });
     }
     None
@@ -332,11 +339,34 @@ pub fn git_common_dir(root: &Path) -> Option<PathBuf> {
 /// block is rewritten only when it differs; lines outside it are kept as
 /// they are. Returns whether the file changed; `Ok(false)` outside git.
 pub fn ensure_git_exclude(root: &Path, names: &[String]) -> Result<bool, String> {
-    let Some(git) = git_common_dir(root) else {
-        return Ok(false);
+    Ok(write_git_exclude(root, names)?.0)
+}
+
+/// [`ensure_git_exclude`], and the Setup line for the brief when the block
+/// was just added (not changed) to the common git folder of a linked
+/// worktree: that file is shared by every worktree of the repository, and
+/// nothing in the worktree shows it changed.
+pub fn ensure_git_exclude_noted(root: &Path, names: &[String]) -> Result<Option<String>, String> {
+    let (changed, added, shared, git) = write_git_exclude(root, names)?;
+    if !(changed && added && shared) {
+        return Ok(None);
+    }
+    let common = crate::project::canonical(&git).unwrap_or(git);
+    Ok(Some(format!(
+        "- Added tool-store ignores to {}, shared by every worktree of this repo.",
+        common.join("info").join("exclude").display()
+    )))
+}
+
+/// (changed, the block is new, `root` is a linked worktree, the common git
+/// folder).
+fn write_git_exclude(root: &Path, names: &[String]) -> Result<(bool, bool, bool, PathBuf), String> {
+    let Some((git, shared)) = common_dir(root) else {
+        return Ok((false, false, false, PathBuf::new()));
     };
     let file = git.join("info").join("exclude");
     let old = std::fs::read_to_string(&file).unwrap_or_default();
+    let added = !old.lines().any(|l| l == EXCLUDE_BEGIN) && !names.is_empty();
     let mut kept: Vec<&str> = Vec::new();
     let mut inside = false;
     for line in old.lines() {
@@ -370,13 +400,13 @@ pub fn ensure_git_exclude(root: &Path, names: &[String]) -> Result<bool, String>
         new.push('\n');
     }
     if new == old {
-        return Ok(false);
+        return Ok((false, added, shared, git));
     }
     if let Some(d) = file.parent() {
         std::fs::create_dir_all(d).map_err(|e| format!("cannot create {}: {e}", d.display()))?;
     }
     std::fs::write(&file, new).map_err(|e| format!("cannot write {}: {e}", file.display()))?;
-    Ok(true)
+    Ok((true, added, shared, git))
 }
 
 #[cfg(test)]
@@ -445,6 +475,42 @@ mod tests {
         std::fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_git.display())).unwrap();
         let got = git_common_dir(&wt).unwrap().canonicalize().unwrap();
         assert_eq!(got, common.canonicalize().unwrap());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_worktree_says_once_that_it_wrote_the_shared_exclude() {
+        let d = tmp("wt-note");
+        let common = d.join("main/.git");
+        let wt_git = common.join("worktrees/wt");
+        std::fs::create_dir_all(&wt_git).unwrap();
+        std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+        let wt = d.join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_git.display())).unwrap();
+        let names = vec![".chisel".to_string()];
+        let line = ensure_git_exclude_noted(&wt, &names).unwrap().unwrap();
+        let file = common.canonicalize().unwrap().join("info").join("exclude");
+        assert_eq!(
+            line,
+            format!(
+                "- Added tool-store ignores to {}, shared by every worktree of this repo.",
+                file.display()
+            )
+        );
+        assert!(std::fs::read_to_string(&file).unwrap().contains(".chisel/"));
+        // Once: unchanged, or changed later, it says nothing.
+        assert_eq!(ensure_git_exclude_noted(&wt, &names).unwrap(), None);
+        let more = vec![".chisel".to_string(), ".trammel".to_string()];
+        assert_eq!(ensure_git_exclude_noted(&wt, &more).unwrap(), None);
+        assert!(std::fs::read_to_string(&file)
+            .unwrap()
+            .contains(".trammel/"));
+        // The main checkout writes its own file: nothing to say.
+        let main = d.join("main");
+        std::fs::write(&file, "").unwrap();
+        assert_eq!(ensure_git_exclude_noted(&main, &names).unwrap(), None);
+        assert!(std::fs::read_to_string(&file).unwrap().contains(".chisel/"));
         let _ = std::fs::remove_dir_all(&d);
     }
 

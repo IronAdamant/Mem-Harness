@@ -209,8 +209,17 @@ fn prepare(root: &Path, cfg: &Config) {
             eprintln!("mem-harness: {e}");
         }
     }
-    if let Err(e) = mh_core::storage::ensure_git_exclude(root, &cfg.git_exclude) {
-        eprintln!("mem-harness: {e}");
+    match mh_core::storage::ensure_git_exclude_noted(root, &cfg.git_exclude) {
+        // A linked worktree wrote the shared file: the next session start says so.
+        Ok(Some(line)) => {
+            if let Some(h) = mh_core::inbox::harness_dir(root) {
+                if let Err(e) = mh_core::inbox::add_setup_note(&h, &line) {
+                    eprintln!("mem-harness: {e}");
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(e) => eprintln!("mem-harness: {e}"),
     }
 }
 

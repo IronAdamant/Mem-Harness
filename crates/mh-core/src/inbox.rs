@@ -19,6 +19,51 @@ pub fn harness_dir(root: &Path) -> Option<PathBuf> {
     storage::store_dir(Kind::Data, root, "_harness")
 }
 
+/// The file in a harness folder holding Setup lines for the next session
+/// start's brief (one per line).
+pub const SETUP_NOTES: &str = "setup-notes";
+
+/// Keep a line for the next session start's `## Setup` section: written by
+/// whichever harness process did the work first (a hook or the MCP
+/// server), said once by the next brief at session start.
+pub fn add_setup_note(harness: &Path, line: &str) -> Result<(), String> {
+    use std::io::Write;
+    let line = line.replace(['\n', '\r'], " ");
+    std::fs::create_dir_all(harness)
+        .map_err(|e| format!("cannot create {}: {e}", harness.display()))?;
+    let file = harness.join(SETUP_NOTES);
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&file)
+        .and_then(|mut f| f.write_all(format!("{line}\n").as_bytes()))
+        .map_err(|e| format!("cannot write {}: {e}", file.display()))
+}
+
+/// The Setup lines [`add_setup_note`] kept, removed as they are read: the
+/// file is renamed first, so two readers never both print a line.
+pub fn take_setup_notes(harness: &Path) -> Vec<String> {
+    let taken = harness.join(format!(
+        "{SETUP_NOTES}.{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    if std::fs::rename(harness.join(SETUP_NOTES), &taken).is_err() {
+        return Vec::new();
+    }
+    let text = std::fs::read_to_string(&taken).unwrap_or_default();
+    let _ = std::fs::remove_file(&taken);
+    let mut out: Vec<String> = Vec::new();
+    for l in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if !out.iter().any(|o| o == l) {
+            out.push(l.to_string());
+        }
+    }
+    out
+}
+
 /// The inbox folder inside a harness folder.
 pub fn dir(harness: &Path) -> PathBuf {
     harness.join("inbox")
@@ -288,5 +333,18 @@ mod tests {
         assert_eq!(claim(first).len(), 2);
         assert!(claim(second).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn setup_notes_are_said_once() {
+        let h = std::env::temp_dir().join(format!("mh-setup-notes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&h);
+        assert!(take_setup_notes(&h).is_empty());
+        add_setup_note(&h, "- one").unwrap();
+        add_setup_note(&h, "- two\nlines").unwrap();
+        add_setup_note(&h, "- one").unwrap();
+        assert_eq!(take_setup_notes(&h), ["- one", "- two lines"]);
+        assert!(take_setup_notes(&h).is_empty());
+        let _ = std::fs::remove_dir_all(&h);
     }
 }

@@ -482,7 +482,7 @@ mod tests {
             "{:?}",
             t.elapsed()
         );
-        assert_eq!(list.len(), 9);
+        assert_eq!(list.len(), 10);
         assert!(list.iter().all(|r| r.ready == Some(true)));
         let seen = seen.lock().unwrap();
         let hub = seen
