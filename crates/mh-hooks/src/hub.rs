@@ -535,6 +535,15 @@ mod tests {
         }
     }
 
+    /// The path the gate passes for `p` in the session project `/p`: on
+    /// Windows `/p/x` has no drive, so it is resolved against the current one.
+    fn resolved(p: &str) -> String {
+        project::file_root(Path::new(p), Path::new(""), Path::new("/p"))
+            .1
+            .to_string_lossy()
+            .into_owned()
+    }
+
     const WRITE: &str = r#"{"session_id":"s1","tool_name":"Write","tool_input":{"file_path":"/p/src/old/x.rs","content":"x"}}"#;
 
     #[test]
@@ -560,7 +569,10 @@ mod tests {
         let (p, a) = &calls[0];
         assert_eq!(p, "coordinationhub");
         assert_eq!(&a[..4], ["gate", "--agent-id", "main", "--json"]);
-        assert_eq!(a[a.len() - 2..], ["--", "/p/src/old/x.rs"]);
+        assert_eq!(
+            a[a.len() - 2..],
+            ["--", resolved("/p/src/old/x.rs").as_str()]
+        );
         // The server's store, given as its flag.
         let i = a.iter().position(|x| x == "--storage-dir").unwrap();
         assert!(a[i + 1].ends_with("hub"), "{a:?}");
@@ -619,7 +631,7 @@ mod tests {
                 .into_owned()
         };
         // A session in `a` writing into `b`'s superseded area: b's store.
-        let target = b.join("src/old/x.rs");
+        let target = b.join("src").join("old").join("x.rs");
         let (root, dir, path) = asked(&cfg, &a, &write_to(&target, &a));
         assert_eq!(root, b.to_string_lossy());
         assert_eq!(dir, store(&b));
@@ -646,17 +658,20 @@ mod tests {
         let rel = write_to(Path::new("../b/src/old/y.rs"), &a);
         let (root, dir, path) = asked(&cfg, &a, &rel);
         assert_eq!((root.as_str(), dir), (&*b.to_string_lossy(), store(&b)));
-        assert_eq!(path, b.join("src/old/y.rs").to_string_lossy());
+        assert_eq!(
+            path,
+            b.join("src").join("old").join("y.rs").to_string_lossy()
+        );
         // The session's own files: its own store, as before.
-        let (root, dir, _) = asked(&cfg, &a, &write_to(&a.join("src/m.rs"), &a));
+        let (root, dir, _) = asked(&cfg, &a, &write_to(&a.join("src").join("m.rs"), &a));
         assert_eq!((root.as_str(), dir), (&*a.to_string_lossy(), store(&a)));
         // A linked worktree is its own project.
         let wt = d.join("wt");
-        let (root, dir, _) = asked(&cfg, &a, &write_to(&wt.join("src/w.rs"), &a));
+        let (root, dir, _) = asked(&cfg, &a, &write_to(&wt.join("src").join("w.rs"), &a));
         assert_eq!((root.as_str(), dir), (&*wt.to_string_lossy(), store(&wt)));
         // A file in no repository: the session's project.
         if mh_core::project::git_root(&d).is_none() {
-            let loose = d.join("loose/n.txt");
+            let loose = d.join("loose").join("n.txt");
             let (root, dir, path) = asked(&cfg, &a, &write_to(&loose, &a));
             assert_eq!((root.as_str(), dir), (&*a.to_string_lossy(), store(&a)));
             assert_eq!(path, loose.to_string_lossy());
@@ -694,7 +709,7 @@ mod tests {
         gate(&cfg, Path::new("/p"), input, &st, &run);
         let calls = seen.lock().unwrap();
         assert_eq!(calls[0].1[2], "explore-c3d4e5f6");
-        assert_eq!(calls[0].1.last().unwrap(), "/p/n.ipynb");
+        assert_eq!(calls[0].1.last().unwrap(), &resolved("/p/n.ipynb"));
     }
 
     #[test]

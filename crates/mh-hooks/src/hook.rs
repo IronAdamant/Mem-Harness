@@ -1103,7 +1103,7 @@ mod tests {
             Some("plan") => ok(
                 r#"{"objective":"ship 2.0","next_step":null,"superseded":[{"slug":"old","paths":["src/old"],"replaced_by":"file:src/new","reason":"rewritten"}],"plan_stamp":"sha256-c1:ab"}"#,
             ),
-            Some("gate") if a.last().is_some_and(|p| p.contains("/src/old/")) => {
+            Some("gate") if a.last().is_some_and(|p| p.replace('\\', "/").contains("/src/old/")) => {
                 Ok(crate::CmdOut {
                     code: Some(1),
                     stdout: r#"{"allow":false,"reason":"src/old/a.rs: paused: do not resume; replaced by file:src/new (rewritten)","superseded":"old"}"#.into(),
