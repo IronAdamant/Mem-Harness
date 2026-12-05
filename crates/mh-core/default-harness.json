@@ -47,7 +47,8 @@
     { "name": "relatum_ls", "parse": "relatum-rules", "weight": 20 },
     { "name": "adsertio_view", "parse": "adsertio-claims", "command": "adsertio",
       "args": ["view", "--compact", "--states", "unverified", "--states", "refuted", "--limit", "50", "--if-store"], "weight": 20 },
-    { "name": "issues", "parse": "chisel-issues", "command": "chisel", "args": ["issues", "--brief"], "weight": 10, "only_if_store": "chisel", "tool": "chisel_issues" }
+    { "name": "issues", "parse": "chisel-issues", "command": "chisel", "args": ["issues", "--brief"], "weight": 10, "only_if_store": "chisel", "tool": "chisel_issues" },
+    { "name": "hub_plan", "parse": "hub-plan", "command": "coordinationhub", "args": ["plan", "--json"], "weight": 15, "only_if_store": "hub", "tool": "hub_plan_get" }
   ],
   "backends": [
     {

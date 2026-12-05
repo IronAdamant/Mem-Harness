@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.8.0 (2026-12-06)
+
+**Upgrading:** re-run `mem-harness install` and merge the new `PreToolUse` entry (matcher `Write|Edit|MultiEdit|NotebookEdit`, `mem-harness hook pre-tool`). Upgrade CoordinationHub to 1.5.0, Libellus to 1.6.0 and Relatum to 1.6.0 together (Sigillum stamps). A `~/.mem-harness/harness.json` of your own needs the new `hub_plan` entry from `print-config` under `brief_sections`. With an older hub everything below is skipped or allowed, and said once.
+
+The harness's part of the Sigillum wiring (Sigillum `docs/WIRING.md`): ownership, stamps and plan state across CoordinationHub, Libellus and Relatum. The tools still work alone; this runs only inside the harness, and only with a `hub` backend configured.
+
+- **The write gate.** A new PreToolUse hook asks `coordinationhub gate <path> --agent-id <agent> --json` (with the store the hub's server uses) before every `Write`, `Edit`, `MultiEdit` and `NotebookEdit`, and passes a deny through as `permissionDecision: deny` with the hub's reason: a file under a superseded plan area ("paused: do not resume; replaced by ...") or locked by another agent. Until now no PreToolUse hook was installed, so the hub's lock gate never fired. The agent is the harness name (`main`, or the sub-agent's `<type>-<id>` name). One process start per edit and nothing else; other tools do no work. A hub that is missing, older than 1.5.0, broken or slow (5 s) never blocks an edit: the edit is allowed and the session hears why once.
+- **`main` is a root agent.** Session start registers `main` with the hub with no parent (beside the brief, about 7 ms), so the main session may set the plan. A refusal is a line under `## Setup`.
+- **The registry feed.** After a successful `libellus_note`, `libellus_resolve`, `libellus_promote`, `relatum_new`, `relatum_edit`, `relatum_supersede` or `relatum_append`, every object in the reply with a `ref` and a `stamp` is sealed in the hub (`seal_put`), owned by the calling agent (the call's `agent`, `agent_id` or `author` when it is an agent name, else `main`). It runs after the reply is sent and never changes it; refusals and failures are counted in `harness_status` under `seal_feed` and logged once per distinct text.
+- **The plan in the brief.** A `## Plan (CoordinationHub)` section from `coordinationhub plan --json`: objective, next step, superseded areas with what replaced them, and the plan stamp, when there is any of the first three. Sub-agent briefs add one pre-flight line: restate the objective and the superseded areas you must not touch, and stop and re-read when `hub_plan_get`'s plan stamp differs. New section parser `hub-plan`.
+- The PreToolUse hook takes about 25 ms per edit on macOS (release build, 20 runs, the whole `mem-harness hook pre-tool` including the hub's start); other tools never reach it (the matcher) and do no work if they do.
+- A new clippy lint (`cloned_ref_to_slice_refs`) in two `memory.rs` tests is fixed.
+- Not in this release: the hand-back check accepting a `done` seal, and "Open work" from `seal_ls` in `harness_brief`. The hub has seal tools only over MCP, which the hooks and the native brief tool cannot reach.
+
 ## 0.7.1 (2026-12-04)
 
 **Upgrading:** nothing to merge, no new hook event. One new setting, `brief.save_paths`.

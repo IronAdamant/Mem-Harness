@@ -40,10 +40,11 @@ In order, they:
    per-tool servers it replaces;
 2. give the `hooks` block to merge into `~/.claude/settings.json`, in place
    of the Libellus and Adsertio hooks. It wires SessionStart,
-   UserPromptSubmit, PostToolUse, SubagentStart, PreCompact, PostCompact,
-   Stop and SubagentStop to `mem-harness hook <event>`. If you installed an
-   earlier version, run it again and add the entries you lack (0.6.0 adds
-   `PostToolUse`).
+   UserPromptSubmit, PreToolUse (matcher `Write|Edit|MultiEdit|NotebookEdit`),
+   PostToolUse, SubagentStart, PreCompact, PostCompact, Stop and
+   SubagentStop to `mem-harness hook <event>`. If you installed an earlier
+   version, run it again and add the entries you lack (0.6.0 adds
+   `PostToolUse`, 0.8.0 `PreToolUse`).
 
 Restart Claude Code, and `/mcp` should show `mem-harness` connected. Old
 servers or hooks left in place show every tool and the brief twice.
@@ -115,9 +116,44 @@ neither wrote down nor put in the summary.
   naming only tools that are on. Agents with a role card already have it.
 - **At a builder's hand-back**: if it has neither a `Claims:` nor an
   `Untested:` line, it is asked once for them.
+- **The plan** (CoordinationHub 1.5.0 or later): a `## Plan
+  (CoordinationHub)` section with the objective, the next step, each
+  superseded area (paths, what replaced it, why) and the plan stamp, when
+  the plan has any of the first three. A sub-agent is also told to restate
+  the objective and the areas it must not touch before acting, and to stop
+  and re-read when `hub_plan_get` shows another plan stamp.
 - **Spend**: each agent's token use is fed to the Libellus ledger
   (`libellus spend --stdin`) at every stop, where the project has a
   Libellus store.
+
+## Plan state, ownership and stamps (CoordinationHub, Libellus, Relatum)
+
+With a `hub` backend configured (the built-in config has one) and
+CoordinationHub 1.5.0 or later, the harness wires the tools together; each
+still works alone, and nothing here runs outside the harness.
+
+- **`main` is the root agent.** Each session start registers `main` with
+  the hub without a parent, so the main session may set the plan
+  (`hub_plan_set`, `hub_plan_supersede`). Sub-agents are not registered.
+- **Paused work stays paused.** Before every `Write`, `Edit`, `MultiEdit`
+  and `NotebookEdit` the PreToolUse hook asks `coordinationhub gate` about
+  the file, for the agent making the edit (`main`, or the sub-agent's
+  harness name). A file under a superseded area, or locked by another
+  agent, is refused with the hub's reason ("paused: do not resume; replaced
+  by ..."). A hub that is missing, too old or broken never blocks an edit:
+  the edit goes ahead and the session is told once why it was not checked.
+- **Every note write is sealed.** After a successful `libellus_note`,
+  `libellus_resolve`, `libellus_promote`, `relatum_new`, `relatum_edit`,
+  `relatum_supersede` or `relatum_append`, the harness records each `ref`
+  and `stamp` the tool returned in the hub (`seal_put`), owned by the
+  agent named in the call (`agent` or `author`), else `main`. The tool's
+  reply is never changed; a seal the hub refuses is counted under
+  `seal_feed` in `harness_status` (`fed`, `sealed`, `failed`,
+  `last_error`). Needs Libellus 1.6.0 and Relatum 1.6.0, whose replies
+  carry stamps.
+
+If your own `~/.mem-harness/harness.json` predates 0.8.0, add the
+`hub_plan` entry from `mem-harness print-config` to its `brief_sections`.
 
 ## Start in a project
 
@@ -149,7 +185,7 @@ In a session:
 
 | Tool | Answers |
 |---|---|
-| `harness_status` | Per backend: `ready` (true, false, or null when it cannot be asked), `state`, `summary`, `fix`; whether its server is up; `read_only_tools` and `allow_list`; jobs the harness is waiting on; calls this session |
+| `harness_status` | Per backend: `ready` (true, false, or null when it cannot be asked), `state`, `summary`, `fix`; whether its server is up; `read_only_tools` and `allow_list`; jobs the harness is waiting on; calls this session; `seal_feed` (seals recorded in the hub, and the last one refused) |
 | `harness_ask` | "Which tool answers this?" in your own words; up to three tools, each with its input schema |
 | `harness_template` | Role cards (`builder`, `reviewer`, `finisher`, `checker`), a builder's `handback`, a narrowed `review` brief, the `lead`'s loop, with this session's tool names |
 | `harness_lint_brief` | How much a brief makes an agent read: the files it names, about how many tokens (bytes / 4), the largest |

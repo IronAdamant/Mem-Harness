@@ -1770,7 +1770,7 @@ mod tests {
         // A stated decision never blocks: it leaves a note for the next
         // prompt, naming where each kind belongs.
         let decided = says("We decided to keep the cache per worktree.");
-        assert_eq!(run(&[decided.clone()], &[], false), None);
+        assert_eq!(run(std::slice::from_ref(&decided), &[], false), None);
         let n = take_note(&note).expect("a note for the next prompt");
         assert!(
             n.contains("said \"decided\"")
@@ -1789,7 +1789,10 @@ mod tests {
         assert_eq!(r, None);
         assert!(take_note(&note).unwrap().contains("\"from now on\""));
         // A sub-agent's final message reaches its lead: no note.
-        assert_eq!(run(&[decided.clone()], &[("agent_id", "a9")], true), None);
+        assert_eq!(
+            run(std::slice::from_ref(&decided), &[("agent_id", "a9")], true),
+            None
+        );
         assert!(take_note(&note).is_none());
         // Saved through Claude Code's memory folder (an edit, or a shell
         // append) or committed: no note.
