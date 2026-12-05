@@ -11,7 +11,7 @@
 //! shutdown, each time with `state` held so a waiter cannot miss it.
 
 use crate::catalog::{Catalog, Target};
-use crate::{assist, jobs, text};
+use crate::{assist, jobs, seals, text};
 use crate::{NativeTool, Options};
 use mh_backend::{Backend, BackendEvent, CallError, CancelToken, EventSink};
 use mh_core::{inbox, usage, Config};
@@ -190,6 +190,8 @@ pub struct Shared {
     /// are dropped (`logging/setLevel`).
     log_min: AtomicUsize,
     retry_timer: bool,
+    /// The registry feed's tally (leaf lock).
+    seal_stats: Mutex<seals::Stats>,
 }
 
 /// Decrements the active-thread count when a tracked thread ends.
@@ -272,6 +274,7 @@ pub fn run<R: BufRead, W: Write + Send + 'static>(
         closing: AtomicBool::new(false),
         log_min: AtomicUsize::new(0),
         retry_timer: opts.retry_timer,
+        seal_stats: Mutex::new(seals::Stats::default()),
     });
 
     let weak = Arc::downgrade(&shared);
@@ -1244,6 +1247,9 @@ impl Shared {
         // Job calls name their job in the arguments; keep them to read it.
         let bare = self.bare_name(b.name(), tool);
         let job_args = matches!(bare, "job_status" | "cancel_job").then(|| arguments.clone());
+        // A Libellus or Relatum write: its seals go to the hub afterwards.
+        let feed_for = (seals::fed(b.name(), bare) && self.feed_on())
+            .then(|| seals::agent_of(&arguments, &self.cfg.main_agent));
         let reply = {
             let res = catch_unwind(AssertUnwindSafe(|| {
                 b.call_tool(tool, arguments, meta, token)
@@ -1261,6 +1267,9 @@ impl Shared {
                 Ok(mut v) => {
                     if !token.is_cancelled() {
                         self.after_reply(i, bare, name, job_args.as_ref(), &v);
+                    }
+                    if let (Some(agent), false) = (feed_for, result_failed(&v)) {
+                        self.feed_seals(name, agent, &v);
                     }
                     if result_failed(&v) {
                         self.add_init_hint(b.name(), name, &mut v);
@@ -1292,6 +1301,97 @@ impl Shared {
             self.count(b.name(), name, reply_failed(&reply));
         }
         reply
+    }
+
+    // ---- the registry feed (Sigillum wiring) ----
+
+    /// The feed runs when a hub is configured and its `seals` group (or
+    /// `seal_put`) is not switched off.
+    fn feed_on(&self) -> bool {
+        self.index_of(seals::HUB).is_some()
+            && !self
+                .cfg
+                .disabled_in(seals::HUB)
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case("seals") || d.eq_ignore_ascii_case(seals::SEAL_PUT))
+    }
+
+    /// Note a feed problem: counted for `harness_status`, logged once per
+    /// distinct text.
+    fn feed_failed(&self, tool: &str, why: String) {
+        let line = format!("{tool}: seals not recorded in the hub: {why}");
+        {
+            let mut st = lock(&self.seal_stats);
+            st.failed += 1;
+            st.last_error = Some(line.clone());
+        }
+        if lock(&self.state).logged.insert(line.clone()) {
+            log(&line);
+        }
+    }
+
+    /// After a successful write of `tool` (exposed name) for `agent`: send
+    /// every `{ref, stamp}` in its reply to the hub's `seal_put`, on a
+    /// thread of its own. The reply itself is already made and is never
+    /// changed.
+    fn feed_seals(self: &Arc<Self>, tool: &str, agent: String, reply: &Value) {
+        if self.closing.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(items) = jobs::payload(reply).map(|p| seals::items(&p)) else {
+            return;
+        };
+        let Some(h) = self.index_of(seals::HUB).filter(|_| !items.is_empty()) else {
+            return;
+        };
+        // A hub that listed its tools without seal_put is older than 1.5.0.
+        let missing = {
+            let st = lock(&self.state);
+            let slot = &st.slots[h];
+            slot.settled
+                && slot.error.is_none()
+                && !slot
+                    .tools
+                    .iter()
+                    .any(|t| t.get("name").and_then(Value::as_str) == Some(seals::SEAL_PUT))
+        };
+        if missing {
+            return self.feed_failed(
+                tool,
+                "the hub has no seal_put; upgrade CoordinationHub to 1.5.0 or later".into(),
+            );
+        }
+        let n = items.len() as u64;
+        let args = Value::obj(vec![
+            ("agent_id", Value::str(agent)),
+            ("items", Value::Array(items)),
+        ]);
+        let s = self.clone();
+        let tool = tool.to_string();
+        self.spawn_tracked("seal-feed", None, move || {
+            let hub = s.backends()[h].clone();
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                hub.call_tool(seals::SEAL_PUT, args, None, &CancelToken::new())
+            }));
+            match res {
+                Ok(Ok(v)) if !result_failed(&v) => {
+                    let mut st = lock(&s.seal_stats);
+                    st.fed += 1;
+                    st.sealed += n;
+                }
+                Ok(Ok(v)) => {
+                    let why = first_text(&v);
+                    let why = if why.trim().is_empty() {
+                        "the hub answered isError with no text".to_string()
+                    } else {
+                        why
+                    };
+                    s.feed_failed(&tool, why)
+                }
+                Ok(Err(e)) => s.feed_failed(&tool, e.to_string()),
+                Err(p) => s.feed_failed(&tool, format!("panicked: {}", panic_text(p.as_ref()))),
+            }
+        });
     }
 
     /// A backend's own tool name without its `strip_prefix`.
@@ -1851,6 +1951,7 @@ impl Shared {
                 ]),
             ),
             ("calls_this_session", self.usage_json()),
+            ("seal_feed", lock(&self.seal_stats).to_value()),
             ("ownership", Value::Array(ownership)),
             ("native_tools", Value::int(self.native_defs.len() as i64)),
         ])

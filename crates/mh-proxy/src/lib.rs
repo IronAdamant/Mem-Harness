@@ -19,6 +19,7 @@
 mod assist;
 mod catalog;
 mod jobs;
+mod seals;
 mod server;
 mod text;
 

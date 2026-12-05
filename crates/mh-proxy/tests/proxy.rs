@@ -41,6 +41,8 @@ struct Fake {
     shut_after_start: AtomicBool,
     /// When set, a waiting `job_status` answers with this status.
     job_end: Mutex<Option<String>>,
+    /// Fixed answers: (tool, text, isError).
+    canned: Mutex<Vec<(String, String, bool)>>,
 }
 
 fn tool(name: &str) -> Value {
@@ -134,6 +136,25 @@ impl Backend for Fake {
                 ])]),
             )]))
         };
+        let canned = self
+            .canned
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(t, _, _)| t == tool)
+            .cloned();
+        if let Some((_, t, err)) = canned {
+            return Ok(Value::obj(vec![
+                (
+                    "content",
+                    Value::Array(vec![Value::obj(vec![
+                        ("type", Value::str("text")),
+                        ("text", Value::str(t)),
+                    ])]),
+                ),
+                ("isError", Value::Bool(err)),
+            ]));
+        }
         match tool {
             "block" => loop {
                 if cancel.is_cancelled() {
@@ -2134,4 +2155,217 @@ fn a_store_tool_failing_without_its_store_names_harness_init() {
     assert!(!all.contains("harness_init"), "{all}");
     h.finish();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------- the registry feed (Sigillum wiring) ----------
+
+const SEAL_CONFIG: &str = r#"{
+  "version": 1,
+  "backends": [
+    { "name": "libellus", "command": "libellus-mcp", "strip_prefix": "libellus_" },
+    { "name": "relatum", "command": "relatum-mcp", "strip_prefix": "relatum_" },
+    { "name": "hub", "command": "coordinationhub" }
+  ]
+}"#;
+
+fn seal_calls(hub: &Fake) -> Vec<Value> {
+    hub.calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(t, _, _)| t == "seal_put")
+        .map(|(_, a, _)| a.clone())
+        .collect()
+}
+
+fn seal_feed(h: &Harness, id: i64) -> Value {
+    let v = call(h, id, "harness_status", "{}");
+    parse(&text_of(&v))
+        .unwrap()
+        .get("seal_feed")
+        .unwrap()
+        .clone()
+}
+
+/// A Libellus or Relatum write that succeeds has every {ref, stamp} in
+/// its reply sealed in the hub for the calling agent; the reply reaches
+/// the agent unchanged; reads and failed writes feed nothing.
+#[test]
+fn writes_feed_their_seals_to_the_hub() {
+    let c = Config::from_json(SEAL_CONFIG, "t").unwrap();
+    let l = Arc::new(Fake::new(
+        "libellus",
+        &["libellus_note", "libellus_resolve", "libellus_get"],
+    ));
+    let note_reply = r#"{"id":"q1","ref":"libellus:explore-1/q1","stamp":"sha256-c1:aa"}"#;
+    l.canned.lock().unwrap().extend([
+        ("libellus_note".to_string(), note_reply.to_string(), false),
+        (
+            "libellus_resolve".to_string(),
+            r#"{"resolved":[{"ref":"libellus:main/a","stamp":"sha256-c1:b1"},{"ref":"libellus:main/b","stamp":"sha256-c1:b2"}]}"#.to_string(),
+            false,
+        ),
+        (
+            "libellus_get".to_string(),
+            r#"{"ref":"libellus:main/a","stamp":"sha256-c1:b1"}"#.to_string(),
+            false,
+        ),
+    ]);
+    let r = Arc::new(Fake::new("relatum", &["relatum_new", "relatum_edit"]));
+    r.canned.lock().unwrap().extend([
+        (
+            "relatum_new".to_string(),
+            r#"{"id":"net/x","written":[{"ref":"relatum:net/x","stamp":"sha256-c1:cc"}]}"#
+                .to_string(),
+            false,
+        ),
+        (
+            "relatum_edit".to_string(),
+            r#"{"ref":"relatum:net/x","stamp":"sha256-c1:dd","error":"conflict"}"#.to_string(),
+            true,
+        ),
+    ]);
+    let hub = Arc::new(Fake::new("hub", &["seal_put", "who"]));
+    let h = start_opts(
+        c,
+        vec![],
+        vec![l.clone(), r.clone(), hub.clone()],
+        no_timer(),
+    );
+    h.init();
+    h.tool_names(1);
+    let v = call(
+        &h,
+        2,
+        "libellus_note",
+        r#"{"agent":"explore-1","text":"x"}"#,
+    );
+    assert_eq!(text_of(&v), note_reply, "the reply is unchanged");
+    hub.wait_until("the note's seal", || seal_calls(&hub).len() == 1);
+    assert_eq!(
+        seal_calls(&hub)[0].to_json(),
+        r#"{"agent_id":"explore-1","items":[{"ref":"libellus:explore-1/q1","stamp":"sha256-c1:aa"}]}"#
+    );
+    call(&h, 3, "libellus_resolve", r#"{"ids":["a","b"]}"#);
+    hub.wait_until("the resolve rows", || seal_calls(&hub).len() == 2);
+    let second = seal_calls(&hub)[1].to_json();
+    assert!(
+        second.starts_with(r#"{"agent_id":"main","items":[{"ref":"libellus:main/a""#),
+        "{second}"
+    );
+    assert!(second.contains("libellus:main/b"));
+    call(
+        &h,
+        4,
+        "relatum_new",
+        r#"{"author":"builder-7","id":"net/x"}"#,
+    );
+    hub.wait_until("relatum's written[]", || seal_calls(&hub).len() == 3);
+    assert_eq!(
+        seal_calls(&hub)[2].to_json(),
+        r#"{"agent_id":"builder-7","items":[{"ref":"relatum:net/x","stamp":"sha256-c1:cc"}]}"#
+    );
+    // A read and a failed write feed nothing.
+    call(&h, 5, "libellus_get", r#"{"id":"a"}"#);
+    let v = call(&h, 6, "relatum_edit", r#"{"id":"net/x"}"#);
+    assert!(is_error(&v));
+    let st = seal_feed(&h, 7);
+    assert_eq!(st.get("fed").and_then(Value::as_i64), Some(3));
+    assert_eq!(st.get("sealed").and_then(Value::as_i64), Some(4));
+    assert_eq!(st.get("failed").and_then(Value::as_i64), Some(0));
+    assert_eq!(seal_calls(&hub).len(), 3);
+    h.finish();
+}
+
+/// The hub refusing a seal (or being too old to take one) never touches
+/// the write's reply; it is counted in harness_status's seal_feed.
+#[test]
+fn a_refused_seal_is_reported_in_status_not_in_the_reply() {
+    let c = Config::from_json(SEAL_CONFIG, "t").unwrap();
+    let l = Arc::new(Fake::new("libellus", &["libellus_note"]));
+    let note_reply = r#"{"ref":"libellus:main/q1","stamp":"sha256-c1:aa"}"#;
+    l.canned
+        .lock()
+        .unwrap()
+        .push(("libellus_note".into(), note_reply.into(), false));
+    let r = Arc::new(Fake::new("relatum", &["relatum_new"]));
+    let hub = Arc::new(Fake::new("hub", &["seal_put"]));
+    hub.canned.lock().unwrap().push((
+        "seal_put".into(),
+        "seal_put: libellus:main/q1 is owned by \"lead\"".into(),
+        true,
+    ));
+    let h = start_opts(c, vec![], vec![l, r, hub.clone()], no_timer());
+    h.init();
+    h.tool_names(1);
+    let v = call(&h, 2, "libellus_note", r#"{"text":"x"}"#);
+    assert!(!is_error(&v));
+    assert_eq!(text_of(&v), note_reply);
+    let id = std::cell::Cell::new(3);
+    wait_for("the failure counted", || {
+        id.set(id.get() + 1);
+        seal_feed(&h, id.get())
+            .get("failed")
+            .and_then(Value::as_i64)
+            == Some(1)
+    });
+    let st = seal_feed(&h, 100);
+    let last = st.get("last_error").and_then(Value::as_str).unwrap();
+    assert!(
+        last.starts_with("libellus_note: seals not recorded in the hub: "),
+        "{last}"
+    );
+    assert!(last.contains("owned by"), "{last}");
+    h.finish();
+
+    // A hub without seal_put (before 1.5.0) is not called; the status says why.
+    let c = Config::from_json(SEAL_CONFIG, "t").unwrap();
+    let l = Arc::new(Fake::new("libellus", &["libellus_note"]));
+    l.canned
+        .lock()
+        .unwrap()
+        .push(("libellus_note".into(), note_reply.into(), false));
+    let r = Arc::new(Fake::new("relatum", &["relatum_new"]));
+    let old = Arc::new(Fake::new("hub", &["who"]));
+    let h = start_opts(c, vec![], vec![l, r, old.clone()], no_timer());
+    h.init();
+    h.tool_names(1);
+    let v = call(&h, 2, "libellus_note", r#"{"text":"x"}"#);
+    assert_eq!(text_of(&v), note_reply);
+    let st = seal_feed(&h, 3);
+    assert_eq!(st.get("failed").and_then(Value::as_i64), Some(1));
+    assert!(st
+        .get("last_error")
+        .and_then(Value::as_str)
+        .unwrap()
+        .contains("upgrade CoordinationHub to 1.5.0"));
+    assert!(seal_calls(&old).is_empty());
+    h.finish();
+}
+
+/// With the hub's seals group switched off, nothing is fed.
+#[test]
+fn seals_switched_off_feed_nothing() {
+    let json = SEAL_CONFIG.replace(
+        r#"{ "name": "hub", "command": "coordinationhub" }"#,
+        r#"{ "name": "hub", "command": "coordinationhub", "disable_env": "COORDINATIONHUB_DISABLE", "disable": [{"what": "seals", "why": "off"}] }"#,
+    );
+    let c = Config::from_json(&json, "t").unwrap();
+    let l = Arc::new(Fake::new("libellus", &["libellus_note"]));
+    l.canned.lock().unwrap().push((
+        "libellus_note".into(),
+        r#"{"ref":"libellus:main/q1","stamp":"sha256-c1:aa"}"#.into(),
+        false,
+    ));
+    let r = Arc::new(Fake::new("relatum", &["relatum_new"]));
+    let hub = Arc::new(Fake::new("hub", &["seal_put"]));
+    let h = start_opts(c, vec![], vec![l, r, hub.clone()], no_timer());
+    h.init();
+    h.tool_names(1);
+    call(&h, 2, "libellus_note", r#"{"text":"x"}"#);
+    let st = seal_feed(&h, 3);
+    assert_eq!(st.get("fed").and_then(Value::as_i64), Some(0));
+    assert_eq!(st.get("failed").and_then(Value::as_i64), Some(0));
+    h.finish();
+    assert!(seal_calls(&hub).is_empty());
 }

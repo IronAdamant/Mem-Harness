@@ -453,17 +453,22 @@ fn run_section(
         };
         return rules_lines(Some(mh_adapters::relatum::active_rules(&store)));
     }
-    let args: Vec<String> = spec
+    let mut args: Vec<String> = spec
         .args
         .iter()
         .map(|a| a.replace("{agent}", agent))
         .collect();
+    if spec.parse == "hub-plan" {
+        // The hub takes its store as a flag: read the one its server writes.
+        args.extend(crate::hub::store_flag(cfg, &spec.command, project));
+    }
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let res = run(&spec.command, &args, project, timeout);
     match spec.parse.as_str() {
         "libellus" => libellus_lines(&label(spec), res),
         "adsertio-claims" => claims_lines(&label(spec), res),
         "chisel-issues" => text_section_lines(&label(spec), CHISEL_HEADING, res),
+        "hub-plan" => crate::hub::plan_lines(&label(spec), res, agent != cfg.main_agent),
         "text" => text_section_lines(&spec.name, &spec.heading, res),
         other => Some(vec![format!("- {}: unknown parse {other:?}", spec.name)]),
     }
@@ -476,6 +481,7 @@ fn setup_section(
     cfg: &Config,
     project: &Path,
     ready: Option<&[crate::ready::Readiness]>,
+    more: &[String],
 ) -> Option<Section> {
     let mut absent = Vec::new();
     let mut lines = vec!["## Setup".to_string()];
@@ -501,6 +507,7 @@ fn setup_section(
         ));
     }
     lines.extend(refused);
+    lines.extend(more.iter().cloned());
     lines.extend(crate::start::place_lines(cfg));
     lines.extend(crate::protect::lines(cfg));
     if lines.len() == 1 {
@@ -530,7 +537,13 @@ pub struct Extras<'a> {
     /// Lines under `## Since last session`: jobs that ended while nobody
     /// asked, last session's calls.
     pub news: Vec<String>,
+    /// Work run beside the sections whose problems go under `## Setup`
+    /// (session start registers `main` with the hub).
+    pub setup: Option<&'a SetupFn<'a>>,
 }
+
+/// Work run beside the sections; returns lines for the Setup section.
+pub type SetupFn<'a> = dyn Fn() -> Vec<String> + Sync + 'a;
 
 const NEWS_HEADING: &str = "## Since last session";
 
@@ -544,8 +557,10 @@ pub fn compose_brief_extras(
 ) -> String {
     let timeout = Duration::from_secs(cfg.brief.command_timeout_s.max(1));
     let mut ready = None;
+    let mut more = Vec::new();
     let built: Vec<Option<Section>> = std::thread::scope(|s| {
         let check = extras.ready.map(|f| s.spawn(f));
+        let setup = extras.setup.map(|f| s.spawn(f));
         let handles: Vec<_> = cfg
             .brief_sections
             .iter()
@@ -566,10 +581,11 @@ pub fn compose_brief_extras(
             })
             .collect();
         ready = check.and_then(|h| h.join().ok());
+        more = setup.and_then(|h| h.join().ok()).unwrap_or_default();
         out
     });
     let mut sections: Vec<Section> = Vec::new();
-    sections.extend(setup_section(cfg, project, ready.as_deref()));
+    sections.extend(setup_section(cfg, project, ready.as_deref(), &more));
     if !extras.news.is_empty() {
         let mut lines = vec![NEWS_HEADING.to_string()];
         lines.extend(extras.news.iter().cloned());
@@ -587,7 +603,7 @@ pub fn compose_brief(cfg: &Config, project: &Path, agent: &str) -> String {
     let f = || saved.clone().unwrap_or_default();
     let extras = Extras {
         ready: saved.as_ref().map(|_| &f as &ReadyFn),
-        news: Vec::new(),
+        ..Extras::default()
     };
     compose_brief_extras(cfg, project, agent, &run_command, &extras)
 }

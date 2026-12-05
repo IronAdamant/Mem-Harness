@@ -14,8 +14,8 @@ mem-harness: one MCP server and one set of hooks for the suite tools
 Usage:
   mem-harness mcp                       serve MCP on stdio (what Claude Code starts)
   mem-harness hook <event>              run a Claude Code hook; event: session-start | prompt-submit |
-                                        subagent-start | pre-compact | post-compact | stop |
-                                        subagent-stop
+                                        pre-tool | post-tool | subagent-start | pre-compact |
+                                        post-compact | stop | subagent-stop
   mem-harness brief [--agent NAME]      print the merged compaction brief
   mem-harness init                      create the Relatum, Libellus and Adsertio stores here if missing
   mem-harness ownership                 print who owns each feature and what is hidden where
@@ -197,21 +197,7 @@ fn cmd_init() -> Result<(), String> {
 /// recorded, and the store folder names are kept out of git. Problems
 /// here are reported, never fatal.
 fn prepare(root: &Path, cfg: &Config) {
-    // Every command: the store variables and MEM_HARNESS=1; a tool's own
-    // CLI also its MEM_HARNESS_TOOL_PREFIX (contract C3).
-    let mut common = cfg.storage_env(root);
-    common.push(("MEM_HARNESS".to_string(), "1".to_string()));
-    mh_hooks::set_child_env(common);
-    mh_hooks::set_program_env(
-        cfg.backends
-            .iter()
-            .filter_map(|b| {
-                let cli = b.ready.as_ref()?.command.first()?;
-                let stem = Path::new(cli).file_stem()?.to_string_lossy().to_lowercase();
-                Some((stem, cfg.harness_env(&b.name)))
-            })
-            .collect(),
-    );
+    child_env(root, cfg);
     let mut kinds: Vec<mh_core::storage::Kind> = Vec::new();
     for st in cfg.backends.iter().filter_map(|b| b.storage.as_ref()) {
         if !kinds.contains(&st.kind) {
@@ -226,6 +212,25 @@ fn prepare(root: &Path, cfg: &Config) {
     if let Err(e) = mh_core::storage::ensure_git_exclude(root, &cfg.git_exclude) {
         eprintln!("mem-harness: {e}");
     }
+}
+
+/// The environment of every command the harness runs: the store variables
+/// and MEM_HARNESS=1; a tool's own CLI also its MEM_HARNESS_TOOL_PREFIX
+/// (contract C3). No file work.
+fn child_env(root: &Path, cfg: &Config) {
+    let mut common = cfg.storage_env(root);
+    common.push(("MEM_HARNESS".to_string(), "1".to_string()));
+    mh_hooks::set_child_env(common);
+    mh_hooks::set_program_env(
+        cfg.backends
+            .iter()
+            .filter_map(|b| {
+                let cli = b.ready.as_ref()?.command.first()?;
+                let stem = Path::new(cli).file_stem()?.to_string_lossy().to_lowercase();
+                Some((stem, cfg.harness_env(&b.name)))
+            })
+            .collect(),
+    );
 }
 
 fn cmd_mcp() -> Result<(), String> {
@@ -257,8 +262,12 @@ fn cmd_hook(rest: &[String]) -> ExitCode {
         load().and_then(|(root, cfg)| {
             // PostToolUse runs after every tool call and starts no command:
             // it skips the environment and the project's bookkeeping.
-            if event != "post-tool" {
-                prepare(&root, &cfg);
+            // PreToolUse (the write gate) runs before every edit and starts
+            // one command: it gets the environment, no file work.
+            match event.as_str() {
+                "post-tool" => {}
+                "pre-tool" => child_env(&root, &cfg),
+                _ => prepare(&root, &cfg),
             }
             mh_hooks::run_hook(&cfg, &root, event, &stdin)
         })
@@ -634,6 +643,7 @@ const HOOKS: &[(&str, Option<&str>, &str)] = &[
         "session-start",
     ),
     ("UserPromptSubmit", None, "prompt-submit"),
+    ("PreToolUse", Some(mh_hooks::hub::GATE_MATCHER), "pre-tool"),
     ("PostToolUse", None, "post-tool"),
     ("SubagentStart", None, "subagent-start"),
     ("PreCompact", None, "pre-compact"),
@@ -751,6 +761,12 @@ mod tests {
             assert!(events.contains(&e), "{e} is not wired by install");
         }
         assert!(HOOKS.iter().any(|(k, _, _)| *k == "PostToolUse"));
+        // The write gate fires only for the edit tools.
+        assert!(HOOKS.contains(&(
+            "PreToolUse",
+            Some("Write|Edit|MultiEdit|NotebookEdit"),
+            "pre-tool"
+        )));
     }
 
     #[test]

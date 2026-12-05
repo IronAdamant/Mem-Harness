@@ -52,7 +52,7 @@ fn subagent_from(stdin: &str) -> Result<String, String> {
 }
 
 /// The events `mem-harness hook` handles.
-pub const EVENTS: &str = "session-start, prompt-submit, post-tool, subagent-start, pre-compact, post-compact, stop or subagent-stop";
+pub const EVENTS: &str = "session-start, prompt-submit, pre-tool, post-tool, subagent-start, pre-compact, post-compact, stop or subagent-stop";
 
 /// The baseline snapshot for the stop check (see [`crate::snapshot`]),
 /// when the stop check is on and would run (a store exists).
@@ -278,9 +278,17 @@ fn session_start(cfg: &Config, project: &Path, stdin: &str, deps: &Deps) -> Stri
             news.extend(crate::start::usage_line(&s));
         }
     }
+    // `main` registers with the hub as a root agent (it may set the plan),
+    // beside the brief's sections so the start is no slower.
+    let register = || {
+        crate::hub::register_main(cfg, project, deps.run)
+            .into_iter()
+            .collect()
+    };
     let extras = Extras {
         ready: Some(&check),
         news,
+        setup: Some(&register),
     };
     compose_brief_extras(cfg, project, &cfg.main_agent, deps.run, &extras)
 }
@@ -324,6 +332,8 @@ pub fn run_hook_with(
                 ))
             }
         }
+        // PreToolUse of the edit tools: CoordinationHub's write gate.
+        "pre-tool" => Ok(crate::hub::gate(cfg, project, stdin, &deps.state, deps.run)),
         "post-tool" => Ok(post_tool(cfg, stdin, deps)),
         "subagent-start" => {
             let name = subagent_from(stdin)?;
@@ -335,7 +345,7 @@ pub fn run_hook_with(
             let f = || saved.clone().unwrap_or_default();
             let extras = Extras {
                 ready: saved.as_ref().map(|_| &f as &crate::brief::ReadyFn),
-                news: Vec::new(),
+                ..Extras::default()
             };
             let v = mh_json::parse(stdin.trim()).unwrap_or(Value::Null);
             let kind = v
@@ -1006,5 +1016,135 @@ mod tests {
         let other = r#"{"session_id":"s2","prompt":"x"}"#;
         assert_eq!(run_hook(&cfg, &dir, "prompt-submit", other).unwrap(), "{}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A fake `coordinationhub`: `register` and `plan` answer from the
+    /// test; `gate` denies paths under `src/old/`.
+    fn hub_cmd(p: &str, a: &[&str], _: &Path, _: Duration) -> Result<crate::CmdOut, String> {
+        let ok = |s: &str| {
+            Ok(crate::CmdOut {
+                code: Some(0),
+                stdout: s.into(),
+                stderr: String::new(),
+            })
+        };
+        if p != "coordinationhub" {
+            return Err(format!("{p} not found on PATH"));
+        }
+        match a.first().copied() {
+            Some("register") => ok(r#"{"registered":false,"reason":"max_agents_reached"}"#),
+            Some("plan") => ok(
+                r#"{"objective":"ship 2.0","next_step":null,"superseded":[{"slug":"old","paths":["src/old"],"replaced_by":"file:src/new","reason":"rewritten"}],"plan_stamp":"sha256-c1:ab"}"#,
+            ),
+            Some("gate") if a.last().is_some_and(|p| p.contains("/src/old/")) => {
+                Ok(crate::CmdOut {
+                    code: Some(1),
+                    stdout: r#"{"allow":false,"reason":"src/old/a.rs: paused: do not resume; replaced by file:src/new (rewritten)","superseded":"old"}"#.into(),
+                    stderr: String::new(),
+                })
+            }
+            Some("gate") => ok(r#"{"allow":true}"#),
+            _ => Err("unexpected".into()),
+        }
+    }
+
+    fn hub_hook(cfg: &Config, dir: &Path, event: &str, stdin: &str) -> String {
+        let ready = |_: &Config, _: &Path| Vec::new();
+        let deps = Deps {
+            run: &hub_cmd,
+            ready: &ready,
+            harness: Some(dir.join("_harness")),
+            state: dir.join("_state"),
+            feed: &no_feed,
+            now: 1_000_000,
+        };
+        run_hook_with(cfg, dir, event, stdin, &deps).unwrap()
+    }
+
+    fn hub_cfg() -> Config {
+        let mut cfg = Config::builtin();
+        cfg.brief.command_timeout_s = 1;
+        cfg.brief_sections.retain(|s| s.parse == "hub-plan");
+        // The test has no hub store folder; the section runs anyway.
+        cfg.brief_sections[0].only_if_store.clear();
+        cfg
+    }
+
+    /// PreToolUse: an edit under a superseded area is denied with the hub's
+    /// reason; one elsewhere is allowed; other tools are not asked about.
+    #[test]
+    fn pre_tool_passes_the_hubs_deny_through() {
+        let (_, dir) = cfg_project();
+        let cfg = hub_cfg();
+        let deny = hub_hook(
+            &cfg,
+            &dir,
+            "pre-tool",
+            r#"{"session_id":"s","agent_id":"agent-1234abcd","agent_type":"builder","tool_name":"Edit","tool_input":{"file_path":"/p/src/old/a.rs"}}"#,
+        );
+        let v = parse(&deny);
+        let o = v.get("hookSpecificOutput").unwrap();
+        assert_eq!(
+            o.get("hookEventName").and_then(Value::as_str),
+            Some("PreToolUse")
+        );
+        assert_eq!(
+            o.get("permissionDecision").and_then(Value::as_str),
+            Some("deny")
+        );
+        assert!(o
+            .get("permissionDecisionReason")
+            .and_then(Value::as_str)
+            .unwrap()
+            .contains("paused: do not resume"));
+        let allow = r#"{"session_id":"s","tool_name":"Write","tool_input":{"file_path":"/p/src/new/a.rs"}}"#;
+        assert_eq!(hub_hook(&cfg, &dir, "pre-tool", allow), "{}");
+        assert_eq!(
+            hub_hook(&cfg, &dir, "pre-tool", r#"{"tool_name":"Read"}"#),
+            "{}"
+        );
+    }
+
+    /// Session start registers main as the root agent and says so when the
+    /// hub refuses; the plan section is in the brief, and only a
+    /// sub-agent's brief carries the pre-flight line.
+    #[test]
+    fn session_start_registers_main_and_briefs_carry_the_plan() {
+        let (_, dir) = cfg_project();
+        let cfg = hub_cfg();
+        let start = hub_hook(
+            &cfg,
+            &dir,
+            "session-start",
+            r#"{"session_id":"s","source":"startup"}"#,
+        );
+        let text = parse(&start)
+            .get("hookSpecificOutput")
+            .unwrap()
+            .get("additionalContext")
+            .and_then(Value::as_str)
+            .unwrap()
+            .to_string();
+        assert!(text.contains("## Setup"), "{text}");
+        assert!(
+            text.contains("- hub: main is not registered as the root agent, so it cannot set the plan: the hub refused (max_agents_reached)"),
+            "{text}"
+        );
+        assert!(text.contains("## Plan (CoordinationHub)\n- Objective: ship 2.0\n- Next step: (not set)\n- Superseded old: `src/old`; replaced by file:src/new (rewritten). Paused: do not resume.\n- Plan stamp: sha256-c1:ab"), "{text}");
+        assert!(!text.contains("Before acting"), "{text}");
+        let sub = hub_hook(
+            &cfg,
+            &dir,
+            "subagent-start",
+            r#"{"session_id":"s","agent_id":"agent-1234abcd","agent_type":"builder"}"#,
+        );
+        assert!(
+            sub.contains("- Before acting: restate the objective"),
+            "{sub}"
+        );
+        assert!(
+            !sub.contains("is not registered"),
+            "only session start registers"
+        );
     }
 }

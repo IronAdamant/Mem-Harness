@@ -4,6 +4,7 @@ pub mod brief;
 pub mod context;
 pub mod first_edit;
 pub mod hook;
+pub mod hub;
 pub mod memory;
 pub mod protect;
 pub mod quiet;

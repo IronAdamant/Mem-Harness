@@ -27,7 +27,7 @@ memories that survive compaction.
 | `mh-core` | `Config` (harness.json: backends, ownership table, routes), `identity`, `project` (root, `find_command`) |
 | `mh-backend` | `Backend` trait + `stdio::StdioBackend` (spawns one suite tool's MCP server) |
 | `mh-adapters` | native readers of tool stores; `relatum` notes and the `relatum:` evidence pointer |
-| `mh-hooks` | Claude Code hook handling, the merged compaction brief, `ready` (readiness checks) |
+| `mh-hooks` | Claude Code hook handling, the merged compaction brief, `ready` (readiness checks), `hub` (the write gate, root registration, the plan section) |
 | `mh-proxy` | the MCP server Claude Code talks to; fronts every backend plus native tools; uses `mh-hooks` for readiness and store lookups |
 | `mh-sys` | the only OS calls: `signal_group`, `signal`, `become_subreaper` (Linux), `descendants` |
 | `mem-harness` | the binary: `mcp`, `hook`, `brief`, `init`, `ownership`, `doctor`, `read-only-tools`, `install`, `print-config` |
@@ -250,6 +250,12 @@ pub fn active_rules(store: &Path) -> Result<Vec<Note>, String>; // kind constrai
 // mh-hooks
 pub fn compose_brief(cfg: &Config, project: &Path, agent: &str) -> String;
 pub fn run_hook(cfg: &Config, project: &Path, event: &str, stdin: &str) -> Result<String, String>; // the hook's stdout
+
+// mh-hooks::hub
+pub fn gate(cfg: &Config, project: &Path, stdin: &str, state: &Path, run: &Runner) -> String;   // PreToolUse stdout
+pub fn register_main(cfg: &Config, project: &Path, run: &Runner) -> Option<String>;            // a Setup line on failure
+pub fn plan_lines(label: &str, res: Result<CmdOut, String>, subagent: bool) -> Option<Vec<String>>;
+pub fn store_flag(cfg: &Config, program: &str, root: &Path) -> Vec<String>;                   // ["--storage-dir", dir]
 ```
 
 ## Hooks
@@ -259,7 +265,8 @@ model knows. Each event does what a hook can do (`mh_hooks::memory`):
 
 | Event | `mem-harness hook` | Does |
 |---|---|---|
-| SessionStart (startup, resume, clear, compact) | `session-start` | injects the brief, with a fresh readiness check (saved to `_harness/ready.json`), the jobs that ended and last session's calls; on startup and resume drops the session's sub-agent records |
+| SessionStart (startup, resume, clear, compact) | `session-start` | injects the brief, with a fresh readiness check (saved to `_harness/ready.json`), the jobs that ended and last session's calls; on startup and resume drops the session's sub-agent records; registers `main` with the hub as a root agent, beside the brief |
+| PreToolUse (`Write\|Edit\|MultiEdit\|NotebookEdit`) | `pre-tool` | asks `coordinationhub gate` and passes its deny through (Ownership and integrity below); `{}` for any other tool, with no work |
 | UserPromptSubmit | `prompt-submit` | records the working tree's snapshot as the main agent's baseline; prints the jobs that ended and quiet sub-agents, else `{}`; never fails |
 | PostToolUse | `post-tool` | a sub-agent: its last-seen time; the main agent: jobs that ended, quiet sub-agents; every agent: the context figures, once each, and the first-edit hint, once; `{}` otherwise; no command, no `prepare` |
 | SubagentStart | `subagent-start` | injects the sub-agent's name, its role card and its brief (saved readiness); records the sub-agent's baseline snapshot and its last-seen time |
@@ -500,6 +507,84 @@ children with handle inheritance on, so otherwise every child, and anything
 it leaves running, would hold a copy of Claude Code's pipes, and Claude
 Code would wait for the last of them to exit before seeing the end of a
 hook's output.
+
+## Ownership and integrity (Sigillum wiring, 0.8.0)
+
+The cross-repository contract is Sigillum's `docs/WIRING.md`; this is the
+harness's part. Each tool works alone; the wiring lives only in the
+harness, and only when the config has a backend named `hub`
+(CoordinationHub 1.5.0 or later). The hub is asked through its CLI (the
+program of the hub's `ready` command), with the store the server gets
+(`--storage-dir <data>/<project id>/hub`, `mh_hooks::hub::store_flag`) and
+`--project-root`, so the hook and the server read one store.
+
+**Identity.** One name per agent, as everywhere: `main` (`main_agent`) for
+the main session, `identity::subagent_name(agent_type, agent_id)` for a
+sub-agent (from the hook input's `agent_id` and `agent_type`). The gate asks
+about that name. The proxy cannot tell which agent made an MCP call, so the
+feed takes the call's own `agent`, `agent_id` or `author` argument when it
+is a valid agent name (`identity::valid_agent`), else `main_agent`.
+
+**Root registration.** SessionStart runs `coordinationhub register main
+--json` (no `--parent-id`) on a thread beside the brief's sections (7 ms).
+A root agent is one the hub registered with no parent, and only a root
+agent may call `plan_set` and `plan_supersede`. A second start finds `main`
+active under another process and gets `collision`, which leaves the first
+registration in place: done. Any other refusal or failure is one line under
+`## Setup`; a hub CLI that is not found says nothing more (readiness already
+names it).
+
+**The write gate** (`mh_hooks::hub::gate`, `mem-harness hook pre-tool`).
+For `Write`, `Edit`, `MultiEdit` and `NotebookEdit` it takes
+`tool_input.file_path` or `notebook_path` and runs `coordinationhub gate
+--agent-id <agent> --json --project-root <root> --storage-dir <dir> --
+<path>`: one process start per edit (the hook skips the project's
+bookkeeping and only sets the commands' environment), at most 5 s
+(`command_timeout_s` if lower). Exit 1 with `{"allow": false, "reason"}`
+becomes
+`{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":<reason>}}`.
+Exit 0 prints `{}`; the gate never answers `allow`, which would skip
+Claude Code's own permission check. A hub that cannot answer (not found, a
+1.4 hub's `invalid choice: 'gate'`, exit 2 for a store it cannot read, a
+timeout, output that is not its answer) must never block the user's edits:
+the write is allowed and the session hears why once, as `systemMessage`
+(and a stderr line), marked by `.hub-gate-warned` in the session's state
+folder. Any other tool prints `{}` before any work. The hub denies a path
+under a superseded plan area (`plan_supersede`) and a file another agent
+has locked; `main` is gated like everyone else (it lifts an area with
+`plan_supersede lift: true`).
+
+**The registry feed** (`mh_proxy::seals`). After a successful
+(`isError` not true) `libellus_note`, `libellus_resolve`,
+`libellus_promote`, `relatum_new`, `relatum_edit`, `relatum_supersede` or
+`relatum_append`, the proxy walks the reply's payload (as for jobs:
+`structuredContent`, else the first JSON text item) and collects every
+object with a string `ref` and a string `stamp`, at any depth, in order, a
+ref once. It sends them in one `seal_put {agent_id, items:[{ref, stamp}]}`
+to the hub backend, on a thread of its own after the reply is made: the
+reply is never changed, delayed or failed. Nothing is fed when the hub's
+`seals` group or `seal_put` is switched off. A hub that listed its tools
+without `seal_put` (before 1.5.0) is not called. Every refusal (another
+agent's seal, a bad stamp), call failure or old hub is counted in
+`harness_status` under `seal_feed` (`fed`, `sealed`, `failed`,
+`last_error`) and logged once per distinct text on the server's stderr.
+
+**The plan in the brief.** The built-in `brief_sections` entry `hub_plan`
+(`parse: hub-plan`, `coordinationhub plan --json` plus the store flag,
+`only_if_store: hub`) gives `## Plan (CoordinationHub)`: objective, next
+step, each superseded area with its paths, what replaced it and why, and
+the plan stamp; nothing when the plan has no objective, next step or
+superseded area, or the hub is older than `plan`. Its text goes through
+`brief::neutralise`. A sub-agent's brief (any agent but `main_agent`) adds
+the pre-flight line: restate the objective and the areas not to touch, and
+stop and re-read when `hub_plan_get`'s `plan_stamp` differs from the one in
+the brief. A user config written before 0.8.0 lacks the entry; add it from
+`print-config`.
+
+Not built: the hand-back check accepting a `done` seal, and an "Open work"
+line from `seal_ls` in `harness_brief`. The hub has no CLI for seals (only
+MCP), and the hooks never hold an MCP connection, so the Stop hook cannot
+ask; `harness_brief` is a native tool of the binary with no backend access.
 
 ## Claims about rules
 

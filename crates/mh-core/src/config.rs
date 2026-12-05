@@ -179,7 +179,8 @@ pub struct StoreSpec {
 /// One section of the brief. `parse` picks the reader for the command's
 /// output: `text` (stdout lines under `heading`), or one of the built-in
 /// readers `libellus`, `relatum-rules` (no command; read natively),
-/// `adsertio-claims` and `chisel-issues`.
+/// `adsertio-claims`, `chisel-issues` and `hub-plan` (`coordinationhub
+/// plan --json`, given the hub's store flag).
 #[derive(Clone, Debug)]
 pub struct SectionSpec {
     pub name: String,
@@ -207,6 +208,7 @@ pub const SECTION_PARSERS: &[&str] = &[
     "relatum-rules",
     "adsertio-claims",
     "chisel-issues",
+    "hub-plan",
 ];
 
 #[derive(Clone, Debug)]
@@ -2016,11 +2018,27 @@ mod review_tests {
         let names: Vec<&str> = c.brief_sections.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(
             names,
-            ["libellus_brief", "relatum_ls", "adsertio_view", "issues"]
+            [
+                "libellus_brief",
+                "relatum_ls",
+                "adsertio_view",
+                "issues",
+                "hub_plan"
+            ]
         );
+        let plan = &c.brief_sections[4];
+        assert_eq!(plan.parse, "hub-plan");
+        assert_eq!(plan.only_if_store, "hub");
+        assert_eq!(plan.tool, "hub_plan_get");
         assert_eq!(c.stores.len(), 3);
         let clis: Vec<String> = c.cli_commands().into_iter().map(|(c, _)| c).collect();
-        for want in ["libellus", "adsertio", "chisel", "relatum"] {
+        for want in [
+            "libellus",
+            "adsertio",
+            "chisel",
+            "relatum",
+            "coordinationhub",
+        ] {
             assert!(clis.iter().any(|c| c == want), "{want}: {clis:?}");
         }
         let e = with(|v| {
