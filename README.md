@@ -1,8 +1,8 @@
 # Mem-Harness
 
-One MCP server and one set of Claude Code hooks in front of ten std-only Rust
-tools: Probatio, CoordinationHub, Wikifier, Stele-context, Adsertio, Libellus,
-Chisel, Trammel, Relatum and Sigillum. Each shared feature has one owner, so there are
+One MCP server and one set of Claude Code hooks in front of eleven std-only
+Rust tools: Probatio, CoordinationHub, Wikifier, Stele-context, Adsertio,
+Libellus, Chisel, Trammel, Relatum, Sigillum and Vigil. Each shared feature has one owner, so there are
 no duplicate tools. Rules, claims, notes and the task board come back as one
 brief at session start, after compaction, and for every sub-agent.
 Claude Code still runs the loop, the tools and compaction; the harness sits
@@ -13,7 +13,7 @@ Measured against nine of the tools wired up separately (before Sigillum): [bench
 
 ## Install
 
-The ten tools must be on `PATH` or in `~/.cargo/bin` (a missing one shows as
+The eleven tools must be on `PATH` or in `~/.cargo/bin` (a missing one shows as
 not ready, and the rest work). Adsertio must be 1.5.0 or later (Relatum
 evidence).
 
@@ -208,7 +208,8 @@ still works alone, and nothing here runs outside the harness.
 If your own `~/.mem-harness/harness.json` predates 0.8.0, add the
 `hub_plan` entry from `mem-harness print-config` to its `brief_sections`;
 if it predates 0.9.0, also the `hub_open_work` entry there, and the
-`sigillum` entry under `backends` and its route under `routes`.
+`sigillum` entry under `backends` and its route under `routes`; for Vigil,
+the `vigil` entry under `backends` and its route.
 
 ## Stamps (Sigillum)
 
@@ -218,6 +219,19 @@ Sigillum 0.3.0 or later is a backend (`sigillum-mcp`, no store): its tools
 delivery unchanged since it was stamped" (`harness_ask` routes it to
 `sigillum_verify`). It owns no feature in the ownership table and has no
 switch variable.
+
+## Stale processes (Vigil)
+
+Vigil 0.1.0 or later is a backend (`vigil-mcp`): `vigil_list`,
+`vigil_stale`, `vigil_show`, `vigil_expect`, `vigil_keep`, `vigil_snooze`,
+`vigil_release` and `vigil_kill` answer "is a background process or wait
+stuck" (`harness_ask` routes it to `vigil_stale`). It
+keeps its own state folder outside any repository, shared by every project
+(`~/.local/state/vigil`), so it has no `storage` setting, and it owns no
+feature: the quiet-agent heartbeat watches agents, Vigil watches the
+processes they start. Its hooks are its own (`vigil hook <event>`, listed
+in Vigil's README) and sit beside the harness's in `settings.json`; the
+harness does not run them.
 
 ## Start in a project
 

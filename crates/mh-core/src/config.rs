@@ -1809,9 +1809,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builtin_is_valid_and_has_ten_backends() {
+    fn builtin_is_valid_and_has_eleven_backends() {
         let c = Config::builtin();
-        assert_eq!(c.backends.len(), 10);
+        assert_eq!(c.backends.len(), 11);
         // Sigillum: stateless, no store, no switch, no owned feature; its
         // tools keep one prefix (sigillum_verify, not sigillum_sigillum_verify).
         let s = c.backend("sigillum").unwrap();
@@ -1827,6 +1827,20 @@ mod tests {
         );
         assert!(!c.ownership.iter().any(|o| o.owner == "sigillum"));
         assert!(c.routes.iter().any(|r| r.tool == "sigillum_verify"));
+        // Vigil: its state folder is its own, outside any repository and
+        // shared across projects, so no storage setting; tools keep one
+        // prefix (vigil_stale); it owns no feature (the quiet-agent
+        // heartbeat watches agents, Vigil watches processes).
+        let v = c.backend("vigil").unwrap();
+        assert!(v.storage.is_none());
+        assert_eq!(v.disable_env, "");
+        assert_eq!(c.exposed_name("vigil", "vigil_stale"), "vigil_stale");
+        assert_eq!(
+            v.ready.as_ref().unwrap().command,
+            ["vigil", "ready", "--json"]
+        );
+        assert!(!c.ownership.iter().any(|o| o.owner == "vigil"));
+        assert!(c.routes.iter().any(|r| r.tool == "vigil_stale"));
     }
 
     #[test]
@@ -2181,7 +2195,7 @@ mod review_tests {
         assert_eq!(c.profile, "full");
         assert!(!c.brief.nudge_on_stop);
         assert_eq!(c.brief.budget_chars, 8000);
-        assert_eq!(c.backends.len(), 10);
+        assert_eq!(c.backends.len(), 11);
         assert!(c.source.contains(" + "), "{}", c.source);
 
         // The user's own file may name commands.
