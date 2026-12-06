@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+**Upgrading:** install Vigil 0.1.0 or later (`cargo install --git https://github.com/IronAdamant/Vigil --locked`) and add its hooks from Vigil's README; without it the backend shows as not installed and the rest works. A `~/.mem-harness/harness.json` of your own needs the `vigil` entry under `backends` and the route whose `tool` is `vigil_stale`, from `mem-harness print-config`.
+
+- **Vigil is a backend.** `vigil-mcp` over stdio, readiness from `vigil ready --json` (0.1.0), no `storage` (its state folder is its own, outside any repository and shared across projects), no switch variable, tools exposed as `vigil_list`, `vigil_stale`, `vigil_show`, `vigil_expect`, `vigil_keep`, `vigil_snooze`, `vigil_release` and `vigil_kill`. It owns no feature. `harness_ask` routes "is a background process or wait stuck" to `vigil_stale` (also `vigil_list`, `vigil_show`, `vigil_kill`). Vigil's own hooks stay separate entries in `settings.json`; the harness does not start Vigil from its hooks.
 - Docs: the edit check's cost, measured again on 0.9.1 with CoordinationHub 1.6.1 (macOS, release build, 50 denied edits, the whole `mem-harness hook pre-tool` including the hub's start): median 18.1 ms, at most 19.9 ms. The 0.8.0 figure below (about 25 ms, 20 runs) was the first measurement; the README now gives about 20 ms.
 
 ## 0.9.1 (2026-12-06)

@@ -658,6 +658,29 @@ unchanged since it was stamped" names `sigillum_verify`, then
 backend that is not ready, like any other; Sigillum 0.2 (no `ready`) is
 "too old to report readiness".
 
+## Vigil as a backend (Unreleased)
+
+`vigil` is a stdio backend (`vigil-mcp`, Vigil 0.1.0 or later;
+`ready: vigil ready --json`, whose line has the C1 shape). Its state folder
+(`$VIGIL_STATE_DIR`, `$XDG_STATE_HOME/vigil`, `~/.local/state/vigil`) is
+outside every repository and machine-wide, because it watches process
+groups of every session, so it has no `storage` and nothing in
+`git_exclude`. `disable_env` is empty and `strip_prefix` is `vigil_`, so its
+tools are exposed as `vigil_stale`, not `vigil_vigil_stale`. `vigil_list`,
+`vigil_stale` and `vigil_show` are marked read-only (C4). It owns no feature:
+the quiet-agent heartbeat (`mh_hooks::quiet`) names an agent that made no
+tool call; Vigil names the process or wait it is stuck on, and the two are
+not duplicates. The route "is a background process or wait stuck"
+names `vigil_stale`, then `vigil_list`, `vigil_show` and
+`vigil_kill`.
+
+Vigil's hooks (`vigil hook <event>`) are installed beside the harness's in
+`settings.json`, not run by the harness: they register what agents start,
+and a harness hook that started Vigil would add a process start to every
+tool call for every user, Vigil or not. Each Vigil hook does local file
+work only and never starts CoordinationHub. `vigil watch` is not a tool: it
+runs as a background task, so the agent starts it from Bash.
+
 ## Claims about rules
 
 Decided 2026-11-26: the Relatum evidence adapter lives in **Adsertio itself**

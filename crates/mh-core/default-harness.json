@@ -182,6 +182,18 @@
       "strip_prefix": "sigillum_",
       "disable": [],
       "role": "content stamps: canonical SHA-256 of a file or text, and checks that it is unchanged; stateless, no store"
+    },
+    {
+      "name": "vigil",
+      "kind": "stdio-mcp",
+      "ready": { "command": ["vigil", "ready", "--json"], "since": "0.1.0" },
+      "command": "vigil-mcp",
+      "args": [],
+      "env": {},
+      "disable_env": "",
+      "strip_prefix": "vigil_",
+      "disable": [],
+      "role": "stale background processes: idle groups an agent waits on, waits that cannot finish, leftovers; reports with evidence, kills on request; its own state folder outside any repository"
     }
   ],
   "ownership": [
@@ -287,6 +299,8 @@
       "phrases": ["durable hand-back", "handoff", "hand over", "final report lost"] },
     { "question": "which agent has gone quiet", "tool": "hub_list_agents", "also": ["hub_heartbeat"],
       "phrases": ["silent agent", "stuck agent", "is the agent alive", "no call for minutes"] },
+    { "question": "is a background process or wait stuck", "tool": "vigil_stale", "also": ["vigil_list", "vigil_show", "vigil_kill"],
+      "phrases": ["stale process", "leftover process", "background task idle", "hung test run", "dev server still running", "waiting on a notification", "until grep loop", "kill a background shell", "orphaned process"] },
     { "question": "is this file or delivery unchanged since it was stamped", "tool": "sigillum_verify", "also": ["sigillum_verify_manifest", "sigillum_hash"],
       "phrases": ["verify a stamp", "check a stamp", "has this file changed since", "is the delivery intact", "verify a manifest", "stamp a file", "content hash", "sha256-c1"] },
     { "question": "who holds a file, or message another agent", "tool": "hub_who", "also": ["hub_send_message"],
