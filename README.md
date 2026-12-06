@@ -192,6 +192,9 @@ still works alone, and nothing here runs outside the harness.
   agent, is refused with the hub's reason ("paused: do not resume; replaced
   by ..."). A hub that is missing, too old or broken never blocks an edit:
   the edit goes ahead and the session is told once why it was not checked.
+  The check costs about 20 ms per edit (0.9.1 with CoordinationHub 1.6.1,
+  macOS, release build: median 18 ms over 50 edits, the whole hook process
+  including the hub's start); other tools never reach it.
 - **Every note write is sealed.** After a successful `libellus_note`,
   `libellus_resolve`, `libellus_promote`, `relatum_new`, `relatum_edit`,
   `relatum_supersede` or `relatum_append`, the harness records each `ref`

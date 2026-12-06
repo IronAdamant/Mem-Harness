@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Docs: the edit check's cost, measured again on 0.9.1 with CoordinationHub 1.6.1 (macOS, release build, 50 denied edits, the whole `mem-harness hook pre-tool` including the hub's start): median 18.1 ms, at most 19.9 ms. The 0.8.0 figure below (about 25 ms, 20 runs) was the first measurement; the README now gives about 20 ms.
+
 ## 0.9.1 (2026-12-06)
 
 **Upgrading:** nothing to merge, no new hook event, no config change. A copy installed with cargo or from a release archive keeps working; to move to npm, `npm install -g @iron_adamant/mem-harness`, run `mem-harness install` and replace the paths in the MCP entry and the hooks.
