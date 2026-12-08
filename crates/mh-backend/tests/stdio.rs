@@ -818,3 +818,34 @@ fn an_unparseable_reply_fails_its_call_at_once() {
         .call_tool("echo", Value::obj(vec![]), None, &CancelToken::new())
         .is_ok());
 }
+
+/// The fake's stuck modes end on their own when nothing stops them: a test
+/// run cut short must not leave a server behind (two once ran for 12 days).
+#[test]
+fn a_stuck_fake_leaves_on_its_own() {
+    use std::process::{Command, Stdio};
+    for mode in ["FAKE_IGNORE_EOF", "FAKE_STARTUP_HANG"] {
+        let mut c = Command::new(FAKE)
+            .env(mode, "1")
+            .env("FAKE_LINGER_SECS", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        drop(c.stdin.take());
+        let t0 = Instant::now();
+        let status = loop {
+            if let Some(s) = c.try_wait().unwrap() {
+                break Some(s);
+            }
+            if t0.elapsed() > Duration::from_secs(10) {
+                let _ = c.kill();
+                let _ = c.wait();
+                break None;
+            }
+            thread::sleep(Duration::from_millis(50));
+        };
+        assert!(status.is_some_and(|s| s.success()), "{mode}: still running");
+    }
+}

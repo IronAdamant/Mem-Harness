@@ -9,6 +9,11 @@
 //! - `FAKE_STARTUP_HANG=1`: never read stdin (never answers `initialize`).
 //! - `FAKE_GARBAGE=1`: print a non-JSON line before anything else.
 //! - `FAKE_IGNORE_EOF=1`: keep running after stdin closes.
+//! - `FAKE_LINGER_SECS=<n>`: how long the two modes above stay before
+//!   exiting on their own (default 60). Tests expect the backend to stop
+//!   them within seconds; the limit is for when nothing does, so a test run
+//!   cut short (a cancelled `cargo test`, a killed agent) leaves no server
+//!   behind. Two such servers once ran for 12 days.
 //!
 //! The log also gets `{"event":"started","pid":N}` at start and
 //! `{"event":"stdin-eof"}` when stdin closes.
@@ -143,6 +148,17 @@ fn write_repeat(to: &mut dyn Write, unit: &[u8], n: usize) {
         left -= k;
     }
     let _ = to.flush();
+}
+
+/// Stay running without reading stdin, as a stuck server does, for
+/// `FAKE_LINGER_SECS` (default 60), then exit 0.
+fn linger() -> ! {
+    let secs = std::env::var("FAKE_LINGER_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(60);
+    thread::sleep(Duration::from_secs(secs));
+    std::process::exit(0)
 }
 
 /// `mh-fake-mcp sleep <ms> <pidfile|->`: write our pid (and a newline) to
@@ -375,9 +391,7 @@ fn main() {
             "{{\"event\":\"started\",\"pid\":{}}}",
             std::process::id()
         ));
-        loop {
-            thread::sleep(Duration::from_secs(60));
-        }
+        linger();
     }
     let out: Out = Arc::new(Mutex::new(std::io::stdout()));
     if std::env::var("FAKE_GARBAGE").is_ok() {
@@ -646,8 +660,6 @@ fn main() {
     }
     log("{\"event\":\"stdin-eof\"}");
     if std::env::var("FAKE_IGNORE_EOF").is_ok() {
-        loop {
-            thread::sleep(Duration::from_secs(60));
-        }
+        linger();
     }
 }
