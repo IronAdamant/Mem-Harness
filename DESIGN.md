@@ -658,11 +658,12 @@ unchanged since it was stamped" names `sigillum_verify`, then
 backend that is not ready, like any other; Sigillum 0.2 (no `ready`) is
 "too old to report readiness".
 
-## Vigil as a backend (Unreleased)
+## Vigil as a backend (0.10.0)
 
 `vigil` is a stdio backend (`vigil-mcp`, Vigil 0.1.0 or later;
 `ready: vigil ready --json`, whose line has the C1 shape). Its state folder
-(`$VIGIL_STATE_DIR`, `$XDG_STATE_HOME/vigil`, `~/.local/state/vigil`) is
+(`$VIGIL_STATE_DIR`, `$XDG_STATE_HOME/vigil`, `~/.local/state/vigil`; on
+Windows `%LOCALAPPDATA%\vigil`) is
 outside every repository and machine-wide, because it watches process
 groups of every session, so it has no `storage` and nothing in
 `git_exclude`. `disable_env` is empty and `strip_prefix` is `vigil_`, so its
