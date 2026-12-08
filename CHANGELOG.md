@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `harness_ask` says so when a route matched but its tool is not loaded (the backend is still starting, or is switched off) instead of "no route matched; ask again in other words". Seen when the question came in the server's first moment, before any backend had listed its tools. The tool is still not named: one that is off is never offered.
+- Tests: `a_hung_server_behind_a_wrapper_is_stopped_at_the_handshake_timeout` allows 6 s for the wrapped fake to start, not 2 s; it failed once in the 0.10.0 release job on a loaded Linux runner, before anything was published.
+
 ## 0.10.0 (2026-12-08)
 
 **Upgrading:** install Vigil 0.1.0 or later (`cargo install --git https://github.com/IronAdamant/Vigil --locked`) and add its hooks from Vigil's README; without it the backend shows as not installed and the rest works. A `~/.mem-harness/harness.json` of your own needs the `vigil` entry under `backends` and the route whose `tool` is `vigil_stale`, from `mem-harness print-config`.

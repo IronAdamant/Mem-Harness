@@ -677,11 +677,12 @@ fn drop_stops_a_server_behind_a_wrapper() {
 /// when the handshake times out, not left running. The limit leaves the
 /// wrapper time to start the fake, which must log its pid first: at 500 ms
 /// a slow start was cut short before that, and the test failed about one
-/// run in five on a loaded machine.
+/// run in five on a loaded machine. At 2 s it still failed once, in the
+/// 0.10.0 release job (8 Dec, Linux runner), so the limit is 6 s.
 #[test]
 fn a_hung_server_behind_a_wrapper_is_stopped_at_the_handshake_timeout() {
     let limits = Limits {
-        handshake: Duration::from_millis(2000),
+        handshake: Duration::from_millis(6000),
         restart_block: Duration::ZERO,
         ..quick()
     };
