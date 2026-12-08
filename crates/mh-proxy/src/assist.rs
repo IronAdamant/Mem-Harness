@@ -114,7 +114,16 @@ pub fn ask(cfg: &Config, tools: &HashMap<String, Value>, question: &str) -> Valu
             ("tools", Value::Array(vec![])),
             (
                 "note",
-                Value::str("no route matched; ask again in other words, or pick from these"),
+                // A route matched but none of its tools is listed: its
+                // backend has not started yet (a question in the server's
+                // first moment, seen 8 Dec) or is off. "Ask again in other
+                // words" would be wrong then. The tool is not named: one
+                // that is off is never offered.
+                Value::str(if scored.is_empty() {
+                    "no route matched; ask again in other words, or pick from these"
+                } else {
+                    "a route matched, but its tool is not loaded: the backend is still starting or is switched off; call harness_status, then ask again, or pick from these"
+                }),
             ),
             ("routes", Value::Array(menu)),
         ]);
@@ -350,6 +359,25 @@ mod tests {
             }
         }
         m
+    }
+
+    // A question in the server's first moment, before a backend's tools
+    // are listed, is not "no route matched".
+    #[test]
+    fn a_matched_route_without_its_tool_says_so() {
+        let cfg = Config::builtin();
+        let v = ask(
+            &cfg,
+            &HashMap::new(),
+            "is a background process or wait stuck",
+        );
+        let note = v.get("note").and_then(Value::as_str).unwrap_or("");
+        assert!(note.contains("not loaded"), "{}", v.to_json());
+        assert!(!v.to_json().contains("\"vigil_stale\""), "{}", v.to_json());
+        // Nothing matches at all: the menu, as before.
+        let none = ask(&cfg, &defs(&cfg), "zzz qqq");
+        let note = none.get("note").and_then(Value::as_str).unwrap_or("");
+        assert!(note.contains("no route matched"), "{}", none.to_json());
     }
 
     fn first_tool(v: &Value) -> String {
