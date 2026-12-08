@@ -2,9 +2,12 @@
 
 ## Unreleased
 
+## 0.10.0 (2026-12-08)
+
 **Upgrading:** install Vigil 0.1.0 or later (`cargo install --git https://github.com/IronAdamant/Vigil --locked`) and add its hooks from Vigil's README; without it the backend shows as not installed and the rest works. A `~/.mem-harness/harness.json` of your own needs the `vigil` entry under `backends` and the route whose `tool` is `vigil_stale`, from `mem-harness print-config`.
 
 - **Vigil is a backend.** `vigil-mcp` over stdio, readiness from `vigil ready --json` (0.1.0), no `storage` (its state folder is its own, outside any repository and shared across projects), no switch variable, tools exposed as `vigil_list`, `vigil_stale`, `vigil_show`, `vigil_expect`, `vigil_keep`, `vigil_snooze`, `vigil_release` and `vigil_kill`. It owns no feature. `harness_ask` routes "is a background process or wait stuck" to `vigil_stale` (also `vigil_list`, `vigil_show`, `vigil_kill`). Vigil's own hooks stay separate entries in `settings.json`; the harness does not start Vigil from its hooks.
+- **Checked with Vigil on Windows and macOS.** Vigil's `main` of 8 December 2026 (still 0.1.0) watches processes on 64-bit Windows too, where its state folder is `%LOCALAPPDATA%\vigil`. Every `vigil_*` tool was run through the harness in a live Claude Code session on Windows against that build: `harness_status` (ready, 8 tools), `harness_ask`, list, show, expect, keep, snooze, release, stale and kill, and a wrong argument or id comes back as the tool's own error. `vigil_list` takes `since` there (groups that ended within a duration); the harness passes a backend's schema through, so nothing changed here for it.
 - Tests: the fake MCP server's stuck modes (`FAKE_IGNORE_EOF`, `FAKE_STARTUP_HANG`) exit on their own after 60 s (`FAKE_LINGER_SECS`). They slept forever, so a test run cut short before the backend stopped them left them running: two were found 12 days later, orphaned, their worktree deleted.
 - Docs: the edit check's cost, measured again on 0.9.1 with CoordinationHub 1.6.1 (macOS, release build, 50 denied edits, the whole `mem-harness hook pre-tool` including the hub's start): median 18.1 ms, at most 19.9 ms. The 0.8.0 figure below (about 25 ms, 20 runs) was the first measurement; the README now gives about 20 ms.
 

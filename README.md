@@ -222,12 +222,13 @@ switch variable.
 
 ## Stale processes (Vigil)
 
-Vigil 0.1.0 or later is a backend (`vigil-mcp`): `vigil_list`,
+Vigil 0.1.0 or later (macOS and 64-bit Windows) is a backend (`vigil-mcp`): `vigil_list`,
 `vigil_stale`, `vigil_show`, `vigil_expect`, `vigil_keep`, `vigil_snooze`,
 `vigil_release` and `vigil_kill` answer "is a background process or wait
 stuck" (`harness_ask` routes it to `vigil_stale`). It
 keeps its own state folder outside any repository, shared by every project
-(`~/.local/state/vigil`), so it has no `storage` setting, and it owns no
+(`~/.local/state/vigil`; on Windows `%LOCALAPPDATA%\vigil`), so it has no
+`storage` setting, and it owns no
 feature: the quiet-agent heartbeat watches agents, Vigil watches the
 processes they start. Its hooks are its own (`vigil hook <event>`, listed
 in Vigil's README) and sit beside the harness's in `settings.json`; the
