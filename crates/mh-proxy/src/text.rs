@@ -19,6 +19,11 @@ pub fn instructions(cfg: &Config) -> String {
         cfg.backends.len()
     );
     let mut tail_lines: Vec<&str> = Vec::new();
+    if cfg.listed_tools.is_some() {
+        tail_lines.push(
+            "This project lists a short list of tools; every other tool that is on (some named below) is one step away: harness_ask gives its schema, harness_call {tool, arguments} runs it.",
+        );
+    }
     if cfg.backend("hub").is_some() {
         tail_lines.push(
             "Hub locks matter only when several agents share one working tree; with a worktree each, skip them.",
@@ -127,6 +132,7 @@ fn one_string(name: &str, desc: &str) -> Value {
 }
 
 pub const ASK_TOOL: &str = "harness_ask";
+pub const CALL_TOOL: &str = "harness_call";
 pub const TEMPLATE_TOOL: &str = "harness_template";
 pub const LINT_TOOL: &str = "harness_lint_brief";
 
@@ -144,6 +150,53 @@ pub fn ask_def() -> Value {
         ("inputSchema", one_string("question", "What you want to know or do.")),
         ("annotations", read_only()),
     ])
+}
+
+/// `harness_call`, listed only with a short list (`listed_tools`). Not
+/// read-only: it reaches every tool that is on.
+pub fn call_def() -> Value {
+    Value::obj(vec![
+        ("name", Value::str(CALL_TOOL)),
+        (
+            "description",
+            Value::str(
+                "Run a tool that is on but not listed here (this project lists a short list). Same arguments, \
+                 reply and errors as calling the tool itself. harness_ask gives a tool's input schema.",
+            ),
+        ),
+        (
+            "inputSchema",
+            Value::obj(vec![
+                ("type", Value::str("object")),
+                (
+                    "properties",
+                    Value::obj(vec![
+                        (
+                            "tool",
+                            Value::obj(vec![
+                                ("type", Value::str("string")),
+                                ("description", Value::str("The tool's name, for example stele_search.")),
+                            ]),
+                        ),
+                        (
+                            "arguments",
+                            Value::obj(vec![
+                                ("type", Value::str("object")),
+                                ("description", Value::str("The tool's own arguments, as its inputSchema says.")),
+                            ]),
+                        ),
+                    ]),
+                ),
+                ("required", Value::Array(vec![Value::str("tool")])),
+                ("additionalProperties", Value::Bool(false)),
+            ]),
+        ),
+    ])
+}
+
+/// The answer to a `harness_call` whose own arguments are wrong.
+pub fn bad_call(why: &str) -> String {
+    format!("{CALL_TOOL}: {why}. Fix: call {CALL_TOOL} with {{\"tool\": \"<name>\", \"arguments\": {{...}}}}; harness_ask gives the tool's schema.")
 }
 
 pub fn template_def(kinds: &[&str]) -> Value {

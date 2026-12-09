@@ -2369,3 +2369,413 @@ fn seals_switched_off_feed_nothing() {
     h.finish();
     assert!(seal_calls(&hub).is_empty());
 }
+
+// ---------- the short list (listed_tools) and harness_call ----------
+
+/// CONFIG with `listed_tools` set to `list` (a JSON value).
+fn short_json(base: &str, list: &str) -> String {
+    let at = base.find('{').unwrap() + 1;
+    format!(
+        "{}\n  \"listed_tools\": {list},{}",
+        &base[..at],
+        &base[at..]
+    )
+}
+
+fn short(list: &str) -> Config {
+    Config::from_json(&short_json(CONFIG, list), "t").unwrap()
+}
+
+fn status_json(h: &Harness, id: i64) -> Value {
+    parse(&text_of(&call(h, id, "harness_status", "{}"))).unwrap()
+}
+
+fn instructions_of(h: &Harness) -> String {
+    h.reply("0")
+        .get("result")
+        .unwrap()
+        .get("instructions")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// The field report's ask (2026-12-09, item 3): a project lists the tools
+/// it uses; the harness's own tools are always listed, harness_call among
+/// them, and harness_status says how many are listed of how many are on
+/// and which entries match nothing.
+#[test]
+fn a_short_list_lists_only_its_tools_and_the_harness_tools() {
+    let (a, r, b) = three();
+    let brief = native("harness_brief", |_| Err("unused".into()));
+    let c = short(r#"["alpha_echo", "relatum_*", "beta_nothing"]"#);
+    let h = start_opts(c, vec![brief], vec![a, r, b], no_timer());
+    h.init();
+    assert_eq!(
+        h.tool_names(1),
+        [
+            "harness_status",
+            "harness_ask",
+            "harness_lint_brief",
+            "harness_call",
+            "harness_brief",
+            "alpha_echo",
+            "relatum_get",
+            "relatum_new"
+        ]
+    );
+    assert!(
+        instructions_of(&h).contains("harness_call {tool, arguments} runs it"),
+        "{}",
+        instructions_of(&h)
+    );
+    let st = status_json(&h, 2);
+    let tools = st.get("tools").unwrap();
+    assert_eq!(tools.get("listed").and_then(Value::as_i64), Some(8));
+    assert_eq!(tools.get("on").and_then(Value::as_i64), Some(15));
+    let unmatched = tools.get("unmatched").unwrap().to_json();
+    assert!(
+        unmatched.contains("beta_nothing: matches no tool that is on in beta"),
+        "{unmatched}"
+    );
+    assert!(!unmatched.contains("relatum_*") && !unmatched.contains("alpha_echo"));
+    h.finish();
+
+    // Unset: every tool is listed, no harness_call, no line about it.
+    let (a, r, b) = three();
+    let h = start(vec![], vec![a, r, b]);
+    h.init();
+    let names = h.tool_names(1);
+    assert!(!names.contains(&"harness_call".to_string()));
+    assert!(names.contains(&"alpha_block".to_string()));
+    assert!(!instructions_of(&h).contains("harness_call"));
+    let tools = status_json(&h, 2).get("tools").unwrap().clone();
+    assert_eq!(tools.get("listed"), tools.get("on"));
+    assert!(tools.get("listed_tools").unwrap().is_null());
+    let v = call(&h, 3, "harness_call", r#"{"tool":"alpha_echo"}"#);
+    assert!(v.get("error").is_some(), "{}", v.to_json());
+    h.finish();
+}
+
+/// The id-free part of a reply: its result or its error.
+fn body(v: &Value) -> String {
+    v.get("result")
+        .or_else(|| v.get("error"))
+        .unwrap_or_else(|| panic!("no result or error: {}", v.to_json()))
+        .to_json()
+}
+
+/// harness_call answers exactly as the tool itself: same arguments and
+/// `_meta` reach the backend, same reply, same errors; a tool that is off
+/// (ownership, hide_tools) stays off, even when the short list names it.
+#[test]
+fn harness_call_answers_as_the_tool_itself_and_never_reaches_a_tool_that_is_off() {
+    let base = CONFIG.replacen(
+        r#""command": "beta-mcp","#,
+        r#""command": "beta-mcp", "hide_tools": ["secret"],"#,
+        1,
+    );
+    let c = Config::from_json(&short_json(&base, r#"["beta_*", "harness_status"]"#), "t").unwrap();
+    let (a, r, _) = three();
+    let b = Arc::new(Fake::new("beta", &["echo", "secret"]));
+    let h = start_opts(c, vec![], vec![a.clone(), r, b], no_timer());
+    h.init();
+    let names = h.tool_names(1);
+    assert!(names.contains(&"beta_echo".to_string()));
+    assert!(!names
+        .iter()
+        .any(|n| n == "beta_secret" || n == "beta_take_lock"));
+    let mut id = 10;
+    let mut both = |name: &str, args: &str, meta: &str| {
+        id += 2;
+        let direct = h.request(
+            id,
+            "tools/call",
+            &format!(r#"{{"name":"{name}","arguments":{args}{meta}}}"#),
+        );
+        let via = h.request(
+            id + 1,
+            "tools/call",
+            &format!(
+                r#"{{"name":"harness_call","arguments":{{"tool":"{name}","arguments":{args}}}{meta}}}"#
+            ),
+        );
+        assert_eq!(body(&direct), body(&via), "{name}");
+        body(&via)
+    };
+    let echo = both(
+        "alpha_take_lock",
+        r#"{"n":1.50,"s":"x"}"#,
+        r#","_meta":{"progressToken":"p"}"#,
+    );
+    assert!(
+        echo.contains(r#"\"args\":{\"n\":1.50,\"s\":\"x\"}"#),
+        "{echo}"
+    );
+    assert!(
+        echo.contains(r#"\"meta\":{\"progressToken\":\"p\"}"#),
+        "{echo}"
+    );
+    {
+        let calls = a.calls.lock().unwrap();
+        let n = calls.len();
+        assert_eq!(calls[n - 1], calls[n - 2]);
+    }
+    assert!(both("alpha_rpc_fail", "{}", "").contains("bad input"));
+    assert!(both("alpha_down", "{}", "").contains("reinstall"));
+    assert!(both("alpha_late", "{}", "").contains("did not answer in time"));
+    assert!(both("alpha_nope", "{}", "").contains("unknown tool"));
+    // Off by the ownership table, and hidden by hide_tools.
+    let off = both("beta_take_lock", "{}", "");
+    assert!(
+        off.contains("unknown tool") && off.contains("owned by alpha"),
+        "{off}"
+    );
+    assert!(both("beta_secret", "{}", "").contains("unknown tool"));
+    // A native through harness_call works too.
+    let v = call(&h, 49, "harness_call", r#"{"tool":"harness_status"}"#);
+    assert!(text_of(&v).contains("seal_feed"), "{}", v.to_json());
+    // Its own arguments wrong: an error result with the fix.
+    let v = call(&h, 50, "harness_call", "{}");
+    assert!(
+        is_error(&v) && text_of(&v).contains("give tool"),
+        "{}",
+        v.to_json()
+    );
+    assert!(text_of(&v).contains("Fix: call harness_call with"));
+    let v = call(&h, 51, "harness_call", r#"{"tool":"harness_call"}"#);
+    assert!(is_error(&v) && text_of(&v).contains("cannot call itself"));
+    h.finish();
+}
+
+/// Everything the server does around a call happens for a harness_call
+/// too, under the real tool's name: the job watch and inbox, the agent
+/// collecting its own job, and the usage counts.
+#[test]
+fn harness_call_gets_the_job_watch_and_the_usage_counts() {
+    let dir = scratch("call-jobs");
+    let a = job_backend();
+    let h = start_opts(short("[]"), vec![], vec![a.clone()], data_opts(&dir));
+    h.init();
+    assert!(!h.tool_names(1).iter().any(|n| n.starts_with("alpha_")));
+    let v = call(&h, 2, "harness_call", r#"{"tool":"alpha_start_long"}"#);
+    assert!(text_of(&v).contains("j1"));
+    wait_for("the watcher's job_status", || {
+        a.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(t, _, _)| t == "job_status")
+    });
+    *a.job_end.lock().unwrap() = Some("failed".into());
+    wait_for("the inbox record", || !inbox_of(&dir).is_empty());
+    let rec = &inbox_of(&dir)[0];
+    assert_eq!(
+        (rec.tool.as_str(), rec.job_id.as_str()),
+        ("alpha_start_long", "j1")
+    );
+    assert_eq!(rec.status_tool, "alpha_job_status");
+    mh_core::inbox::take(&mh_core::inbox::dir(&dir.join("data")));
+    // A job the agent collects itself through harness_call is not announced.
+    call(
+        &h,
+        3,
+        "harness_call",
+        r#"{"tool":"alpha_echo_job","arguments":{"job_id":"j2","status":"queued"}}"#,
+    );
+    let v = call(
+        &h,
+        4,
+        "harness_call",
+        r#"{"tool":"alpha_job_status","arguments":{"job_id":"j2"}}"#,
+    );
+    assert!(text_of(&v).contains("failed"));
+    wait_for("the watch to end", || jobs_waiting(&h, 5) == 0);
+    assert!(inbox_of(&dir).is_empty(), "{:?}", inbox_of(&dir));
+    call(&h, 6, "harness_call", r#"{"tool":"alpha_echo"}"#);
+    h.finish();
+    let s = mh_core::usage::previous(&mh_core::usage::dir(&dir.join("data"))).unwrap();
+    let get = |n: &str| s.backends.iter().find(|b| b.name == n).unwrap().clone();
+    let alpha = get("alpha");
+    for t in [
+        "alpha_start_long",
+        "alpha_echo_job",
+        "alpha_job_status",
+        "alpha_echo",
+    ] {
+        assert!(
+            alpha.tools.contains(&(t.to_string(), 1)),
+            "{t}: {:?}",
+            alpha.tools
+        );
+    }
+    assert_eq!((alpha.calls, alpha.errors), (4, 0));
+    assert!(
+        !get("harness")
+            .tools
+            .iter()
+            .any(|(t, _)| t == "harness_call"),
+        "{:?}",
+        get("harness").tools
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A note or rule written through harness_call feeds its seals to the hub
+/// as a direct write does; a store tool failing for want of its store
+/// names harness_init either way.
+#[test]
+fn harness_call_feeds_seals_and_names_harness_init() {
+    let c = Config::from_json(&short_json(SEAL_CONFIG, r#"["hub_*"]"#), "t").unwrap();
+    let l = Arc::new(Fake::new("libellus", &["libellus_note"]));
+    let note_reply = r#"{"id":"q1","ref":"libellus:explore-1/q1","stamp":"sha256-c1:aa"}"#;
+    l.canned
+        .lock()
+        .unwrap()
+        .push(("libellus_note".into(), note_reply.into(), false));
+    let r = Arc::new(Fake::new("relatum", &["relatum_new"]));
+    let hub = Arc::new(Fake::new("hub", &["seal_put"]));
+    let h = start_opts(c, vec![], vec![l, r, hub.clone()], no_timer());
+    h.init();
+    assert!(!h.tool_names(1).contains(&"libellus_note".to_string()));
+    let v = call(
+        &h,
+        2,
+        "harness_call",
+        r#"{"tool":"libellus_note","arguments":{"agent":"explore-1","text":"x"}}"#,
+    );
+    assert_eq!(text_of(&v), note_reply);
+    hub.wait_until("the note's seal", || seal_calls(&hub).len() == 1);
+    assert_eq!(
+        seal_calls(&hub)[0].to_json(),
+        r#"{"agent_id":"explore-1","items":[{"ref":"libellus:explore-1/q1","stamp":"sha256-c1:aa"}]}"#
+    );
+    h.finish();
+
+    let dir = scratch("call-init");
+    let json = CONFIG.replacen(
+        r#""ownership""#,
+        r#""stores": [{"tool":"relatum","dir":".swarmnotes","init":["relatum","init"]}], "ownership""#,
+        1,
+    );
+    let c = Config::from_json(&short_json(&json, "[]"), "t").unwrap();
+    let r = Arc::new(Fake::new("relatum", &["relatum_err_result"]));
+    let opts = data_opts(&dir);
+    let project = dir.join("project");
+    let h = start_opts(c, vec![], vec![r], opts);
+    h.init();
+    h.tool_names(1);
+    let v = call(&h, 2, "harness_call", r#"{"tool":"relatum_err_result"}"#);
+    assert!(is_error(&v));
+    let all = v.get("result").unwrap().get("content").unwrap().to_json();
+    if !project.ancestors().any(|a| a.join(".swarmnotes").exists()) {
+        assert!(all.contains("call harness_init"), "{all}");
+    }
+    h.finish();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A harness_call is cancelled by its own request id, and one under a
+/// backend whose first start failed starts it, as a direct call does.
+#[test]
+fn harness_call_is_cancelled_and_starts_a_failed_backend_like_a_direct_call() {
+    let (a, r, _) = three();
+    let beta = Arc::new(Fake::new("beta", &["echo"]));
+    beta.flaky_starts.store(1, Ordering::SeqCst);
+    let h = start_opts(short("[]"), vec![], vec![a.clone(), r, beta], no_timer());
+    h.init();
+    h.tool_names(1);
+    h.send(r#"{"jsonrpc":"2.0","id":"c-8","method":"tools/call","params":{"name":"harness_call","arguments":{"tool":"alpha_block"}}}"#);
+    a.wait_until("the call to arrive", || !a.calls.lock().unwrap().is_empty());
+    h.send(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"c-8"}}"#);
+    a.wait_until("the cancel", || a.saw_cancel.load(Ordering::SeqCst));
+    let v = call(&h, 2, "harness_call", r#"{"tool":"beta_echo"}"#);
+    assert!(text_of(&v).contains(r#""tool":"echo""#), "{}", v.to_json());
+    let out = h.finish();
+    assert!(
+        !out.iter()
+            .any(|v| v.get("id").map(Value::to_json).as_deref() == Some(r#""c-8""#)),
+        "{out:?}"
+    );
+}
+
+/// The list the client holds changes only when a listed tool comes or
+/// goes: a backend adding a tool the short list leaves out sends nothing.
+#[test]
+fn list_changed_is_sent_only_for_listed_tools() {
+    let (a, r, b) = three();
+    let h = start_opts(
+        short(r#"["beta_fresh"]"#),
+        vec![],
+        vec![a, r, b.clone()],
+        no_timer(),
+    );
+    h.init();
+    h.tool_names(1);
+    let lists = b.lists.load(Ordering::SeqCst);
+    b.tools.lock().unwrap().push(tool("quiet"));
+    h.emit("beta", BackendEvent::ToolsChanged);
+    b.wait_until("the refetch", || b.lists.load(Ordering::SeqCst) > lists);
+    // On, though not listed.
+    let v = call(&h, 2, "harness_call", r#"{"tool":"beta_quiet"}"#);
+    assert!(text_of(&v).contains(r#""tool":"quiet""#), "{}", v.to_json());
+    b.tools.lock().unwrap().push(tool("fresh"));
+    h.emit("beta", BackendEvent::ToolsChanged);
+    h.wait("list_changed", is_list_changed);
+    let names = h.tool_names(3);
+    assert!(
+        names.contains(&"beta_fresh".to_string()) && !names.contains(&"beta_quiet".to_string())
+    );
+    let out = h.finish();
+    assert_eq!(
+        out.iter().filter(|v| is_list_changed(v)).count(),
+        1,
+        "{out:?}"
+    );
+}
+
+/// A reviewer's allow-list names only listed tools (an agent cannot call
+/// a tool the client was never shown, and harness_call is not read-only);
+/// status says which read-only tools the short list keeps out, with the
+/// fix. harness_ask gives an unlisted tool with its harness_call.
+#[test]
+fn the_allow_list_names_listed_tools_and_ask_offers_harness_call() {
+    let ro = Arc::new(Fake::new("alpha", &[]));
+    *ro.tools.lock().unwrap() = vec![
+        parse(r#"{"name":"find","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}"#).unwrap(),
+        parse(r#"{"name":"take_lock","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}}"#).unwrap(),
+    ];
+    let h = start_opts(short(r#"["beta_*"]"#), vec![], vec![ro], no_timer());
+    h.init();
+    h.tool_names(1);
+    let st = status_json(&h, 2);
+    let line = st.get("allow_list").unwrap().as_str().unwrap();
+    assert!(line.contains("mcp__mem-harness__harness_ask"), "{line}");
+    assert!(
+        !line.contains("alpha_find") && !line.contains("harness_call"),
+        "{line}"
+    );
+    let note = st
+        .get("read_only_not_listed")
+        .and_then(Value::as_str)
+        .unwrap();
+    assert!(
+        note.contains("alpha_find") && note.contains("add it to listed_tools"),
+        "{note}"
+    );
+    let v = call(&h, 3, "harness_ask", r#"{"question":"who holds a file?"}"#);
+    let ans = parse(&text_of(&v)).unwrap();
+    let first = &ans.get("tools").unwrap().as_array().unwrap()[0];
+    assert_eq!(
+        first.get("tool").and_then(Value::as_str),
+        Some("alpha_take_lock")
+    );
+    assert!(first.get("inputSchema").is_some());
+    assert!(first
+        .get("not_listed")
+        .and_then(Value::as_str)
+        .unwrap()
+        .contains(r#"harness_call {"tool": "alpha_take_lock""#));
+    h.finish();
+}

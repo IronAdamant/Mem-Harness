@@ -50,10 +50,59 @@ fn score(query: &[String], query_text: &str, phrase: &str) -> usize {
     common * 2 + if whole { 4 } else { 0 }
 }
 
+/// One tool of an answer: its name, the question it answers, its
+/// description and schema; for a tool the short list leaves out
+/// (`listed` false), the `harness_call` that runs it.
+fn answer(name: &str, answers: &str, def: &Value, listed: bool) -> Value {
+    let mut v = Value::obj(vec![
+        ("tool", Value::str(name)),
+        ("answers", Value::str(answers)),
+        (
+            "description",
+            def.get("description").cloned().unwrap_or(Value::Null),
+        ),
+        (
+            "inputSchema",
+            def.get("inputSchema").cloned().unwrap_or(Value::Null),
+        ),
+    ]);
+    if !listed {
+        v.set(
+            "not_listed",
+            Value::str(format!(
+                "not in this project's list; run it with harness_call {{\"tool\": \"{name}\", \"arguments\": {{...}}}} (arguments as inputSchema says)"
+            )),
+        );
+    }
+    v
+}
+
 /// `harness_ask`: the routes that match `question` best, as up to
 /// [`ASK_MAX`] tools that are on in this session, each with its
-/// description and input schema, so the agent can call it at once.
-pub fn ask(cfg: &Config, tools: &HashMap<String, Value>, question: &str) -> Value {
+/// description and input schema, so the agent can call it at once. A
+/// tool that is on but not listed (`listed` false; `listed_tools`) comes
+/// with the `harness_call` that runs it, and one the question names
+/// outright comes first.
+pub fn ask(
+    cfg: &Config,
+    tools: &HashMap<String, Value>,
+    listed: &dyn Fn(&str) -> bool,
+    question: &str,
+) -> Value {
+    let mut out: Vec<Value> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    // An unlisted tool asked for by its name: its schema is the answer.
+    for token in question.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')) {
+        if out.len() >= ASK_MAX {
+            break;
+        }
+        let Some(def) = tools.get(token).filter(|_| !listed(token)) else {
+            continue;
+        };
+        if seen.insert(token.to_string()) {
+            out.push(answer(token, "named in the question", def, false));
+        }
+    }
     let q = words(question);
     let qtext = question.to_lowercase();
     let mut scored: Vec<(usize, usize)> = cfg
@@ -71,8 +120,6 @@ pub fn ask(cfg: &Config, tools: &HashMap<String, Value>, question: &str) -> Valu
         .filter(|(s, _)| *s >= 2)
         .collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-    let mut out: Vec<Value> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
     let top = scored.first().map(|s| s.0).unwrap_or(0);
     'routes: for (s, i) in &scored {
         // Weak matches far below the best one are noise.
@@ -88,18 +135,7 @@ pub fn ask(cfg: &Config, tools: &HashMap<String, Value>, question: &str) -> Valu
             if !seen.insert(name.clone()) {
                 continue;
             }
-            out.push(Value::obj(vec![
-                ("tool", Value::str(name.clone())),
-                ("answers", Value::str(r.question.clone())),
-                (
-                    "description",
-                    def.get("description").cloned().unwrap_or(Value::Null),
-                ),
-                (
-                    "inputSchema",
-                    def.get("inputSchema").cloned().unwrap_or(Value::Null),
-                ),
-            ]));
+            out.push(answer(name, &r.question, def, listed(name)));
         }
     }
     if out.is_empty() {
@@ -361,6 +397,59 @@ mod tests {
         m
     }
 
+    fn all(_: &str) -> bool {
+        true
+    }
+
+    /// With a short list, an unlisted tool comes with the harness_call
+    /// that runs it, and one named in the question is answered first.
+    #[test]
+    fn an_unlisted_tool_comes_with_its_harness_call() {
+        let cfg = Config::builtin();
+        let tools = defs(&cfg);
+        let listed = |n: &str| n == "chisel_diff_impact";
+        let v = ask(&cfg, &tools, &listed, "who breaks if I change this file");
+        let t = &v.get("tools").unwrap().as_array().unwrap()[0];
+        assert_eq!(
+            t.get("tool").and_then(Value::as_str),
+            Some("wikifier_get_dependents")
+        );
+        assert!(t.get("inputSchema").unwrap().get("properties").is_some());
+        let how = t.get("not_listed").and_then(Value::as_str).unwrap();
+        assert!(
+            how.contains(r#"harness_call {"tool": "wikifier_get_dependents", "arguments""#),
+            "{how}"
+        );
+        // A listed tool needs no such line.
+        let v = ask(
+            &cfg,
+            &tools,
+            &listed,
+            "which tests do I need to run for what I just changed",
+        );
+        let t = &v.get("tools").unwrap().as_array().unwrap()[0];
+        assert_eq!(
+            t.get("tool").and_then(Value::as_str),
+            Some("chisel_diff_impact")
+        );
+        assert!(t.get("not_listed").is_none(), "{}", t.to_json());
+        // Named outright: that tool first, whatever the routes say.
+        let v = ask(
+            &cfg,
+            &tools,
+            &listed,
+            "schema of trammel_verify_step please",
+        );
+        assert_eq!(first_tool(&v), "trammel_verify_step");
+        // Without a short list a named tool changes nothing.
+        let v = ask(&cfg, &tools, &all, "schema of trammel_verify_step please");
+        assert!(
+            !v.to_json().contains("named in the question"),
+            "{}",
+            v.to_json()
+        );
+    }
+
     // A question in the server's first moment, before a backend's tools
     // are listed, is not "no route matched".
     #[test]
@@ -369,13 +458,14 @@ mod tests {
         let v = ask(
             &cfg,
             &HashMap::new(),
+            &all,
             "is a background process or wait stuck",
         );
         let note = v.get("note").and_then(Value::as_str).unwrap_or("");
         assert!(note.contains("not loaded"), "{}", v.to_json());
         assert!(!v.to_json().contains("\"vigil_stale\""), "{}", v.to_json());
         // Nothing matches at all: the menu, as before.
-        let none = ask(&cfg, &defs(&cfg), "zzz qqq");
+        let none = ask(&cfg, &defs(&cfg), &all, "zzz qqq");
         let note = none.get("note").and_then(Value::as_str).unwrap_or("");
         assert!(note.contains("no route matched"), "{}", none.to_json());
     }
@@ -427,7 +517,7 @@ mod tests {
             ("which agent has gone quiet", "hub_list_agents"),
             ("where is stream_seed defined", "stele_find_references"),
         ] {
-            let v = ask(&cfg, &tools, q);
+            let v = ask(&cfg, &tools, &all, q);
             assert_eq!(first_tool(&v), want, "{q}: {}", v.to_json());
             let t = &v.get("tools").unwrap().as_array().unwrap()[0];
             assert!(t.get("inputSchema").unwrap().get("properties").is_some());
@@ -436,7 +526,7 @@ mod tests {
         // A tool that is off is never offered.
         let mut fewer = tools.clone();
         fewer.remove("probatio_mutate_diff");
-        let v = ask(&cfg, &fewer, "tests that cannot fail");
+        let v = ask(&cfg, &fewer, &all, "tests that cannot fail");
         assert!(!v.to_json().contains("\"probatio_mutate_diff\""));
         // Faults seeded by hand go to mutate_patch's `faults` list.
         for q in [
@@ -452,7 +542,7 @@ mod tests {
             );
         }
         // Nothing matches: the menu, not a guess.
-        let v = ask(&cfg, &tools, "zzz qqq");
+        let v = ask(&cfg, &tools, &all, "zzz qqq");
         assert!(v.get("tools").unwrap().as_array().unwrap().is_empty());
         assert!(!v.get("routes").unwrap().as_array().unwrap().is_empty());
     }

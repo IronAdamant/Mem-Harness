@@ -39,6 +39,29 @@ pub use text::{instructions, INSTRUCTIONS_MAX};
 /// proxy would expose it: for `mem-harness read-only-tools`, which lists
 /// the backends without serving.
 pub fn read_only(cfg: &Config, natives: &[NativeTool], backends: &[(&str, &[Value])]) -> ReadOnly {
+    let names: Vec<&str> = backends.iter().map(|(n, _)| *n).collect();
+    catalog_of(cfg, natives, backends).read_only(cfg, &names)
+}
+
+/// What the short list (`listed_tools`) makes of these backends' tools,
+/// for `mem-harness doctor`: `{listed, on, listed_tools, unmatched}`, as
+/// `harness_status` gives it. `down` names the backends that could not
+/// list their tools, with why.
+pub fn listing(
+    cfg: &Config,
+    natives: &[NativeTool],
+    backends: &[(&str, &[Value])],
+    down: &[(String, String)],
+) -> Value {
+    catalog_of(cfg, natives, backends).listing_value(cfg, down)
+}
+
+/// The catalog the server would build from these backends' tools.
+fn catalog_of(
+    cfg: &Config,
+    natives: &[NativeTool],
+    backends: &[(&str, &[Value])],
+) -> catalog::Catalog {
     let mut defs = server::builtin_defs(cfg);
     defs.extend(
         natives
@@ -46,9 +69,7 @@ pub fn read_only(cfg: &Config, natives: &[NativeTool], backends: &[(&str, &[Valu
             .enumerate()
             .map(|(i, n)| (n.def.clone(), catalog::Target::Native(i))),
     );
-    let (cat, _) = catalog::Catalog::build(cfg, &defs, backends);
-    let names: Vec<&str> = backends.iter().map(|(n, _)| *n).collect();
-    cat.read_only(cfg, &names)
+    catalog::Catalog::build(cfg, &defs, backends).0
 }
 
 /// A tool the harness answers itself.
