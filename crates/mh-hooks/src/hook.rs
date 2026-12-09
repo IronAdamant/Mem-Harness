@@ -1132,7 +1132,8 @@ mod tests {
                 code: Some(0),
                 stdout: (0..2000)
                     .map(|i| format!("- line {i} of a long section, whole\n"))
-                    .collect(),
+                    .collect::<Vec<_>>()
+                    .concat(),
                 stderr: String::new(),
             })
         };
@@ -1177,7 +1178,10 @@ mod tests {
     /// out; other fields, a short reply and plain text are untouched.
     #[test]
     fn the_reply_guard_keeps_whole_lines_under_the_limit() {
-        let long: String = (0..400).map(|i| format!("- news line {i}\n")).collect();
+        let long = (0..400)
+            .map(|i| format!("- news line {i}\n"))
+            .collect::<Vec<_>>()
+            .concat();
         let reply = Value::obj(vec![
             ("systemMessage", Value::str(long.clone())),
             ("reason", Value::str("kept")),
