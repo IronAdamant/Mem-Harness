@@ -62,9 +62,13 @@ pub fn text(cfg: &Config, harness: Option<&Path>) -> Option<String> {
     let mut t = cfg.templates.clone();
     t.texts.clear();
     t.texts.insert(KIND.to_string(), lines);
-    let filled = t.fill(KIND, &on).ok()?;
+    let (filled, named) = t.fill_named(KIND, &on).ok()?;
+    let hidden = cfg
+        .unlisted_line(&named)
+        .map(|l| format!("\n{l}"))
+        .unwrap_or_default();
     Some(format!(
-        "Mem-Harness (once, after your first edit):\n{filled}"
+        "Mem-Harness (once, after your first edit):\n{filled}{hidden}"
     ))
 }
 
@@ -191,6 +195,20 @@ mod tests {
         cfg.templates.texts.remove(KIND);
         assert!(text(&cfg, None).unwrap().contains("probatio_mutate_diff"));
         let _ = std::fs::remove_dir_all(&st);
+    }
+
+    /// With a short list, the hint ends with the tools it hides and how
+    /// to reach them.
+    #[test]
+    fn the_hint_says_how_to_reach_tools_the_short_list_hides() {
+        let mut cfg = Config::builtin();
+        assert!(!text(&cfg, None).unwrap().contains("harness_call"));
+        cfg.listed_tools = Some(vec!["chisel_diff_impact".into(), "stele_*".into()]);
+        let t = text(&cfg, None).unwrap();
+        assert!(
+            t.ends_with("\nNot in your tool list, so run them through harness_call {tool, arguments}: wikifier_get_dependents, probatio_mutate_diff."),
+            "{t}"
+        );
     }
 
     #[test]

@@ -259,6 +259,16 @@ mod tests {
         );
         assert!(text.contains("locks: hub") && text.contains("-> stele_find_references"));
         assert!(text.ends_with("never rely on remembered ones."));
+        // Routes to listed tools come first; the hidden ones after one line
+        // that says how to reach them.
+        let at = |s: &str| text.find(s).unwrap_or_else(|| panic!("{s}:\n{text}"));
+        let head = at(text::HIDDEN_ROUTES);
+        assert!(at("-> vigil_stale") < head, "{text}");
+        assert!(at("-> stele_find_references") > head, "{text}");
+        assert_eq!(text.matches(text::HIDDEN_ROUTES).count(), 1);
+        // Every route listed: no such line.
+        cfg.listed_tools = Some(cfg.routes.iter().map(|r| r.tool.clone()).collect());
+        assert!(!instructions(&cfg).contains(text::HIDDEN_ROUTES));
     }
 
     #[test]

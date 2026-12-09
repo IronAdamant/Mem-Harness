@@ -73,6 +73,25 @@ pub fn load_ready(harness: &Path, max_age: Duration) -> Option<Vec<Readiness>> {
         .collect()
 }
 
+/// Longest readiness summary or fix the brief shows; a longer one is cut
+/// at a sentence or clause end, or left out, naming `harness_status`
+/// (which shows it whole).
+pub const BRIEF_TEXT: usize = 200;
+
+/// `r` with its summary and fix as the brief shows them.
+fn for_brief(r: &Readiness) -> Readiness {
+    let mut r = r.clone();
+    r.summary = mh_core::text::shown(&r.summary, BRIEF_TEXT, "harness_status");
+    // A call is never cut: one too long is named, not shown.
+    if r.fix
+        .as_ref()
+        .is_some_and(|f| f.chars().count() > BRIEF_TEXT)
+    {
+        r.fix = Some("harness_status gives it".to_string());
+    }
+    r
+}
+
 /// Readiness as brief lines: a compact `ready:` list, one line per backend
 /// that is not ready or has something to say, and one line for the tools
 /// too old to answer (with the version to upgrade to).
@@ -81,7 +100,8 @@ pub fn ready_lines(cfg: &Config, list: &[Readiness]) -> Vec<String> {
     let mut first_write = Vec::new();
     let mut old = Vec::new();
     let mut said = Vec::new();
-    for r in list {
+    for r in list.iter().map(for_brief) {
+        let r = &r;
         match r.ready {
             Some(true) if r.state == "ready" => ready.push(r.backend.clone()),
             // C1 ruling: the first write makes the store; nothing to do.
@@ -223,14 +243,19 @@ pub fn tool_on_in(cfg: &Config, harness: Option<&Path>, exposed: &str) -> bool {
 /// (`brief.context_check`). No line states a context figure.
 pub fn role_card(cfg: &Config, harness: Option<&Path>, agent_type: &str) -> Option<String> {
     let kind = cfg.templates.role_for(agent_type)?;
-    let text = cfg
+    let (text, named) = cfg
         .templates
-        .fill(kind, &|t| tool_on_in(cfg, harness, t))
+        .fill_named(kind, &|t| tool_on_in(cfg, harness, t))
         .ok()?;
     if text.trim().is_empty() {
         return None;
     }
     let mut out = format!("## Role card ({kind})\n{text}");
+    // A short list (`listed_tools`) may hide a tool the card names.
+    if let Some(line) = cfg.unlisted_line(&named) {
+        out.push('\n');
+        out.push_str(&line);
+    }
     if cfg.brief.save_handbacks {
         out.push('\n');
         out.push_str(&crate::handback::card_line());
@@ -309,6 +334,15 @@ mod tests {
         );
         assert!(lines[4].starts_with("- Too old to report readiness (upgrade to): trammel 4.6.0."));
         assert_eq!(lines.len(), 5);
+        // A long summary is cut at a sentence end in the brief, naming the
+        // call that shows it whole; a long fix is named, never cut.
+        let mut long = r("chisel", Some(true), "stale", "");
+        long.summary = format!("Behind by 12 files. {}", "more words ".repeat(30));
+        long.fix = Some(format!("chisel_update {}", "x ".repeat(120)));
+        assert_eq!(
+            ready_lines(&cfg, &[long])[0],
+            "- chisel: ready (stale): Behind by 12 files. (cut; harness_status gives the rest); fix: harness_status gives it"
+        );
         assert_eq!(
             made_on_first_write(&list),
             ["wikifier", "hub", "libellus", "chisel"]
@@ -404,6 +438,31 @@ mod tests {
         assert!(!tool_on(&cfg, "probatio_mutate_diff"));
         cfg.templates.texts.clear();
         assert!(role_card(&cfg, None, "builder").is_none());
+    }
+
+    /// With a short list (`listed_tools`), a card that names a tool the
+    /// list hides ends with one line naming those tools and how to reach
+    /// them; the harness's own tools are always listed.
+    #[test]
+    fn a_card_names_the_tools_the_short_list_hides() {
+        let mut cfg = Config::builtin();
+        let card = role_card(&cfg, None, "Explore").unwrap();
+        assert!(!card.contains("harness_call"), "{card}");
+        cfg.listed_tools = Some(vec!["chisel_*".into()]);
+        let card = role_card(&cfg, None, "Explore").unwrap();
+        assert!(card.contains("chisel_diff_impact") && card.contains("harness_ask"));
+        assert!(
+            card.contains("Not in your tool list, so run them through harness_call {tool, arguments}: stele_find_references, wikifier_get_dependents."),
+            "{card}"
+        );
+        cfg.listed_tools = Some(vec![
+            "chisel_*".into(),
+            "stele_*".into(),
+            "wikifier_get_dependents".into(),
+        ]);
+        assert!(!role_card(&cfg, None, "Explore")
+            .unwrap()
+            .contains("harness_call"));
     }
 
     /// A tool switched off through its group is not on once the MCP server

@@ -356,7 +356,59 @@ harness folder, the state folder, the spend feed), so tests never touch
 write"; not ready with state `missing` is "builds on first use" (Chisel
 0.26: its first call analyses); other states get `Readiness::line()`;
 tools older than `ready.since` share one line. A store whose backend is
-ready is left out of "call harness_init".
+ready is left out of "call harness_init". Without a saved readiness check
+(a sub-agent's brief with no session start in the last 6 hours) a missing
+store is "made by the first note, rule or claim; harness_init only if that
+call fails": the tools make their stores on the first write since 0.6.0,
+and the old "call harness_init" line sent agents to a step they did not
+need. A tool's `summary` and `fix` are kept whole up to 1000 characters
+(`harness_status` shows them); the brief shows a summary of at most 200
+characters, cut at a sentence end naming `harness_status`, and a longer
+`fix` not at all (a call cut short is wrong), naming it.
+
+**Whole lines or none** (`mh_core::text`, field report of 2026-12-09,
+item 4 of its second entry). Every text the harness puts on one line of a
+brief (an error, a rule's or claim's summary, a log heading, a refused
+store, a plan's objective or next step, a seal, a readiness summary) is
+shown whole when it fits its room; else cut after the last sentence or
+clause end that fits (`.`, `!`, `?`, `;` before a space), with "(cut;
+<call> gives the rest)"; else left out with "(too long to show; <call>
+gives it)". Nothing ends inside a word. A section that does not fit drops
+whole lines (`assemble`, as before). The tools' own summaries are at most
+200 characters (Relatum, Libellus, Adsertio), so a cut there is for a
+damaged note.
+
+**Under the hook text limit** (`hook::fit_reply`, `hook::BRIEF_ROOM`).
+Claude Code keeps a hook's `additionalContext` or `systemMessage` of more
+than 10,000 characters (JavaScript length: UTF-16 units) in a file and
+shows the model the path and a 2,000-character preview, without asking it
+to read the file; there is no setting to raise it. So the session-start
+brief (every source: startup, resume, clear, compact) is assembled within
+9,500 characters whatever `brief.budget_chars` says (it stays 8,000 by
+default, up to 100,000 for `harness_brief` and `mem-harness brief`), and a
+sub-agent's brief within 9,500 less its identity line and role card: fewer
+whole lines, each section's trim marker naming its tool. Every reply then
+passes one guard in `run_hook_with`: a capped field still over the limit
+keeps its whole lines that fit and ends with one line saying how many
+were left out and that `harness_brief` and `harness_status` have them.
+PreCompact's plain stdout is not capped by Claude Code and is not touched.
+
+**Record files and Libellus's state** (`mh_hooks::drift`). Libellus ages
+its own lines and says when its state note is older than its newest
+decision; it cannot see the project's files. The main agent's brief (and
+`harness_brief` for it) gets one Setup line when a record file, a
+`brief.save_paths` entry naming one file (`HANDOFF.md`, `ROADMAP.md`,
+`DESIGN.md` by default; patterns with `*` are not read), changed more than
+24 hours after the newest state note (`kind: context`) of `main_agent`
+under `.libellus/agents/<main>/notes/**`, newest by `created` then `seq`
+as Libellus orders them. The notes are listed once and read newest-changed
+first, 2 KB each, and the scan stops at the first file older than the best
+note's `created` (a note's file is never older than its creation, with 5 s
+for disagreeing clocks). It runs on its own thread beside the sections.
+Measured on a copy of a live store (331 notes, Windows, release): 1.2 ms
+with the files' own times; 13 ms when every file has the same time (a
+fresh copy or clone), when it reads them all. A file's change time is what
+is compared, so a fresh clone can name a record that did not change.
 
 **Jobs** reach the main agent only: an inbox record does not say which
 agent started the job, and a sub-agent blocked on its call gets the result
@@ -456,6 +508,19 @@ role cards already carry these moments. The stamp
 text is built; a call that is not an edit does no file work, a later edit
 one existence check.
 
+**Tools the short list hides** (`Config::unlisted_line`,
+`Templates::fill_named`). With `listed_tools` set, an agent cannot call a
+tool Claude Code was not shown, so a role card, the first-edit hint and a
+`harness_template` text that name such a tool end with one line: "Not in
+your tool list, so run them through harness_call {tool, arguments}: a, b."
+(the tools the kept lines name, each once; the `harness_*` tools are always
+listed). Writing each name as a `harness_call` would cost a few words per
+name and read worse; one line names exactly which ones. The server's
+instructions put routes to listed tools first and the others after one
+line, "Not in your tool list; run these through harness_call:", which is
+dropped first when the instructions are too long. Without a short list
+nothing changes.
+
 **Role cards.** `Templates::role_for(agent_type)`: `templates.roles`
 (any case), then `config::ROLE_WORDS` in the type (review, audit ->
 reviewer; skeptic, check, judge -> checker; finish, runner -> finisher;
@@ -532,15 +597,25 @@ under a heading ends at a heading of the same or a higher level or at a
 numbered label; one under a numbered label ends at any heading or numbered
 label (bold lines inside either are sub-headings); one under a bold label
 ends at any label. Each line has control characters and runs of spaces
-collapsed before it is clipped to 200 characters. Lines already saved as a
+collapsed. A line of at most 200 characters is the note's summary; a longer
+one gets its sentences that fit as the summary (else its words that fit,
+with `…`) and the whole line as the note's `body` (Libellus takes `body` in
+a batch item), so nothing is lost and no summary ends inside a word. Lines
+already saved as a
 `from-compact` note of `main` (the next summary repeats the last list),
 and repeats within one summary, are skipped: `libellus ls` is read page by
 page with its `next_before_id` cursor (2000 notes a page, halved when a
 page is too large to read whole), stopping once every line was found, and
 at most 40 notes are read with `libellus get` for their tags. If that
 check cannot finish, the lines are saved anyway and the report says so.
-If Libellus refuses the batch (non-zero exit), each line is retried
-alone; a batch that timed out or could not start is not retried. The
+If Libellus refuses the whole batch (non-zero exit, Libellus 1.7 and
+older), each line is retried alone. Libellus 1.8 writes the good items of
+a batch, exits 0, and lists the others under `refused` (`index`, `reason`,
+`limit` when one was broken): only those are looked at, never one that was
+written. One refused for a `limit` its summary passed is sent once more,
+alone, with the summary cut to the limit at a word end (the body still
+whole); any other is reported with its reason. A batch that timed out or
+could not start is not retried. The
 whole PostCompact stops after 30 seconds and reports what it did not
 save.
 

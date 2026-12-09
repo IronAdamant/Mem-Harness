@@ -170,11 +170,17 @@ pub fn ask(
     ])
 }
 
-/// `harness_template`: the text of `kind` with tool names and context
-/// numbers filled in. A line naming a tool that is not on in this session
-/// is left out, so the text never points at a missing tool.
+/// `harness_template`: the text of `kind` with tool names filled in. A
+/// line naming a tool that is not on in this session is left out, so the
+/// text never points at a missing tool; with a short list (`listed_tools`)
+/// a last line names the tools it hides and says to run them through
+/// `harness_call`.
 pub fn template(cfg: &Config, on: &dyn Fn(&str) -> bool, kind: &str) -> Result<String, String> {
-    cfg.templates.fill(kind, on)
+    let (text, named) = cfg.templates.fill_named(kind, on)?;
+    Ok(match cfg.unlisted_line(&named) {
+        Some(line) => format!("{text}\n{line}"),
+        None => text,
+    })
 }
 
 fn group(n: u64) -> String {
@@ -575,6 +581,44 @@ mod tests {
             .contains("judge, fail closed"));
         let e = template(&cfg, &all, "poet").unwrap_err();
         assert!(e.contains("builder"), "{e}");
+    }
+
+    /// With a short list, a template ends with one line naming the tools
+    /// it names that the list hides, each once, and how to reach them.
+    #[test]
+    fn templates_say_how_to_reach_tools_the_short_list_hides() {
+        let mut cfg = Config::builtin();
+        let all = |_: &str| true;
+        cfg.listed_tools = Some(vec!["stele_*".into(), "probatio_*".into()]);
+        let card = template(&cfg, &all, "builder").unwrap();
+        let last = card.lines().last().unwrap();
+        assert!(
+            last.starts_with(
+                "Not in your tool list, so run them through harness_call {tool, arguments}: "
+            ),
+            "{last}"
+        );
+        let named: Vec<&str> = last
+            .rsplit(": ")
+            .next()
+            .unwrap()
+            .trim_end_matches('.')
+            .split(", ")
+            .collect();
+        assert!(
+            named.iter().all(|t| !t.starts_with("stele_")
+                && !t.starts_with("probatio_")
+                && !t.starts_with("harness_")),
+            "{last}"
+        );
+        let mut once = named.clone();
+        once.dedup();
+        assert_eq!(named, once);
+        assert!(named.iter().all(|t| card.matches(t).count() >= 2), "{card}");
+        cfg.listed_tools = None;
+        assert!(!template(&cfg, &all, "builder")
+            .unwrap()
+            .contains("harness_call"));
     }
 
     #[test]
