@@ -2779,3 +2779,36 @@ fn the_allow_list_names_listed_tools_and_ask_offers_harness_call() {
         .contains(r#"harness_call {"tool": "alpha_take_lock""#));
     h.finish();
 }
+
+/// The server keeps what each backend listed, under the disable list it
+/// was started with, in `<data>/tools/<backend>.json` (`mh_core::offered`):
+/// the hooks read it to leave out a tool switched off through its group.
+#[test]
+fn each_backends_offered_tools_are_saved_for_the_hooks() {
+    let dir = scratch("offered");
+    let (a, r, b) = three();
+    let h = start_opts(cfg(), vec![], vec![a, r, b], data_opts(&dir));
+    h.init();
+    let names = h.tool_names(1);
+    let data = dir.join("data");
+    let c = cfg();
+    for backend in ["alpha", "beta"] {
+        let disabled = c.disabled_in(backend);
+        wait_for("the offered-tools file", || {
+            mh_core::offered::load(&data, backend, &disabled).is_some()
+        });
+        let saved = mh_core::offered::load(&data, backend, &disabled).unwrap();
+        let listed: Vec<String> = names
+            .iter()
+            .filter(|n| n.starts_with(&format!("{backend}_")))
+            .cloned()
+            .collect();
+        assert_eq!(saved, listed, "{backend}");
+        assert!(data.join("tools").join(format!("{backend}.json")).is_file());
+        // Saved under another disable list: not trusted.
+        let other = vec!["something-else".to_string()];
+        assert!(mh_core::offered::load(&data, backend, &other).is_none());
+    }
+    h.finish();
+    let _ = std::fs::remove_dir_all(&dir);
+}
