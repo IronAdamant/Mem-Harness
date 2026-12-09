@@ -12,18 +12,21 @@ pub const INSTRUCTIONS_MAX: usize = 2000;
 /// rules after compaction. Never longer than [`INSTRUCTIONS_MAX`] bytes:
 /// route lines that do not fit are dropped and the last line says so.
 pub fn instructions(cfg: &Config) -> String {
+    // With a short list (`listed_tools`) the tools that are not listed
+    // are said in the same sentence, so few route lines make way for it.
+    let ask = if cfg.listed_tools.is_some() {
+        "Unsure which tool, or it is not listed? harness_ask(question) names it, schema included; \
+         harness_call {tool, arguments} runs one not listed."
+    } else {
+        "Unsure which tool? harness_ask(question) names it, schema included."
+    };
     let head = format!(
         "Mem-Harness fronts {} tool servers as one; tool names are <backend>_<tool>. \
          harness_status says per backend whether it can answer for this project, and the fix if not. \
-         Unsure which tool? harness_ask(question) names it, schema included.",
+         {ask}",
         cfg.backends.len()
     );
     let mut tail_lines: Vec<&str> = Vec::new();
-    if cfg.listed_tools.is_some() {
-        tail_lines.push(
-            "This project lists a short list of tools; every other tool that is on (some named below) is one step away: harness_ask gives its schema, harness_call {tool, arguments} runs it.",
-        );
-    }
     if cfg.backend("hub").is_some() {
         tail_lines.push(
             "Hub locks matter only when several agents share one working tree; with a worktree each, skip them.",

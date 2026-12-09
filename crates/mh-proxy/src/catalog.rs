@@ -24,6 +24,10 @@ pub enum Target {
     Backend(usize, String),
 }
 
+/// How many of the read-only tools the short list hides
+/// [`ReadOnly::not_listed_line`] names.
+const NOT_LISTED_SHOWN: usize = 8;
+
 /// The read-only subset of the catalog (see [`Catalog::read_only`]).
 pub struct ReadOnly {
     /// `harness` first, then each backend, with its read-only exposed names.
@@ -55,14 +59,22 @@ impl ReadOnly {
     /// The line that says which read-only tools the short list hides,
     /// with the fix; `None` when it hides none.
     pub fn not_listed_line(&self) -> Option<String> {
-        (!self.not_listed.is_empty()).then(|| {
+        let n = self.not_listed.len();
+        (n > 0).then(|| {
+            let mut names = self.not_listed[..n.min(NOT_LISTED_SHOWN)].join(", ");
+            if n > NOT_LISTED_SHOWN {
+                names.push_str(&format!(
+                    " and {} more (mem-harness read-only-tools --json lists them)",
+                    n - NOT_LISTED_SHOWN
+                ));
+            }
+            let (are, it, them) = if n == 1 {
+                (" is", "it", "it")
+            } else {
+                ("s are", "the ones it needs", "them")
+            };
             format!(
-                "{} read-only tool{} not listed (listed_tools), so not in the allow-list: {}; add {} to listed_tools for a reviewer to call {}",
-                self.not_listed.len(),
-                if self.not_listed.len() == 1 { " is" } else { "s are" },
-                self.not_listed.join(", "),
-                if self.not_listed.len() == 1 { "it" } else { "the ones it needs" },
-                if self.not_listed.len() == 1 { "it" } else { "them" },
+                "{n} read-only tool{are} not listed (listed_tools), so not in the allow-list: {names}; add {it} to listed_tools for a reviewer to call {them}"
             )
         })
     }
@@ -334,5 +346,37 @@ impl Catalog {
         out.sort();
         out.truncate(3);
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The line stays short in harness_status: a count, the first few
+    /// names, and where the rest are.
+    #[test]
+    fn the_not_listed_line_names_a_few_and_says_where_the_rest_are() {
+        let ro = |n: usize| ReadOnly {
+            by_backend: Vec::new(),
+            unknown: Vec::new(),
+            server: "mem-harness".into(),
+            not_listed: (0..n).map(|i| format!("t_{i}")).collect(),
+        };
+        assert_eq!(ro(0).not_listed_line(), None);
+        assert_eq!(
+            ro(1).not_listed_line().unwrap(),
+            "1 read-only tool is not listed (listed_tools), so not in the allow-list: t_0; add it to listed_tools for a reviewer to call it"
+        );
+        let line = ro(NOT_LISTED_SHOWN + 3).not_listed_line().unwrap();
+        assert!(
+            line.starts_with("11 read-only tools are not listed"),
+            "{line}"
+        );
+        assert!(
+            line.contains("t_7 and 3 more (mem-harness read-only-tools --json lists them)"),
+            "{line}"
+        );
+        assert!(!line.contains("t_8"), "{line}");
     }
 }

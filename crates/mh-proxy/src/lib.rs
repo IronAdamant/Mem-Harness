@@ -244,6 +244,23 @@ mod tests {
         );
     }
 
+    /// With a short list the instructions say in one sentence how to reach
+    /// the tools that are not listed, and still fit.
+    #[test]
+    fn short_list_instructions_name_harness_call_and_fit() {
+        let mut cfg = Config::builtin();
+        assert!(!instructions(&cfg).contains("harness_call"));
+        cfg.listed_tools = Some(vec!["vigil_*".into()]);
+        let text = instructions(&cfg);
+        assert!(text.len() <= INSTRUCTIONS_MAX, "{} bytes", text.len());
+        assert!(
+            text.contains("harness_call {tool, arguments} runs one not listed"),
+            "{text}"
+        );
+        assert!(text.contains("locks: hub") && text.contains("-> stele_find_references"));
+        assert!(text.ends_with("never rely on remembered ones."));
+    }
+
     #[test]
     fn long_instructions_are_cut_at_a_line() {
         let mut cfg = Config::builtin();

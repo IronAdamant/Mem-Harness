@@ -605,8 +605,9 @@ fn cmd_read_only(rest: &[String]) -> Result<(), String> {
             ("read_only_tools", ro.to_value()),
             ("allow_list", Value::str(ro.allow_line())),
         ]);
-        if let Some(line) = ro.not_listed_line() {
-            v.set("read_only_not_listed", Value::str(line));
+        if !ro.not_listed.is_empty() {
+            let names = ro.not_listed.iter().cloned().map(Value::str).collect();
+            v.set("read_only_not_listed", Value::Array(names));
         }
         let failed: Vec<Value> = lists
             .iter()
@@ -659,9 +660,11 @@ fn cmd_used_tools(rest: &[String]) -> Result<(), String> {
                     top = n;
                 }
             }
-            other => return Err(format!(
+            other => {
+                return Err(format!(
                 "unexpected argument {other:?}; used-tools takes --sessions N, --top N and --json"
-            )),
+            ))
+            }
         }
     }
     let root = project::root()?;

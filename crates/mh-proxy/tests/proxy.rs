@@ -2426,7 +2426,7 @@ fn a_short_list_lists_only_its_tools_and_the_harness_tools() {
         ]
     );
     assert!(
-        instructions_of(&h).contains("harness_call {tool, arguments} runs it"),
+        instructions_of(&h).contains("harness_call {tool, arguments} runs one not listed"),
         "{}",
         instructions_of(&h)
     );
