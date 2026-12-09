@@ -258,14 +258,16 @@ what to call if not (for example `stele_index` on an empty index).
 | `mem-harness ownership` | Which tool owns each feature, and what is hidden where |
 | `mem-harness doctor` | Config, project, every backend binary, each backend's readiness, tools without annotations |
 | `mem-harness read-only-tools [--json]` | The allow-list line of read-only tools, to paste into an agent definition |
+| `mem-harness used-tools [--sessions N] [--top N] [--json]` | This project's tools by calls in its newest N saved sessions (default all kept, 20), and the `listed_tools` setting of the top N (default 12), ready to paste |
 | `mem-harness print-config` | The built-in `harness.json` |
 
 In a session:
 
 | Tool | Answers |
 |---|---|
-| `harness_status` | Per backend: `ready` (true, false, or null when it cannot be asked), `state`, `summary`, `fix`; whether its server is up; `read_only_tools` and `allow_list`; jobs the harness is waiting on; calls this session; `seal_feed` (seals recorded in the hub, and the last one refused) |
-| `harness_ask` | "Which tool answers this?" in your own words; up to three tools, each with its input schema |
+| `harness_status` | Per backend: `ready` (true, false, or null when it cannot be asked), `state`, `summary`, `fix`; whether its server is up; `tools` (how many are listed of how many are on, and short-list entries that match nothing); `read_only_tools` and `allow_list`; jobs the harness is waiting on; calls this session; `seal_feed` (seals recorded in the hub, and the last one refused) |
+| `harness_ask` | "Which tool answers this?" in your own words; up to three tools, each with its input schema. A tool the short list leaves out comes with the `harness_call` that runs it |
+| `harness_call` | Only with a short list: runs a tool that is on but not listed, `{tool, arguments}`, with the same reply and errors as the tool itself |
 | `harness_template` | Role cards (`builder`, `reviewer`, `finisher`, `checker`), a builder's `handback`, a narrowed `review` brief, the `lead`'s loop, with this session's tool names |
 | `harness_lint_brief` | How much a brief makes an agent read: the files it names, about how many tokens (bytes / 4), the largest |
 | `harness_brief` | The brief, read fresh |
@@ -309,9 +311,10 @@ The config is read in three layers:
    use `mem-harness print-config | Set-Content -Encoding utf8 $HOME\.mem-harness\harness.json`.
 2. **The project's:** `<project>/.mem-harness/harness.json`, laid over yours.
    Claude Code may open any repository, so this file may only pick one of
-   your profiles (`profile`), change `brief` settings, and set `main_agent`.
+   your profiles (`profile`), change `brief` settings, set `main_agent`, and
+   set the short list (`listed_tools`, which only hides tools from the list).
    Anything else is refused with an error, because it could run commands,
-   hide tools, or put text in the instructions the model reads.
+   switch tools off, or put text in the instructions the model reads.
 3. **`MEM_HARNESS_PROFILE`** picks the profile. `lean` is the default, and
    `full` shows every tool that is not a duplicate.
 
@@ -361,6 +364,48 @@ The harness's own files for a project are under
 JSON file each) and `usage/` (calls per backend and tool, one file per
 session, the last 20 kept). The counts are per session: MCP does not say
 which agent made a call.
+
+### A short list of tools per project
+
+Every session lists about 150 tools by name, and a project may use a
+dozen. `listed_tools` (your config or the project's
+`.mem-harness/harness.json`) names the ones to list; every other tool that
+is on stays one step away:
+
+```json
+{ "listed_tools": ["vigil_*", "libellus_note", "libellus_get", "libellus_board", "relatum_new", "relatum_get"] }
+```
+
+- An entry is a tool's name as the agent sees it (`stele_find_references`,
+  not `mcp__mem-harness__...`), or a prefix ending in `*` (`vigil_*`).
+- `tools/list` then holds the tools that are on and match an entry, plus
+  the harness's own `harness_*` tools, which are always listed. Unset, every
+  tool is listed, as before. `[]` lists only the harness's own tools.
+- `harness_call {tool, arguments}` runs a tool that is not listed, exactly
+  as a direct call would: same arguments, reply and errors; the calls are
+  counted under the tool's own name, and note and rule writes, jobs and the
+  `harness_init` hint work as for a direct call. `harness_ask` answers with
+  an unlisted tool's schema and the `harness_call` to make; a question that
+  names an unlisted tool gets that tool first. The server's instructions
+  say so in one sentence.
+- The list can only hide. A tool that the profile, the ownership table,
+  a backend's switch or `hide_tools` turned off is not listed and not
+  reached by `harness_call`, whatever the list names.
+- An entry that matches no tool that is on is reported by `harness_status`
+  (`tools.unmatched`) and `mem-harness doctor`, with why: a misspelled
+  name, a backend that has not listed its tools yet, or no such backend.
+- `mem-harness used-tools` reads the project's saved call counts and prints
+  the tools by calls and the setting of the top 12, ready to paste.
+- **Reviewers' allow-lists.** An agent can call only the tools Claude Code
+  was shown, so `allow_list` and `mem-harness read-only-tools` name only
+  listed read-only tools. The read-only tools the short list hides are
+  named beside it (`read_only_not_listed`, a `#` line, a `doctor`
+  warning): add the ones a reviewer needs to `listed_tools`.
+  `harness_call` is never in an allow-list: it reaches tools that write.
+
+Measured with the built-in config (all 11 backends, profile `lean`):
+`tools/list` is 135,062 bytes for 157 tools; with a twelve-tool list it is
+16,994 bytes for 19 tools (the 12 and the 7 `harness_*` tools).
 
 ### Where the tools keep their data
 

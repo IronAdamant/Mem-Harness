@@ -30,7 +30,7 @@ memories that survive compaction.
 | `mh-hooks` | Claude Code hook handling, the merged compaction brief, `ready` (readiness checks), `hub` (the write gate, root registration, the plan section) |
 | `mh-proxy` | the MCP server Claude Code talks to; fronts every backend plus native tools; uses `mh-hooks` for readiness and store lookups |
 | `mh-sys` | the only OS calls: `signal_group`, `signal`, `become_subreaper` (Linux), `descendants` |
-| `mem-harness` | the binary: `mcp`, `hook`, `brief`, `init`, `ownership`, `doctor`, `read-only-tools`, `install`, `print-config` |
+| `mem-harness` | the binary: `mcp`, `hook`, `brief`, `init`, `ownership`, `doctor`, `read-only-tools`, `used-tools`, `install`, `print-config` |
 
 `mh-core` also holds `inbox` (finished-job records) and `usage` (calls per
 session): the proxy writes both, the hooks read them.
@@ -78,8 +78,10 @@ for every tool.
 may name commands, hide tools or write text the model reads (`routes`,
 `templates` and `server_name` included). The project's
 `.mem-harness/harness.json` is an overlay limited to `PROJECT_KEYS`
-(`profile`, `brief`, `main_agent`), because Claude Code may open any
-repository. `$MEM_HARNESS_PROFILE` is applied last.
+(`profile`, `brief`, `main_agent`, `listed_tools`), because Claude Code may
+open any repository. `listed_tools` is there because it carries no text and
+can only hide tools from the list (see The short list). `$MEM_HARNESS_PROFILE`
+is applied last.
 Every problem is an `Err`, never a panic.
 
 Adding things without code:
@@ -159,6 +161,16 @@ ones). A backend that lists tools but marks none (true or false) is
 Grep, mcp__<server_name>__<tool>, ...`: single names, since the permission
 system refuses the server wildcard in an agent definition.
 
+With a short list, the allow-list names only listed tools: an agent can
+call only what Claude Code was shown, so naming an unlisted tool admits
+nothing, and `harness_call` (not read-only) would admit every tool. The
+read-only tools the list hides are `ReadOnly::not_listed`;
+`not_listed_line` (the count, the first 8 names, the fix: add them to
+`listed_tools`) goes in `harness_status.read_only_not_listed`, a `#` line
+of `read-only-tools` and a `doctor` warning; `read-only-tools --json`
+gives the whole list. Keeping read-only tools out of the hiding was
+rejected: about half the tools are read-only, so the list would stay long.
+
 ## Jobs and the inbox (contract C6)
 
 After a backend reply reaches the client, the proxy reads its payload
@@ -194,13 +206,17 @@ exposed tool. `mh_core::usage::save` writes `_harness/usage/<start
 ms>-<pid>.json` at start, at most every `Options::usage_every` (60 s) while
 calls come in, and with `ended: true` at shutdown; the newest 20 are kept.
 `usage::previous` is the newest ended session. MCP does not say which
-agent made a call, so the counts are per session.
+agent made a call, so the counts are per session. A `harness_call` is
+counted once, under the tool it ran. `usage::tool_totals` adds the calls
+per tool over sessions (`harness_*` left out) for `mem-harness used-tools`,
+which reads the newest `--sessions N` (default all kept) and prints the
+setting of the top `--top N` (default 12).
 
 ## Native tools
 
-`harness_status`, `harness_ask`, `harness_lint_brief` and (when
-`templates.texts` has any) `harness_template` are built into the proxy
-(`server::builtin_defs`); `harness_brief` and `harness_init` come from the
+`harness_status`, `harness_ask`, `harness_lint_brief`, (when
+`templates.texts` has any) `harness_template` and (when `listed_tools` is
+set) `harness_call` are built into the proxy (`server::builtin_defs`); `harness_brief` and `harness_init` come from the
 binary as `NativeTool`s. `harness_ask` scores each route's `question` and
 `phrases` by shared words (lower case, stop words dropped, `-ing`, `-ed`,
 `-es`, `-s` stripped from longer words; a phrase found whole scores more)
@@ -212,6 +228,53 @@ with `:12`, `:12-40` or `#L12-L40` ranges, that are files under the project
 (folders are listed, not counted), and estimates tokens as bytes / 4.
 When a store tool (a `stores` entry's `tool`) answers `isError` and its
 store is absent, the answer gains a line naming `harness_init`.
+
+## The short list (`listed_tools`)
+
+A field report (2026-12-09): about 150 tools are listed every session, the
+lead used six, and their schemas are gone after a context cut. The setting
+is a list of exposed names or `<prefix>*` (letters, digits, `_`, `-`; one
+`*`, last; at most 200; a `mcp__...` full name is refused with the bare
+name), in the user's config or a project file (the project's replaces the
+user's). `null` or absent is no short list.
+
+- `Catalog::build` keeps two lists: `tools`, every tool that is on (what
+  `harness_ask`, `harness_call`, the read-only subset and the counts see),
+  and `listed`, what `tools/list` returns: natives always, a backend's
+  tool when `Config::short_listed` matches its exposed name. The list is
+  asked only about names already exposed (after ownership, profile,
+  `disable`, `hide_tools`, `only_tools`), so it can never add one.
+  `Catalog::json` is `listed`'s, so `notifications/tools/list_changed` is
+  sent only when a listed tool comes or goes. The setting itself is read
+  once at start, so it never changes the list while the server runs.
+- `harness_call {tool, arguments}` is unwrapped at the top of `on_call`:
+  the name and arguments become the tool's own (absent or `null`
+  arguments are `{}`, as for a direct call; `_meta` and the request id are
+  the call's), and the rest of the path is the direct call's: the fetch of
+  a starting or failed backend, the in-flight id and its cancel token, the
+  count under the tool's name, the job watch and collection, the seal
+  feed, the `harness_init` hint, and the -32602 "unknown tool" error for a
+  tool that is off. A `harness_call` without a `tool`, or naming itself,
+  is an `isError` result with the fix, counted as `harness_call`.
+- `harness_ask` adds `not_listed` (the `harness_call` to make) to an
+  unlisted tool, and puts first any unlisted tool whose exact name is in
+  the question. Without a short list nothing is unlisted, so its answers
+  are as before.
+- The instructions' `harness_ask` sentence becomes "Unsure which tool, or
+  it is not listed? ... harness_call {tool, arguments} runs one not
+  listed." With the built-in config two route lines give way to it under
+  `INSTRUCTIONS_MAX` (`harness_ask` still has every route).
+- `Catalog::unmatched` reports each entry that matches no tool that is on:
+  under a backend that has not listed its tools (still starting, failed)
+  it says so; else "matches no tool that is on in <backend>", "names no
+  backend", or, for `harness_*`, that those are always listed.
+  `harness_status.tools` is `{listed, on, listed_tools, unmatched}`
+  (`Catalog::listing_value`); `doctor` prints the same as lines.
+
+Measured on Windows, debug build, the built-in config with all eleven
+backends installed (profile `lean`): `tools/list` is 135,062 bytes for 157
+tools; with a twelve-tool list, 16,994 bytes for 19 (the 12 and the 7
+harness tools); with `[]`, 3,581 bytes for the 7.
 
 ## Contracts between crates
 
@@ -239,6 +302,7 @@ pub fn serve_with<R, W>(cfg: Config, natives: Vec<NativeTool>, make_backends: im
 }
 pub fn serve_with_options<R, W>(/* serve_with's arguments */, opts: Options) -> Result<(), String>;
 pub fn read_only(cfg: &Config, natives: &[NativeTool], backends: &[(&str, &[Value])]) -> ReadOnly;
+pub fn listing(cfg: &Config, natives: &[NativeTool], backends: &[(&str, &[Value])], down: &[(String, String)]) -> Value; // harness_status.tools
 
 // mh-hooks::ready
 pub struct Readiness { pub backend: String, pub cli: String, pub ready: Option<bool>, pub state: String, pub summary: String, pub fix: Option<String>, pub version: Option<String> }

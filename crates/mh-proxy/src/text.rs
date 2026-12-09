@@ -95,7 +95,8 @@ pub fn status_def() -> Value {
             Value::str(
                 "Can each backend answer for this project? Per backend: `ready` (true, false, or null when unknown), \
                  its `state`, a one-line `summary` and the `fix` call; whether its server is up, its last error, \
-                 version and tool count, what is hidden there. Also `read_only_tools` and `allow_list`: the line \
+                 version and tool count, what is hidden there. Also `tools` listed of those on, \
+                 `read_only_tools` and `allow_list`: the line \
                  to paste into an agent definition for a reviewer; `jobs` the harness is waiting on; calls this \
                  session. Call it at session start and when a tool is missing, fails or answers empty.",
             ),
