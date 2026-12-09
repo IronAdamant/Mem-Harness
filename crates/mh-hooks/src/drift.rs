@@ -32,6 +32,8 @@ const MAX_NAMED: usize = 3;
 pub struct StateNote {
     pub id: String,
     pub created: u64,
+    /// Libellus's order inside one second (absent before Libellus 1.2).
+    pub seq: u64,
 }
 
 fn mtime(p: &Path) -> Option<u64> {
@@ -57,9 +59,9 @@ pub fn record_files(cfg: &Config, project: &Path) -> Vec<(String, u64)> {
     out
 }
 
-/// `kind` and `created` from a note's frontmatter (the first lines
-/// between `---` markers).
-fn head(path: &Path) -> Option<(String, String)> {
+/// `kind`, `created` and `seq` (0 when absent) from a note's frontmatter
+/// (the first lines between `---` markers).
+fn head(path: &Path) -> Option<(String, String, u64)> {
     use std::io::Read;
     let mut buf = vec![0; HEAD_BYTES];
     let mut f = std::fs::File::open(path).ok()?;
@@ -69,7 +71,7 @@ fn head(path: &Path) -> Option<(String, String)> {
     if lines.next()?.trim() != "---" {
         return None;
     }
-    let (mut kind, mut created) = (None, None);
+    let (mut kind, mut created, mut seq) = (None, None, 0);
     for l in lines {
         if l.trim() == "---" {
             break;
@@ -78,9 +80,11 @@ fn head(path: &Path) -> Option<(String, String)> {
             kind = Some(v.trim().to_string());
         } else if let Some(v) = l.strip_prefix("created:") {
             created = Some(v.trim().to_string());
+        } else if let Some(v) = l.strip_prefix("seq:") {
+            seq = v.trim().parse().unwrap_or(0);
         }
     }
-    Some((kind?, created?))
+    Some((kind?, created?, seq))
 }
 
 /// Every `.md` file under `dir` (notes may sit in sub-folders), with its
@@ -107,13 +111,13 @@ fn note_files(dir: &Path, out: &mut Vec<(PathBuf, u64)>) {
     }
 }
 
-/// The newest state note (`kind: context`, by `created`) of `agent` in
-/// the Libellus store `store`.
+/// The newest state note (`kind: context`, by `created`, then `seq`, as
+/// Libellus orders them) of `agent` in the Libellus store `store`.
 pub fn newest_state(store: &Path, agent: &str) -> Option<StateNote> {
     let notes = store.join("agents").join(agent).join("notes");
     let mut files = Vec::new();
     note_files(&notes, &mut files);
-    files.sort_by(|a, b| b.1.cmp(&a.1));
+    files.sort_by_key(|f| std::cmp::Reverse(f.1));
     let mut best: Option<StateNote> = None;
     for (path, modified) in files {
         // A file older than the best note's `created` cannot hold a newer
@@ -121,13 +125,17 @@ pub fn newest_state(store: &Path, agent: &str) -> Option<StateNote> {
         if best.as_ref().is_some_and(|b| modified + 5 < b.created) {
             break;
         }
-        let Some((kind, created)) = head(&path) else {
+        let Some((kind, created, seq)) = head(&path) else {
             continue;
         };
         let Some(created) = mh_core::inbox::parse_utc(&created) else {
             continue;
         };
-        if kind != "context" || best.as_ref().is_some_and(|b| b.created >= created) {
+        if kind != "context"
+            || best
+                .as_ref()
+                .is_some_and(|b| (b.created, b.seq) >= (created, seq))
+        {
             continue;
         }
         let id = path
@@ -136,7 +144,7 @@ pub fn newest_state(store: &Path, agent: &str) -> Option<StateNote> {
             .with_extension("")
             .to_string_lossy()
             .replace('\\', "/");
-        best = Some(StateNote { id, created });
+        best = Some(StateNote { id, created, seq });
     }
     best
 }
@@ -159,7 +167,7 @@ pub fn line_for(records: &[(String, u64)], state: &StateNote, agent: &str) -> Op
     if later.is_empty() {
         return None;
     }
-    later.sort_by(|a, b| b.1.cmp(&a.1));
+    later.sort_by_key(|r| std::cmp::Reverse(r.1));
     let newest = later[0].1;
     let names: Vec<&str> = later
         .iter()
@@ -238,10 +246,29 @@ mod tests {
             s,
             StateNote {
                 id: "sub/state-b".into(),
-                created: t0 + 2 * day
+                created: t0 + 2 * day,
+                seq: 0,
             }
         );
         assert_eq!(newest_state(&dir.join(".libellus"), "other"), None);
+        // Two state notes in the same second: the higher `seq` is newer,
+        // as Libellus orders them (seen in a real store).
+        let same = dir.join(".libellus/agents/two/notes");
+        std::fs::create_dir_all(&same).unwrap();
+        for (id, seq) in [("later", 9), ("earlier", 7)] {
+            let when = mh_core::inbox::utc(UNIX_EPOCH + Duration::from_secs(t0));
+            let p = same.join(format!("{id}.md"));
+            std::fs::write(
+                &p,
+                format!("---\nkind: context\ncreated: {when}\nseq: {seq}\n---\n"),
+            )
+            .unwrap();
+            set_mtime(&p, t0);
+        }
+        assert_eq!(
+            newest_state(&dir.join(".libellus"), "two").unwrap().id,
+            "later"
+        );
 
         // HANDOFF.md changed three days after it: one line naming both.
         let cfg = Config::builtin();
@@ -266,6 +293,7 @@ mod tests {
         let state = StateNote {
             id: "s".into(),
             created: 1000,
+            seq: 0,
         };
         let r = |p: &str, t: u64| (p.to_string(), t);
         let recs = [
@@ -280,5 +308,21 @@ mod tests {
             l.starts_with("- B.md, A.md, D.md (+1 more) changed 4d after Libellus's newest state note for lead"),
             "{l}"
         );
+    }
+
+    /// The cost at session start on a real project: `MH_DRIFT_PROJECT`
+    /// names it (the measure in the CHANGELOG).
+    #[test]
+    #[ignore = "times the check on the project MH_DRIFT_PROJECT names"]
+    fn cost_on_a_real_project() {
+        let project = std::path::PathBuf::from(std::env::var("MH_DRIFT_PROJECT").unwrap());
+        let cfg = Config::builtin();
+        let t = std::time::Instant::now();
+        let n = 20;
+        let mut said = None;
+        for _ in 0..n {
+            said = line(&cfg, &project);
+        }
+        println!("{:?} per check; {said:?}", t.elapsed() / n);
     }
 }
