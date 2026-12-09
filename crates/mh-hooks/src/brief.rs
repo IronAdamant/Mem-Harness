@@ -568,6 +568,9 @@ pub struct Extras<'a> {
     /// Work run beside the sections whose problems go under `## Setup`
     /// (session start registers `main` with the hub).
     pub setup: Option<&'a SetupFn<'a>>,
+    /// The most characters the brief may take when that is less than
+    /// `brief.budget_chars`: a hook's room under Claude Code's limit.
+    pub max_chars: Option<usize>,
 }
 
 /// Work run beside the sections; returns lines for the Setup section.
@@ -620,7 +623,10 @@ pub fn compose_brief_extras(
         sections.push(Section::new(30, "harness_status", lines));
     }
     sections.extend(built.into_iter().flatten());
-    assemble(agent, &sections, cfg.brief.budget_chars)
+    let budget = extras
+        .max_chars
+        .map_or(cfg.brief.budget_chars, |m| m.min(cfg.brief.budget_chars));
+    assemble(agent, &sections, budget)
 }
 
 /// Build the brief by running the real tools in `project`, with the

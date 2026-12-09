@@ -80,11 +80,18 @@ pub fn summary(s: &str, max: usize) -> String {
     }
 }
 
-/// `lines` joined by `\n`, as many whole lines as keep the result within
-/// `max` characters, and when some were left out a last line saying how
-/// many and where the rest is (`more`). The cut never falls inside a line.
+/// Characters as Claude Code counts them (JavaScript string length:
+/// UTF-16 units, so a character outside the basic plane counts two).
+pub fn js_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+/// The lines of `text`, as many whole ones from the start as keep the
+/// result within `max` characters ([`js_len`]), and when some were left
+/// out a last line from `more` (given how many) saying where the rest is.
+/// The cut never falls inside a line.
 pub fn whole_lines(text: &str, max: usize, more: &dyn Fn(usize) -> String) -> String {
-    if text.chars().count() <= max {
+    if js_len(text) <= max {
         return text.to_string();
     }
     let lines: Vec<&str> = text.split('\n').collect();
@@ -101,7 +108,7 @@ pub fn whole_lines(text: &str, max: usize, more: &dyn Fn(usize) -> String) -> St
             out.push('\n');
         }
         out.push_str(&tail);
-        if out.chars().count() <= max || keep == 0 {
+        if js_len(&out) <= max || keep == 0 {
             return out;
         }
     }
@@ -159,5 +166,8 @@ mod tests {
         assert_eq!(out, "aaaa\nbbbb\n(3 more)");
         assert!(out.chars().count() <= 18);
         assert_eq!(whole_lines(text, 3, &more), "(5 more)");
+        // Claude Code counts UTF-16 units: an emoji is two.
+        assert_eq!(js_len("a\u{1F600}"), 3);
+        assert_eq!(whole_lines("\u{1F600}\u{1F600}\nb", 4, &more), "(2 more)");
     }
 }

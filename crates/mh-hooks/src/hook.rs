@@ -7,6 +7,68 @@ use mh_json::Value;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// Claude Code's limit for one hook text field (`additionalContext`,
+/// `systemMessage`): a longer one is saved to a file
+/// and the model sees a path and a preview, without being asked to read
+/// it (hooks reference, "JSON output").
+pub const HOOK_TEXT_MAX: usize = 10_000;
+
+/// The room the start hooks give the brief, below [`HOOK_TEXT_MAX`] with
+/// space for the lines around it.
+pub const BRIEF_ROOM: usize = 9_500;
+
+/// The fields of a hook's JSON reply Claude Code caps at [`HOOK_TEXT_MAX`].
+const CAPPED: &[&str] = &["additionalContext", "systemMessage"];
+
+/// The guard on every hook reply: a capped text field longer than
+/// [`HOOK_TEXT_MAX`] keeps its whole lines that fit and ends with one line
+/// saying how many were left out and which calls give them. Plain text
+/// (PreCompact's instructions, which the limit does not cover) is left as
+/// it is.
+pub fn fit_reply(reply: String) -> String {
+    let over = |v: &Value| {
+        v.as_str()
+            .is_some_and(|t| mh_core::text::js_len(t) > HOOK_TEXT_MAX)
+    };
+    let Ok(mut v) = mh_json::parse(&reply) else {
+        return reply;
+    };
+    let fit = |t: &str| {
+        mh_core::text::whole_lines(t, HOOK_TEXT_MAX, &|n| {
+            format!(
+                "- ({n} more lines left out: Claude Code shows a hook at most {} characters; harness_brief gives the brief, harness_status the rest.)",
+                mh_core::config::group_digits(HOOK_TEXT_MAX as u64)
+            )
+        })
+    };
+    let mut changed = false;
+    for key in CAPPED {
+        if let Some(t) = v.get(key).filter(|x| over(x)).and_then(Value::as_str) {
+            let t = fit(t);
+            v.set(key, Value::str(t));
+            changed = true;
+        }
+    }
+    if let Some(h) = v.get("hookSpecificOutput").cloned() {
+        let mut h = h;
+        for key in CAPPED {
+            if let Some(t) = h.get(key).filter(|x| over(x)).and_then(Value::as_str) {
+                let t = fit(t);
+                h.set(key, Value::str(t));
+                changed = true;
+            }
+        }
+        if changed {
+            v.set("hookSpecificOutput", h);
+        }
+    }
+    if changed {
+        v.to_json()
+    } else {
+        reply
+    }
+}
+
 fn output(event: &str, text: &str) -> String {
     Value::obj(vec![(
         "hookSpecificOutput",
@@ -328,11 +390,13 @@ fn session_start(cfg: &Config, project: &Path, stdin: &str, deps: &Deps) -> Stri
         ready: Some(&check),
         news,
         setup: Some(&register),
+        max_chars: Some(BRIEF_ROOM),
     };
     compose_brief_extras(cfg, project, &cfg.main_agent, deps.run, &extras)
 }
 
-/// [`run_hook`] with its outside reach given.
+/// [`run_hook`] with its outside reach given. Every reply passes
+/// [`fit_reply`]: no text field goes past Claude Code's limit.
 pub fn run_hook_with(
     cfg: &Config,
     project: &Path,
@@ -343,6 +407,16 @@ pub fn run_hook_with(
     // This is the short-lived hook process: orphans of its commands may be
     // re-parented here, where a timeout can find them.
     crate::run::adopt_orphans();
+    hook_reply(cfg, project, event, stdin, deps).map(fit_reply)
+}
+
+fn hook_reply(
+    cfg: &Config,
+    project: &Path,
+    event: &str,
+    stdin: &str,
+    deps: &Deps,
+) -> Result<String, String> {
     match event {
         "session-start" => Ok(output(
             "SessionStart",
@@ -412,9 +486,14 @@ pub fn run_hook_with(
             let card = crate::start::role_card(cfg, deps.harness.as_deref(), &kind)
                 .map(|c| format!("{c}\n\n"))
                 .unwrap_or_default();
+            let head = format!("{}\n\n{card}", identity_line(&name));
+            // The brief takes the room the identity line and card leave.
+            let extras = Extras {
+                max_chars: Some(BRIEF_ROOM.saturating_sub(head.chars().count())),
+                ..extras
+            };
             let text = format!(
-                "{}\n\n{card}{}",
-                identity_line(&name),
+                "{head}{}",
                 compose_brief_extras(cfg, project, &name, deps.run, &extras)
             );
             Ok(output("SubagentStart", &text))
@@ -1028,6 +1107,111 @@ mod tests {
             let t = h.get("additionalContext").and_then(Value::as_str).unwrap();
             assert!(t.starts_with(&format!("# Mem-Harness brief for {}", cfg.main_agent)));
         }
+    }
+
+    /// However large `brief.budget_chars` is, the start hooks' text stays
+    /// under Claude Code's 10,000-character limit for hook context, by
+    /// showing fewer whole lines (the brief's own trim, not the guard's).
+    #[test]
+    fn start_hooks_stay_under_the_hook_text_limit() {
+        let (mut cfg, dir) = cfg_project();
+        cfg.brief.budget_chars = 100_000;
+        cfg.brief_sections = vec![mh_core::config::SectionSpec {
+            name: "big".into(),
+            parse: "text".into(),
+            command: "big-cli".into(),
+            args: vec![],
+            weight: 50,
+            heading: "## Big".into(),
+            only_if_exists: String::new(),
+            only_if_store: String::new(),
+            tool: "big_tool".into(),
+        }];
+        let big = |_: &str, _: &[&str], _: &Path, _: Duration| {
+            Ok(crate::CmdOut {
+                code: Some(0),
+                stdout: (0..2000)
+                    .map(|i| format!("- line {i} of a long section, whole\n"))
+                    .collect(),
+                stderr: String::new(),
+            })
+        };
+        let ready = |_: &Config, _: &Path| Vec::new();
+        let deps = Deps {
+            run: &big,
+            ready: &ready,
+            harness: Some(dir.join("_harness_big")),
+            state: dir.join("_state_big"),
+            feed: &no_feed,
+            now: 1_000_000,
+        };
+        for (event, stdin) in [
+            ("session-start", "{\"source\":\"compact\"}"),
+            (
+                "subagent-start",
+                r#"{"agent_type":"mesh-builder","agent_id":"agent-a1b2c3d4e5f6"}"#,
+            ),
+        ] {
+            let out = run_hook_with(&cfg, &dir, event, stdin, &deps).unwrap();
+            let t = context_of(&out);
+            assert!(
+                mh_core::text::js_len(&t) <= HOOK_TEXT_MAX,
+                "{event}: {}",
+                t.len()
+            );
+            assert!(
+                t.contains("- (trimmed; call big_tool for the rest)"),
+                "{event}"
+            );
+            assert!(
+                t.ends_with("instead of repeating them from memory."),
+                "{event}"
+            );
+            assert!(!t.contains("more lines left out"), "{event}");
+            assert!(!t.contains("- line 1999 of"), "{event}");
+        }
+    }
+
+    /// The guard at the one place a hook's reply is made: a capped field
+    /// past the limit keeps its whole lines that fit and says what is left
+    /// out; other fields, a short reply and plain text are untouched.
+    #[test]
+    fn the_reply_guard_keeps_whole_lines_under_the_limit() {
+        let long: String = (0..400).map(|i| format!("- news line {i}\n")).collect();
+        let reply = Value::obj(vec![
+            ("systemMessage", Value::str(long.clone())),
+            ("reason", Value::str("kept")),
+            (
+                "hookSpecificOutput",
+                Value::obj(vec![
+                    ("hookEventName", Value::str("PostToolUse")),
+                    ("additionalContext", Value::str(long.repeat(3))),
+                ]),
+            ),
+        ])
+        .to_json();
+        let v = parse(&fit_reply(reply));
+        let ctx = context_of(&v.to_json());
+        assert!(mh_core::text::js_len(&ctx) <= HOOK_TEXT_MAX);
+        let last = ctx.lines().last().unwrap();
+        assert!(
+            last.starts_with("- (") && last.contains("more lines left out"),
+            "{last}"
+        );
+        let kept = ctx.lines().nth_back(1).unwrap();
+        assert!(
+            kept.starts_with("- news line ") && kept.len() > 12,
+            "{kept}"
+        );
+        // Under the limit: as it was.
+        assert_eq!(
+            v.get("systemMessage").and_then(Value::as_str),
+            Some(long.as_str())
+        );
+        assert_eq!(v.get("reason").and_then(Value::as_str), Some("kept"));
+        assert_eq!(fit_reply("{}".into()), "{}");
+        let plain = "x".repeat(20_000);
+        assert_eq!(fit_reply(plain.clone()), plain);
     }
 
     #[test]
