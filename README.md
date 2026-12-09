@@ -96,7 +96,11 @@ Two hooks cover what was not saved:
   `## Not yet recorded` list. After the compact those lines are saved as
   Libellus notes tagged `from-compact`, so they also reach later sessions.
   A line saved by an earlier compact is not saved again, and one line
-  Libellus refuses does not lose the others.
+  Libellus refuses does not lose the others (with Libellus 1.8, which
+  writes the good lines of a batch, only the refused ones are looked at;
+  none is written twice). A line longer than a note's 200-character
+  summary keeps its sentences that fit as the summary and the whole line
+  as the note's body.
 - **When a turn changes configuration, rules or agent definitions and
   saves nothing**, the agent is asked once to save its decisions, rules or
   results before it stops. Plain code edits stay quiet (`brief.nudge_paths`
@@ -134,13 +138,41 @@ neither wrote down nor put in the summary.
 - **When a long job ends** (an index, an analysis, a mutation run that
   answered early): the main agent hears it at its next tool call, prompt
   or stop, once.
-- **When an agent's context passes 300,000 tokens** (`templates.plan_tokens`)
-  it is told to finish its step and plan its hand-back; at 350,000
-  (`templates.handback_tokens`) to hand back now. Sub-agents too, each
-  once per figure.
+- **No agent is shown its own token count, limit or share** (models shown
+  how close they are to a cap make mistakes over it). The figures are kept
+  from outside: when a sub-agent's context passes
+  `templates.handback_tokens` (350,000) it is told, without numbers, to
+  hand back now, and its lead hears that it reached its hand-back line;
+  at `templates.plan_tokens` (300,000) only the lead hears that it passed
+  its plan line. The main session is told at the hand-back figure to save
+  and tell you, again without numbers.
+- **Every sub-agent's hand-back is saved to disk**, in the project's
+  `.swarmwork/handbacks/<time>-<agent>.md`: its `SubagentHandback` report,
+  else its final message, else the last text of its record, with a header
+  (agent, type, id, time, where the text came from). The lead's next tool
+  call or prompt says one line per hand-back: who, where the file is, and,
+  with an Adsertio store, how many claims that agent wrote and how many
+  carry evidence. Role cards say the final message is saved there.
+  Settings under `brief`: `save_handbacks` (on), `handbacks_keep` (200
+  files) and `handbacks_days` (30).
+- **When a record file is ahead of Libellus**: the main agent's brief
+  says so in one line when `HANDOFF.md`, `ROADMAP.md` or `DESIGN.md` (the
+  `brief.save_paths` entries that name one file) changed more than a day
+  after Libellus's newest state note for it, naming both, so the state is
+  brought up to date before it is trusted.
 - **At a sub-agent's start**: its role card (builder, reviewer, finisher,
   checker, or a short general one), picked by `templates.roles`
-  (`{"lane-reviewer": "reviewer"}`) or words in the agent type.
+  (`{"lane-reviewer": "reviewer"}`) or words in the agent type. Without a
+  readiness check from a session start in the last 6 hours, its brief says
+  a missing store is made by the first note, rule or claim (and to call
+  `harness_init` only if that call fails).
+- **Whole lines, under Claude Code's limit.** A line of the brief is
+  shown whole, or cut at a sentence end with the call that gives the rest,
+  or left out naming that call; never cut inside a word. Claude Code shows
+  a hook's text of more than 10,000 characters only as a file path and a
+  preview, so the start hooks keep the brief under that (9,500 characters,
+  whatever `brief.budget_chars` says) by showing fewer whole lines, and
+  every hook reply is checked once more before it is written.
 - **When a sub-agent goes quiet**: a sub-agent that has made no tool call
   for 30 minutes (`brief.quiet_minutes`) is named to the main agent at its
   next tool call, prompt or stop, once, most quiet first, and once more at
@@ -150,7 +182,9 @@ neither wrote down nor put in the summary.
   card are told once which tests to run (`chisel_diff_impact`), who breaks
   (`wikifier_get_dependents`, `stele_impact_radius`) and whether a test
   would notice a wrong line (`probatio_mutate_diff` with `estimate: true`),
-  naming only tools that are on. Agents with a role card already have it.
+  naming only tools that are on (a tool switched off through its group
+  too: the MCP server saves what each backend listed). Agents with a role
+  card already have it.
 - **At a builder's hand-back**: if it has neither a `Claims:` nor an
   `Untested:` line, it is asked once for them, unless the hub has a `done`
   seal owned by that sub-agent, made since it started (CoordinationHub
@@ -332,7 +366,7 @@ Settings added in 0.6.0 (all in your own layer):
 |---|---|---|
 | `backends[].ready` | `{"command": ["<cli>", "ready", "--json"], "since": "<version>", "timeout_s": 5}` | How to ask the tool whether it can answer here; `since` is the first version that has it, named in the upgrade message |
 | `routes[].also`, `routes[].phrases` | see `print-config` | More tools for a question, and the other ways agents put it; `harness_ask` matches both, the instructions show only `question` |
-| `templates` | `plan_tokens` 300000, `handback_tokens` 350000, `texts` | What `harness_template` returns. `{tool_name}` is filled in, and a line naming a tool that is off is left out; `{plan_tokens}` and `{handback_tokens}` are the context numbers |
+| `templates` | `plan_tokens` 300000, `handback_tokens` 350000, `texts` | What `harness_template` returns. `{tool_name}` is filled in, and a line naming a tool that is off is left out. The two figures are applied by the hooks and never shown: a line naming `{plan_tokens}` or `{handback_tokens}` is left out |
 | `server_name` | `mem-harness` | The name you gave the server in `claude mcp add`, for `mcp__<server>__<tool>` in the allow-list line |
 | `templates.roles` | `{}` | Sub-agent type -> role card (`builder`, `reviewer`, `finisher`, `checker`, `general`) for SubagentStart; types not named are matched by words (review, audit, check, finish, build, ...), else `general` |
 
@@ -356,13 +390,30 @@ Brief settings added in 0.7.0 (a project file may set these too):
 | `quiet_minutes` | `30` | Name a sub-agent to the main agent when it has made no tool call for this many minutes, and again at three times it; `0` turns the watch off |
 | `first_edit_hint` | `true` | After an agent's first edit-tool call of a session, give it the `first-edit` template once (main agent and `general` sub-agents only) |
 
+Brief settings added after 0.10.0 (a project file may set these too):
+
+| Key under `brief` | Default | Does |
+|---|---|---|
+| `save_handbacks` | `true` | Save every sub-agent's hand-back to `.swarmwork/handbacks/` and tell the lead where |
+| `handbacks_keep` | `200` | The most hand-back files kept; older ones are removed past it |
+| `handbacks_days` | `30` | Hand-back files older than this many days are removed |
+
+`brief.budget_chars` (8,000) sizes the brief; the session-start and
+sub-agent-start hooks never give it more than 9,500 characters, so their
+text stays under Claude Code's 10,000-character limit for hook context.
+`harness_brief` and `mem-harness brief` use the whole budget.
+
 The hint's text is `templates.texts["first-edit"]` in your own config; when
 your config has no such kind, the built-in text is used.
 
 The harness's own files for a project are under
 `~/.mem-harness/projects/<project>/_harness/`: `inbox/` (finished jobs, one
-JSON file each) and `usage/` (calls per backend and tool, one file per
-session, the last 20 kept). The counts are per session: MCP does not say
+JSON file each), `usage/` (calls per backend and tool, one file per
+session, the last 20 kept), `ready.json` (the last readiness check, for
+the briefs that do not run one) and `tools/<backend>.json` (what each
+backend's server listed, under the disable list it was started with: the
+hooks read it to leave out of their hints a tool switched off through its
+group). The counts are per session: MCP does not say
 which agent made a call.
 
 ### A short list of tools per project
@@ -388,6 +439,11 @@ is on stays one step away:
   an unlisted tool's schema and the `harness_call` to make; a question that
   names an unlisted tool gets that tool first. The server's instructions
   say so in one sentence.
+- Texts that name a tool the list hides say how to reach it: a role card,
+  the first-edit hint and a `harness_template` text end with one line
+  naming those tools ("Not in your tool list, so run them through
+  harness_call {tool, arguments}: ..."), and the instructions put the
+  routes to such tools after a line that says the same.
 - The list can only hide. A tool that the profile, the ownership table,
   a backend's switch or `hide_tools` turned off is not listed and not
   reached by `harness_call`, whatever the list names.
