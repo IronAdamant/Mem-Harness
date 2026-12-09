@@ -529,10 +529,21 @@ fn setup_section(
         lines.extend(crate::start::ready_lines(cfg, list));
     }
     if !absent.is_empty() {
-        lines.push(format!(
-            "- Not created yet here: {}. Call harness_init once before writing notes or claims.",
-            absent.join(", ")
-        ));
+        lines.push(match ready {
+            // Readiness says these tools do not make their store: too old,
+            // or not installed.
+            Some(_) => format!(
+                "- Not created yet here: {}. Call harness_init once before writing notes or claims.",
+                absent.join(", ")
+            ),
+            // No readiness saved (a sub-agent's brief with no recent
+            // session start): since 0.6.0 the tools make their store on
+            // the first write, and only an older one needs harness_init.
+            None => format!(
+                "- No store yet here for {}: the first note, rule or claim makes it (if that call fails for want of a store, call harness_init once).",
+                absent.join(", ")
+            ),
+        });
     }
     lines.extend(refused);
     lines.extend(more.iter().cloned());
@@ -960,7 +971,7 @@ mod tests {
         let out = compose_brief_with(&cfg, &dir, "explore-1", &golden_runner);
         let want = "# Mem-Harness brief for explore-1\n\n\
 ## Setup\n\
-- Not created yet here: relatum, libellus, adsertio. Call harness_init once before writing notes or claims.\n\
+- No store yet here for relatum, libellus, adsertio: the first note, rule or claim makes it (if that call fails for want of a store, call harness_init once).\n\
 - Working files (briefs, reports, run output) go in `.swarmwork/`, never in `.swarmnotes/` (only notes go there).\n\
 - Hub locks matter when several agents share one working tree; with a worktree each, skip them.\n\n\
 # Libellus brief for explore-1\n\n## Current state\n- state\n\n\
@@ -1062,7 +1073,7 @@ mod tests {
         std::fs::create_dir_all(dir.join(".adsertio")).unwrap();
         std::os::unix::fs::symlink(dir.join("real"), dir.join(".libellus")).unwrap();
         let out = compose_brief_with(&cfg, &dir, "main", &golden_runner);
-        assert!(!out.contains("Not created yet"), "{out}");
+        assert!(!out.contains("No store yet"), "{out}");
         assert!(
             out.contains("- libellus: ") && out.contains("is a symlink; libellus refuses it"),
             "{out}"
