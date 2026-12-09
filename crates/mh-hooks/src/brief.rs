@@ -589,9 +589,14 @@ pub fn compose_brief_extras(
     let timeout = Duration::from_secs(cfg.brief.command_timeout_s.max(1));
     let mut ready = None;
     let mut more = Vec::new();
+    let mut drift = None;
     let built: Vec<Option<Section>> = std::thread::scope(|s| {
         let check = extras.ready.map(|f| s.spawn(f));
         let setup = extras.setup.map(|f| s.spawn(f));
+        // The main agent's brief: record files changed well after
+        // Libellus's newest state note.
+        let drifted =
+            (agent == cfg.main_agent).then(|| s.spawn(|| crate::drift::line(cfg, project)));
         let handles: Vec<_> = cfg
             .brief_sections
             .iter()
@@ -613,8 +618,10 @@ pub fn compose_brief_extras(
             .collect();
         ready = check.and_then(|h| h.join().ok());
         more = setup.and_then(|h| h.join().ok()).unwrap_or_default();
+        drift = drifted.and_then(|h| h.join().ok()).flatten();
         out
     });
+    more.extend(drift);
     let mut sections: Vec<Section> = Vec::new();
     sections.extend(setup_section(cfg, project, ready.as_deref(), &more));
     if !extras.news.is_empty() {
@@ -960,6 +967,36 @@ mod tests {
 ## Claims unverified or refuted\n- [unverified] c1: s\n\n\
 - chisel: chisel db locked\n\n";
         assert_eq!(out, format!("{want}{FOOTER}"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The main agent's brief names a record file that changed well after
+    /// Libellus's newest state note; a sub-agent's brief does not.
+    #[test]
+    fn the_main_brief_names_a_record_newer_than_the_state_note() {
+        if std::env::var_os("LIBELLUS_DIR").is_some() {
+            return; // the environment points Libellus elsewhere
+        }
+        let mut cfg = Config::builtin();
+        cfg.brief_sections.clear();
+        let dir = std::env::temp_dir().join(format!("mh-hooks-{}-drift", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let notes = dir.join(".libellus/agents/main/notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(
+            notes.join("state.md"),
+            "---\nkind: context\nstatus: resolved\nsummary: s\nagent: main\ncreated: 2020-01-01T00:00:00Z\n---\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("HANDOFF.md"), "today").unwrap();
+        let out = compose_brief_with(&cfg, &dir, "main", &golden_runner);
+        assert!(
+            out.contains("- HANDOFF.md changed ")
+                && out.contains("(`state`, written 2020-01-01T00:00:00Z)"),
+            "{out}"
+        );
+        let sub = compose_brief_with(&cfg, &dir, "explore-1", &golden_runner);
+        assert!(!sub.contains("HANDOFF.md"), "{sub}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
