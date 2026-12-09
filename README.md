@@ -390,7 +390,7 @@ Brief settings added in 0.7.0 (a project file may set these too):
 | `quiet_minutes` | `30` | Name a sub-agent to the main agent when it has made no tool call for this many minutes, and again at three times it; `0` turns the watch off |
 | `first_edit_hint` | `true` | After an agent's first edit-tool call of a session, give it the `first-edit` template once (main agent and `general` sub-agents only) |
 
-Brief settings added after 0.10.0 (a project file may set these too):
+Brief settings added in 0.11.0 (a project file may set these too):
 
 | Key under `brief` | Default | Does |
 |---|---|---|

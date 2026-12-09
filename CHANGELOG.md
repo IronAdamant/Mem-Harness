@@ -2,7 +2,11 @@
 
 ## Unreleased
 
-From the Specula lead's entries of 2026-12-09 (`HARNESS_LOG_REPORT.md`). No new hook event. **Upgrading:** a `~/.mem-harness/harness.json` of your own keeps loading; its role-card lines naming `{plan_tokens}` or `{handback_tokens}` are left out from now on (delete them), and it gets the new Probatio lines and route phrases only when you copy them from `mem-harness print-config`.
+## 0.11.0 (2026-12-10)
+
+From the Specula lead's entries of 2026-12-09 (`HARNESS_LOG_REPORT.md`).
+
+**Upgrading:** no new hook event and nothing to re-install in `settings.json`. The companion releases of the same day are Probatio 0.11.0 (the `faults` list on `mutate_patch` that the templates name), Libellus 1.8.0 (partial batches with `refused`, ages in the brief), Wikifier 5.8.0 (a map behind a commit refreshes itself; `ready` no longer says stale) and Vigil 0.1.0; older ones still work. A `~/.mem-harness/harness.json` of your own keeps loading; its role-card lines naming `{plan_tokens}` or `{handback_tokens}` are left out from now on (delete them), and it gets the new Probatio lines and route phrases only when you copy them from `mem-harness print-config`.
 
 - **Every sub-agent's hand-back is saved to disk** (`brief.save_handbacks`, default on). A `SubagentHandback` report is saved at its PostToolUse; otherwise SubagentStop saves the agent's own record's `SubagentHandback` message, else `last_assistant_message`, else the record's last text. One file per hand-back in `.swarmwork/handbacks/<time>-<agent>.md`, with a header (agent, type, agent id, time, where the text came from), written to a temporary file and renamed, the rename retried for up to 1 s while Windows holds the file (os error 5 or 32). The same text is never saved twice; a stop that is held and comes back with a changed message is saved again. Old files go past `brief.handbacks_keep` (200) or `brief.handbacks_days` (30). The lead's next tool call or prompt says one line per hand-back: who, where the report is, and, when the project has an Adsertio store, the claims that agent wrote since it started and how many carry evidence. Role cards say the final message is saved there.
 - **The builder hand-back check reads the report.** After a `SubagentHandback` call, `last_assistant_message` is only the closing text, so a builder whose report had `Claims:` was asked for them anyway; the check now reads the saved report.
