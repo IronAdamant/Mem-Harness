@@ -1,6 +1,7 @@
 //! An agent's context size, read from its own session record, and the
-//! harness telling it once when it passes the plan and hand-back figures
-//! (`templates.plan_tokens`, `templates.handback_tokens`).
+//! harness acting once when it passes the plan and hand-back figures
+//! (`templates.plan_tokens`, `templates.handback_tokens`), which it never
+//! shows the agent (see [`message`]).
 //!
 //! Claude Code writes each model reply to the session record as one line
 //! per content block; every line repeats the request's `requestId`,
@@ -147,42 +148,36 @@ pub fn record_of(v: &Value) -> Option<PathBuf> {
     }
 }
 
-/// What the agent is told when it passes a figure, or `None`.
-/// `told` is the highest figure told before (0 none, 1 plan, 2 hand-back);
-/// the answer carries the new one. A sub-agent is told to hand back to its
-/// lead. The main agent has no one to hand back to and must not drop the
-/// user's work, so it is told to save what must survive and to tell the
-/// user that a compact or a fresh session is due.
+/// What passing a figure says, or `None`: `(level, to the agent, to the
+/// lead)`. `told` is the highest figure told before (0 none, 1 plan, 2
+/// hand-back). No text states a token count, a limit, a share or how far
+/// is left: models shown how close they are to a cap make mistakes over
+/// it, so the figures are applied from outside. At the plan line the agent
+/// hears nothing and a sub-agent's lead hears that it passed it; at the
+/// hand-back line a sub-agent is told to hand back now and its lead hears
+/// so, and the main session (no one to hand back to) is told to save what
+/// must survive and to tell the user a compact or a fresh session is due.
 pub fn message(
     context: u64,
     plan: u64,
     handback: u64,
     told: u8,
     main: bool,
-) -> Option<(u8, String)> {
+) -> Option<(u8, Option<String>, Option<&'static str>)> {
     if context >= handback && told < 2 {
-        let text = if main {
-            format!(
-                "Mem-Harness: your context is {context} tokens, past the hand-back figure ({handback}), and every further turn re-sends all of it. You are the main session: keep the work going, but save what must survive now (decisions, state, what is left) as notes, give long reading and long runs to sub-agents, and tell the user plainly that a compact or a fresh session is due."
-            )
-        } else {
-            format!(
-                "Mem-Harness: your context is {context} tokens, past the hand-back figure ({handback}). Write your hand-off now (what is done with commits, what is left, what you decided) and hand back, whatever state the work is in."
-            )
-        };
-        return Some((2, text));
+        if main {
+            return Some((2, Some("Mem-Harness: this session is long now, and every further turn re-sends all of it: keep the work going, but save what must survive now (decisions, state, what is left) as notes, give long reading and long runs to sub-agents, and tell the user plainly that a compact or a fresh session is due.".to_string()), None));
+        }
+        return Some((
+            2,
+            Some("Mem-Harness: hand back now. Write your hand-off (what is done, with commits; what is left; what you decided) and hand back, whatever state the work is in.".to_string()),
+            Some("reached its hand-back line and was told to hand back now"),
+        ));
     }
     if context >= plan && told < 1 {
-        let text = if main {
-            format!(
-                "Mem-Harness: your context is {context} tokens, past the plan figure ({plan}). You are the main session: save decisions and state as notes as you go, and prefer sub-agents for long reading; at {handback} you will be told a compact or a fresh session is due."
-            )
-        } else {
-            format!(
-                "Mem-Harness: your context is {context} tokens, past the plan figure ({plan}). Finish the step you are on and plan your hand-back; at {handback} you will be told to hand back."
-            )
-        };
-        return Some((1, text));
+        let lead = (!main)
+            .then_some("passed its plan line; it will be told to hand back at its hand-back line");
+        return Some((1, None, lead));
     }
     None
 }
@@ -262,32 +257,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Each figure is passed once; no text the agent reads names a number.
     #[test]
     fn each_figure_is_told_once_and_the_hand_back_wins() {
         assert!(message(299_999, 300_000, 350_000, 0, false).is_none());
-        let (l, m) = message(300_000, 300_000, 350_000, 0, false).unwrap();
-        assert_eq!(l, 1);
-        assert!(m.contains("plan figure (300000)"), "{m}");
+        let (l, agent, lead) = message(300_000, 300_000, 350_000, 0, false).unwrap();
+        assert_eq!((l, agent), (1, None));
+        assert!(lead.unwrap().contains("plan line"));
         assert!(message(320_000, 300_000, 350_000, 1, false).is_none());
-        let (l, m) = message(360_000, 300_000, 350_000, 1, false).unwrap();
+        let (l, agent, lead) = message(360_000, 300_000, 350_000, 1, false).unwrap();
         assert_eq!(l, 2);
-        assert!(m.contains("hand back"), "{m}");
+        let agent = agent.unwrap();
+        assert!(agent.contains("hand back now"), "{agent}");
+        assert!(lead.unwrap().contains("hand-back line"));
         assert_eq!(message(500_000, 300_000, 350_000, 0, false).unwrap().0, 2);
         assert!(message(500_000, 300_000, 350_000, 2, false).is_none());
+        for main in [false, true] {
+            for (ctx, told) in [(310_000, 0), (360_000, 1)] {
+                let (_, agent, _) = message(ctx, 300_000, 350_000, told, main).unwrap();
+                let t = agent.unwrap_or_default();
+                assert!(
+                    !t.chars().any(|c| c.is_ascii_digit()) && !t.contains("token"),
+                    "{t}"
+                );
+            }
+        }
     }
 
-    /// The main session has no one to hand back to: it is told to keep the
-    /// work going, save, and tell the user, never to stop.
+    /// The main session has no one to hand back to: at the hand-back line
+    /// it is told to keep the work going, save, and tell the user; at the
+    /// plan line nothing, and no lead is told.
     #[test]
     fn the_main_session_is_told_to_save_and_tell_the_user_not_to_hand_back() {
-        let (l, m) = message(310_000, 300_000, 350_000, 0, true).unwrap();
-        assert_eq!(l, 1);
-        assert!(
-            m.contains("main session") && !m.contains("plan your hand-back"),
-            "{m}"
+        assert_eq!(
+            message(310_000, 300_000, 350_000, 0, true),
+            Some((1, None, None))
         );
-        let (l, m) = message(360_000, 300_000, 350_000, 1, true).unwrap();
-        assert_eq!(l, 2);
+        let (l, m, lead) = message(360_000, 300_000, 350_000, 1, true).unwrap();
+        let m = m.unwrap();
+        assert_eq!((l, lead), (2, None));
         assert!(
             m.contains("keep the work going")
                 && m.contains("tell the user")

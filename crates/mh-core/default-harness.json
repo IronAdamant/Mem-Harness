@@ -282,7 +282,7 @@
     { "question": "seeded faults: would a test fail if this line were wrong", "tool": "probatio_mutate_diff",
       "phrases": ["seed faults", "seeded fault", "tests that cannot fail", "a test that cannot fail", "mutation testing", "changed lines no test holds", "untested lines", "are the changed lines actually tested"] },
     { "question": "does a test hold this fix", "tool": "probatio_mutate_patch",
-      "phrases": ["a test that fails before the mend", "fails before the fix", "prove the fix is tested", "the fix undone"] },
+      "phrases": ["a test that fails before the mend", "fails before the fix", "prove the fix is tested", "the fix undone", "seed these faults", "seed a fault by hand", "sed a fault in and run the narrow test", "which of these faults survive", "a list of faults at file and line", "replace this line and run a narrow test", "check out the file again after a seeded fault"] },
     { "question": "check the commit before a push or merge, keep the receipt", "tool": "trammel_verify_step",
       "phrases": ["verify a commit in a clean checkout", "gate before merge", "run the suite on this commit", "before a push"] },
     { "question": "plan a change across several files", "tool": "trammel_start_plan", "also": ["trammel_decompose"],
@@ -312,8 +312,7 @@
     "roles": {},
     "texts": {
       "general": [
-        "Answers before you open files: {stele_find_references} (where is X, who uses it), {wikifier_get_dependents} (who breaks if this file changes), {chisel_diff_impact} (which tests to run). Not sure which tool: harness_ask.",
-        "Context: plan to end by {plan_tokens} tokens; hand back at {handback_tokens} tokens. The harness tells you when you pass each."
+        "Answers before you open files: {stele_find_references} (where is X, who uses it), {wikifier_get_dependents} (who breaks if this file changes), {chisel_diff_impact} (which tests to run). Not sure which tool: harness_ask."
       ],
       "first-edit": [
         "- Which tests to run for what you just changed: {chisel_diff_impact}",
@@ -326,22 +325,22 @@
         "- Before changing a shared type or signature: {wikifier_get_dependents} <file>, {stele_impact_radius} <symbol>",
         "- After an edit, before running tests: {chisel_diff_impact} (worktree_root=<worktree>); run those tests",
         "- After a fix: {probatio_mutate_patch} (the fix undone): a test must fail",
+        "- Faults you would seed by hand (sed, a narrow test, a checkout): {probatio_mutate_patch} faults=[{file, line, replacement}] tests=[<narrow test>]: one call seeds each in its own tree and says which survived",
         "- Before you hand back: {probatio_mutate_diff} estimate:true, then with a 10-minute budget",
         "- A result someone should check: {adsertio_claim} with the run's receipt",
         "- A fact another agent needs: {relatum_new}; rules to follow: {relatum_get} <ids>",
         "- Long work: start it once and wait for it; never poll.",
-        "Pass worktree_root on every code-tool call. If a tool says \"not ready\", do what it says once.",
-        "Context: plan to end by {plan_tokens} tokens; hand back at {handback_tokens} tokens, whatever state you are in. The harness tells you when you pass each."
+        "Pass worktree_root on every code-tool call. If a tool says \"not ready\", do what it says once."
       ],
       "reviewer": [
         "You are a REVIEWER. Change no code. In order:",
         "- Check the builder's claims first: {adsertio_view} tag=<lane> compact=true; unverified or refuted is a finding.",
         "- Changed lines no test holds: {probatio_mutate_diff} with a budget in minutes; each survivor is a finding.",
+        "- Faults you would seed by hand (sed, a narrow test, a checkout): {probatio_mutate_patch} faults=[{file, line, replacement}] tests=[<narrow test>]: one call seeds each in its own tree; each fault that survives is a finding.",
         "- What the change reaches: {stele_impact_radius}, {wikifier_get_dependents}; read those callers, not the whole crate.",
         "- Where is X, who uses X: {stele_find_references}",
         "- Rules to judge against: {relatum_get} <ids>",
-        "Write findings to your report file as you confirm them.",
-        "Context: plan to end by {plan_tokens} tokens; hand back at {handback_tokens} tokens. The harness tells you when you pass each."
+        "Write findings to your report file as you confirm them."
       ],
       "finisher": [
         "You are a FINISHER: run and record, change nothing.",
@@ -349,16 +348,14 @@
         "- Record each result: {chisel_record_result}; a test seen failing even once: {chisel_issue}",
         "- State each result so it can be checked: {adsertio_claim} with the run's receipt",
         "- A gate on a commit: {trammel_verify_step} in a clean copy",
-        "Report commands, exit codes and passed/failed from the summary files, not from memory.",
-        "Context: plan to end by {plan_tokens} tokens; hand back at {handback_tokens} tokens. The harness tells you when you pass each."
+        "Report commands, exit codes and passed/failed from the summary files, not from memory."
       ],
       "checker": [
         "You are a CHECKER: judge, fail closed. Change nothing.",
         "- Judge only what you were given; when you cannot tell, the verdict is fail.",
         "- Claims you were pointed at: {adsertio_view} tag=<lane> compact=true",
         "- Rules to judge against: {relatum_get} <ids>",
-        "First line: pass | fail. Then one line per reason.",
-        "Context: plan to end by {plan_tokens} tokens; hand back at {handback_tokens} tokens. The harness tells you when you pass each."
+        "First line: pass | fail. Then one line per reason."
       ],
       "handback": [
         "Lane <name>, <worktree>, head <commit>, git status: clean | <n> files uncommitted (why)",
@@ -376,8 +373,9 @@
         "Review <branch> <base>..<head> against <earlier review file>. Only the answer and what it added.",
         "1. Check the builder's claims ({adsertio_view} tag=<lane> compact=true): any unverified or refuted is a finding.",
         "2. Changed lines no test holds ({probatio_mutate_diff}, 15-minute budget): each is a finding.",
-        "3. What the change reaches ({stele_impact_radius}, {wikifier_get_dependents} on changed shared types): read those callers, not the whole crate.",
-        "4. Then attack: <three to six specific questions for this lane>.",
+        "3. Faults you would seed by hand (sed, a narrow test, a checkout): {probatio_mutate_patch} faults=[{file, line, replacement}] tests=[<narrow tests>], one call: each fault that survives is a finding.",
+        "4. What the change reaches ({stele_impact_radius}, {wikifier_get_dependents} on changed shared types): read those callers, not the whole crate.",
+        "5. Then attack: <three to six specific questions for this lane>.",
         "Write findings to <report file> as you confirm them.",
         "Verdict: merge | do not merge, and what must change."
       ],
@@ -389,6 +387,7 @@
         "Before sending a brief -> harness_lint_brief (what the brief makes the agent read)",
         "A decision made -> {relatum_new} (later briefs cite the id instead of pasting it)",
         "A lane hands back -> {adsertio_view} tag=<lane>; read the Untested line; {hub_get_hand_backs}",
+        "A reviewer will seed faults by hand -> name {probatio_mutate_patch} faults=[...] in its brief (one call; which faults survived)",
         "Before a merge -> {chisel_diff_impact} since the working line; {wikifier_check_changes}",
         "After a merge -> {stele_index} the changed files; {chisel_update}; {wikifier_record_change}",
         "Before a gate or a push -> {trammel_verify_step} on the commit (a clean copy passes, with a receipt)"

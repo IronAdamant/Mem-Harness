@@ -184,33 +184,61 @@ pub fn usage_line(s: &usage::Session) -> Option<String> {
 
 /// Whether an exposed tool name is on, as far as the hook can tell without
 /// the servers' tool lists: its backend is configured and the tool's own
-/// name is not in the backend's disabled set. (A tool switched off by its
-/// group is not seen here; `harness_template` checks the live catalog.)
+/// name is not in the backend's disabled set. A tool switched off through
+/// its group is seen only by [`tool_on_in`] with the lists the MCP server
+/// saved.
 pub fn tool_on(cfg: &Config, exposed: &str) -> bool {
+    tool_on_in(cfg, None, exposed)
+}
+
+/// [`tool_on`], and, when `harness` holds the list the backend's server
+/// last gave under the same disable list (`mh_core::offered`), the tool
+/// must be in it: a group switched off hides its tools from that list.
+pub fn tool_on_in(cfg: &Config, harness: Option<&Path>, exposed: &str) -> bool {
     if exposed.starts_with("harness_") {
         return true;
     }
     cfg.backends.iter().any(|b| {
-        exposed
-            .strip_prefix(&format!("{}_", b.name))
-            .is_some_and(|own| {
-                !cfg.disabled_in(&b.name)
-                    .iter()
-                    .any(|d| d.eq_ignore_ascii_case(own))
-            })
+        let Some(own) = exposed.strip_prefix(&format!("{}_", b.name)) else {
+            return false;
+        };
+        let disabled = cfg.disabled_in(&b.name);
+        if disabled.iter().any(|d| d.eq_ignore_ascii_case(own)) {
+            return false;
+        }
+        match harness.and_then(|h| mh_core::offered::load(h, &b.name, &disabled)) {
+            Some(listed) => listed.iter().any(|t| t == exposed),
+            None => true,
+        }
     })
 }
 
 /// The role card SubagentStart gives a sub-agent of `agent_type`
 /// (`templates.roles`, then words in the type, else the general card), or
 /// `None` when the config has no card for it.
-pub fn role_card(cfg: &Config, agent_type: &str) -> Option<String> {
+///
+/// The harness adds its own lines (never from a project file): that the
+/// final message is saved to disk (`brief.save_handbacks`), and that a
+/// "hand back now" from the harness is to be done at once
+/// (`brief.context_check`). No line states a context figure.
+pub fn role_card(cfg: &Config, harness: Option<&Path>, agent_type: &str) -> Option<String> {
     let kind = cfg.templates.role_for(agent_type)?;
-    let text = cfg.templates.fill(kind, &|t| tool_on(cfg, t)).ok()?;
+    let text = cfg
+        .templates
+        .fill(kind, &|t| tool_on_in(cfg, harness, t))
+        .ok()?;
     if text.trim().is_empty() {
         return None;
     }
-    Some(format!("## Role card ({kind})\n{text}"))
+    let mut out = format!("## Role card ({kind})\n{text}");
+    if cfg.brief.save_handbacks {
+        out.push('\n');
+        out.push_str(&crate::handback::card_line());
+    }
+    if cfg.brief.context_check {
+        out.push_str("\nWhen the harness tells you to hand back, do it at once: write your hand-off and hand back, whatever state the work is in.");
+    }
+    Some(out)
 }
 
 /// Lines every brief carries about where things go: the scratch folder
@@ -338,36 +366,64 @@ mod tests {
     }
 
     #[test]
-    fn role_cards_state_the_figures_and_skip_tools_that_are_off() {
+    fn role_cards_state_no_figure_and_skip_tools_that_are_off() {
         let mut cfg = Config::builtin();
-        let card = role_card(&cfg, "mesh-builder").unwrap();
+        let card = role_card(&cfg, None, "mesh-builder").unwrap();
         assert!(
             card.starts_with("## Role card (builder)\nYou are a BUILDER"),
             "{card}"
         );
         assert!(
-            card.contains("plan to end by 300,000 tokens; hand back at 350,000"),
+            !card.contains("tokens") && !card.contains("300,000"),
             "{card}"
         );
+        assert!(card.contains(".swarmwork/handbacks/"), "{card}");
         assert!(
-            card.contains("The harness tells you when you pass each."),
+            card.contains("When the harness tells you to hand back"),
             "{card}"
         );
-        let general = role_card(&cfg, "Explore").unwrap();
+        assert!(card.contains("probatio_mutate_patch faults=["), "{card}");
+        cfg.brief.save_handbacks = false;
+        assert!(!role_card(&cfg, None, "mesh-builder")
+            .unwrap()
+            .contains("handbacks"));
+        let general = role_card(&cfg, None, "Explore").unwrap();
         assert!(general.starts_with("## Role card (general)"), "{general}");
         assert!(!general.contains("BUILDER"), "{general}");
         assert!(general.len() < 500, "{}", general.len());
         cfg.templates
             .roles
             .insert("Explore".into(), "checker".into());
-        assert!(role_card(&cfg, "explore").unwrap().contains("CHECKER"));
+        assert!(role_card(&cfg, None, "explore")
+            .unwrap()
+            .contains("CHECKER"));
         cfg.backends.retain(|b| b.name != "probatio");
-        let card = role_card(&cfg, "builder").unwrap();
+        let card = role_card(&cfg, None, "builder").unwrap();
         assert!(!card.contains("probatio"), "{card}");
         assert!(tool_on(&cfg, "relatum_get") && tool_on(&cfg, "harness_ask"));
         assert!(!tool_on(&cfg, "probatio_mutate_diff"));
         cfg.templates.texts.clear();
-        assert!(role_card(&cfg, "builder").is_none());
+        assert!(role_card(&cfg, None, "builder").is_none());
+    }
+
+    /// A tool switched off through its group is not on once the MCP server
+    /// saved what the backend listed under the same disable list.
+    #[test]
+    fn a_tool_off_through_its_group_is_not_on() {
+        let cfg = Config::builtin();
+        let h = std::env::temp_dir().join(format!("mh-start-offered-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&h);
+        assert!(tool_on_in(&cfg, Some(&h), "stele_impact_radius"));
+        let disabled = cfg.disabled_in("stele");
+        let listed = vec!["stele_find_references".to_string()];
+        mh_core::offered::save(&h, "stele", &disabled, &listed).unwrap();
+        assert!(!tool_on_in(&cfg, Some(&h), "stele_impact_radius"));
+        assert!(tool_on_in(&cfg, Some(&h), "stele_find_references"));
+        assert!(tool_on(&cfg, "stele_impact_radius"));
+        // Saved under another disable list: not trusted.
+        mh_core::offered::save(&h, "stele", &[], &listed).unwrap();
+        assert!(tool_on_in(&cfg, Some(&h), "stele_impact_radius"));
+        let _ = std::fs::remove_dir_all(&h);
     }
 
     #[test]

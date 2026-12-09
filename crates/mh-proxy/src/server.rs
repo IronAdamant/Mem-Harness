@@ -709,6 +709,19 @@ impl Shared {
         let dirty = std::mem::take(&mut slot.dirty);
         match res {
             Ok(tools) => {
+                // What it listed, for the hooks' hints (a tool switched off
+                // through its group is missing here): `mh_core::offered`.
+                if let Some(dir) = &self.data_dir {
+                    let listed: Vec<String> = tools
+                        .iter()
+                        .filter_map(|t| t.get("name").and_then(Value::as_str))
+                        .map(|n| self.cfg.exposed_name(b.name(), n))
+                        .collect();
+                    let disabled = self.cfg.disabled_in(b.name());
+                    if let Err(e) = mh_core::offered::save(dir, b.name(), &disabled, &listed) {
+                        log(&e);
+                    }
+                }
                 slot.tools = tools;
                 slot.error = None;
                 slot.failures = 0;

@@ -438,6 +438,19 @@ mod tests {
         fewer.remove("probatio_mutate_diff");
         let v = ask(&cfg, &fewer, "tests that cannot fail");
         assert!(!v.to_json().contains("\"probatio_mutate_diff\""));
+        // Faults seeded by hand go to mutate_patch's `faults` list.
+        for q in [
+            "seed these faults",
+            "sed a fault in and run the narrow test",
+        ] {
+            let v = ask(&cfg, &tools, q);
+            let first = v.get("tools").unwrap().as_array().unwrap()[0].clone();
+            assert_eq!(
+                first.get("tool").and_then(Value::as_str),
+                Some("probatio_mutate_patch"),
+                "{q}"
+            );
+        }
         // Nothing matches: the menu, not a guess.
         let v = ask(&cfg, &tools, "zzz qqq");
         assert!(v.get("tools").unwrap().as_array().unwrap().is_empty());
@@ -450,8 +463,11 @@ mod tests {
         let all = |_: &str| true;
         let card = template(&cfg, &all, "builder").unwrap();
         assert!(card.contains("stele_find_definition / stele_find_references"));
-        assert!(card.contains("plan to end by 300,000 tokens; hand back at 350,000"));
-        assert!(!card.contains('{'), "{card}");
+        assert!(
+            !card.contains("tokens") && !card.contains("300,000"),
+            "{card}"
+        );
+        assert!(mh_core::config::placeholders(&card).is_empty(), "{card}");
         let no_probatio = |t: &str| !t.starts_with("probatio_");
         let card = template(&cfg, &no_probatio, "builder").unwrap();
         assert!(!card.contains("probatio"), "{card}");
