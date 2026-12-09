@@ -8,6 +8,7 @@
 pub mod config;
 pub mod identity;
 pub mod inbox;
+pub mod offered;
 pub mod project;
 pub mod storage;
 pub mod usage;

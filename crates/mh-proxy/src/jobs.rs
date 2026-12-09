@@ -69,8 +69,14 @@ pub fn running(status: Option<&str>) -> bool {
     )
 }
 
+/// Longest job summary kept for the inbox record.
+pub const SUMMARY_MAX: usize = 300;
+
 /// One line from a job answer: `summary`, else `message` or `error`,
-/// control characters dropped, at most 300 bytes.
+/// control characters dropped. Whole or none: a summary longer than
+/// [`SUMMARY_MAX`] bytes is left out rather than cut (a cut line tells
+/// less than none), and the record's line names the status call that
+/// returns it.
 pub fn summary_of(p: &Value) -> String {
     let text = ["summary", "message", "error"]
         .iter()
@@ -80,7 +86,12 @@ pub fn summary_of(p: &Value) -> String {
                 .filter(|s| !s.trim().is_empty())
         })
         .unwrap_or("");
-    clip(text, 300)
+    let flat = clip(text, usize::MAX);
+    if flat.len() > SUMMARY_MAX {
+        String::new()
+    } else {
+        flat
+    }
 }
 
 pub fn clip(text: &str, max: usize) -> String {
@@ -246,5 +257,16 @@ mod tests {
         assert_eq!(t.finish(0, "b"), Some(("x_run".into(), "t".into())));
         assert_eq!(t.finish(0, "b"), None);
         assert!(t.open().is_empty());
+    }
+
+    /// A job's summary is kept whole or left out, never cut.
+    #[test]
+    fn a_summary_is_whole_or_left_out() {
+        let v = |s: &str| Value::obj(vec![("summary", Value::str(s))]);
+        assert_eq!(summary_of(&v("12 survivors\nof 40")), "12 survivors of 40");
+        let long = "word ".repeat(80);
+        assert_eq!(summary_of(&v(&long)), "");
+        let just = "x".repeat(SUMMARY_MAX);
+        assert_eq!(summary_of(&v(&just)), just);
     }
 }

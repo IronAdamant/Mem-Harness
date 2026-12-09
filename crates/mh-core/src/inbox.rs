@@ -264,10 +264,62 @@ pub fn utc(t: SystemTime) -> String {
     )
 }
 
+/// Unix seconds of a `YYYY-MM-DDTHH:MM:SSZ` time (as [`utc`] writes, and
+/// as Libellus and Adsertio stamp `created`); `None` for any other shape or
+/// a time before 1970.
+pub fn parse_utc(s: &str) -> Option<u64> {
+    let b = s.trim().as_bytes();
+    if b.len() != 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[19] != b'Z' {
+        return None;
+    }
+    if b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let num = |from: usize, to: usize| -> Option<i64> {
+        let t = std::str::from_utf8(&b[from..to]).ok()?;
+        t.bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| t.parse().ok())?
+    };
+    let (y, m, d) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
+    let (hh, mm, ss) = (num(11, 13)?, num(14, 16)?, num(17, 19)?);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 60 {
+        return None;
+    }
+    // A civil date to days (H. Hinnant's algorithm).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400 + hh * 3600 + mm * 60 + ss;
+    u64::try_from(secs).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn utc_times_read_back() {
+        for secs in [0u64, 86_399, 951_782_400, 1_795_933_680, 4_102_444_800] {
+            let t = utc(UNIX_EPOCH + Duration::from_secs(secs));
+            assert_eq!(parse_utc(&t), Some(secs), "{t}");
+        }
+        for bad in [
+            "",
+            "2026-12-09",
+            "2026-12-09 10:00:00Z",
+            "2026-13-01T00:00:00Z",
+            "2026-12-09T10:00:00",
+            "+026-12-09T10:00:00Z",
+        ] {
+            assert_eq!(parse_utc(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn utc_dates() {

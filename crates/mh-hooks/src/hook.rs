@@ -172,6 +172,20 @@ fn main_news(cfg: &Config, v: &Value, deps: &Deps) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("\n\n"))
 }
 
+/// What the lead's sub-agents left for it: hand-backs saved, and which
+/// passed their plan or hand-back line. Said at its tool call or prompt,
+/// never by holding its Stop (a held stop costs a request; this waits).
+fn lead_news(v: &Value, deps: &Deps) -> Option<String> {
+    let lines = crate::handback::take_lead_news(&deps.state, session_of(v));
+    if lines.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Mem-Harness: from your sub-agents:\n{}",
+        lines.join("\n")
+    ))
+}
+
 /// The main agent's Stop: jobs that ended and quiet sub-agents keep it
 /// going once to hear them (the owner's rule: news reaches the agent
 /// unasked), added to the save nudge when there is one. Each piece of news
@@ -200,7 +214,7 @@ fn with_news(cfg: &Config, out: String, stdin: &str, deps: &Deps) -> String {
 /// plan and hand-back figures, and once after its first edit. Prints `{}`
 /// when it has nothing to say, and never fails. It reads only the end of
 /// the agent's record.
-fn post_tool(cfg: &Config, stdin: &str, deps: &Deps) -> String {
+fn post_tool(cfg: &Config, project: &Path, stdin: &str, deps: &Deps) -> String {
     let Ok(v) = mh_json::parse(stdin.trim()) else {
         return "{}".to_string();
     };
@@ -209,11 +223,18 @@ fn post_tool(cfg: &Config, stdin: &str, deps: &Deps) -> String {
     let mut parts = Vec::new();
     if agent.is_empty() {
         parts.extend(main_news(cfg, &v, deps));
+        parts.extend(lead_news(&v, deps));
     } else if cfg.brief.quiet_minutes > 0 {
         let (session, kind) = (field("session_id"), field("agent_type"));
         crate::quiet::seen(&deps.state, session, agent, kind, deps.now);
     }
-    parts.extend(crate::first_edit::after_tool(cfg, &deps.state, &v));
+    crate::handback::after_tool(cfg, project, &deps.state, &v, deps.now);
+    parts.extend(crate::first_edit::after_tool(
+        cfg,
+        &deps.state,
+        deps.harness.as_deref(),
+        &v,
+    ));
     if cfg.brief.context_check {
         let session = field("session_id");
         if let (false, Some(rec)) = (session.is_empty(), crate::context::record_of(&v)) {
@@ -222,7 +243,7 @@ fn post_tool(cfg: &Config, stdin: &str, deps: &Deps) -> String {
             if before < 2 {
                 if let Some(u) = crate::context::latest(&rec) {
                     let t = &cfg.templates;
-                    if let Some((level, msg)) = crate::context::message(
+                    if let Some((level, msg, lead)) = crate::context::message(
                         u.context(),
                         t.plan_tokens,
                         t.handback_tokens,
@@ -230,7 +251,16 @@ fn post_tool(cfg: &Config, stdin: &str, deps: &Deps) -> String {
                         agent.is_empty(),
                     ) {
                         crate::context::set_told(&file, level);
-                        parts.push(msg);
+                        parts.extend(msg);
+                        if let Some(lead) = lead {
+                            let kind = field("agent_type");
+                            let line = format!(
+                                "- `{}` ({}, agent id {agent}) {lead}",
+                                subagent_name(kind, agent),
+                                if kind.is_empty() { "no type" } else { kind }
+                            );
+                            crate::handback::tell_lead(&deps.state, session, &line);
+                        }
                     }
                 }
             }
@@ -327,7 +357,11 @@ pub fn run_hook_with(
             record_baseline(cfg, project, stdin, false);
             let v = mh_json::parse(stdin.trim()).unwrap_or(Value::Null);
             let note = note_path(&v, deps).and_then(|p| crate::memory::take_note(&p));
-            let parts: Vec<String> = main_news(cfg, &v, deps).into_iter().chain(note).collect();
+            let parts: Vec<String> = main_news(cfg, &v, deps)
+                .into_iter()
+                .chain(lead_news(&v, deps))
+                .chain(note)
+                .collect();
             if parts.is_empty() {
                 Ok("{}".to_string())
             } else {
@@ -343,7 +377,7 @@ pub fn run_hook_with(
         }
         // PreToolUse of the edit tools: CoordinationHub's write gate.
         "pre-tool" => Ok(crate::hub::gate(cfg, project, stdin, &deps.state, deps.run)),
-        "post-tool" => Ok(post_tool(cfg, stdin, deps)),
+        "post-tool" => Ok(post_tool(cfg, project, stdin, deps)),
         "subagent-start" => {
             let name = subagent_from(stdin)?;
             record_baseline(cfg, project, stdin, true);
@@ -365,16 +399,17 @@ pub fn run_hook_with(
             let id = v.get("agent_id").and_then(Value::as_str).unwrap_or("");
             // A builder's start time: its hand-back check counts only the
             // hub seals made after it.
-            if cfg.brief.ask_handback
-                && crate::hub::backend(cfg).is_some()
-                && cfg.templates.role_for(&kind) == Some("builder")
+            if cfg.brief.save_handbacks
+                || (cfg.brief.ask_handback
+                    && crate::hub::backend(cfg).is_some()
+                    && cfg.templates.role_for(&kind) == Some("builder"))
             {
                 crate::quiet::started(&deps.state, session_of(&v), id, deps.now);
             }
             if cfg.brief.quiet_minutes > 0 {
                 crate::quiet::seen(&deps.state, session_of(&v), id, &kind, deps.now);
             }
-            let card = crate::start::role_card(cfg, &kind)
+            let card = crate::start::role_card(cfg, deps.harness.as_deref(), &kind)
                 .map(|c| format!("{c}\n\n"))
                 .unwrap_or_default();
             let text = format!(
@@ -411,9 +446,26 @@ pub fn run_hook_with(
             let v = mh_json::parse(stdin.trim()).unwrap_or(Value::Null);
             let id = v.get("agent_id").and_then(Value::as_str).unwrap_or("");
             let started = crate::quiet::start_of(&deps.state, session_of(&v), id);
+            // The hand-back first: saved to disk, and the report it holds is
+            // what the stop check reads (after a SubagentHandback call the
+            // final message is only the closing text).
+            let report = crate::handback::at_stop(cfg, project, &deps.state, &v, deps.now);
             crate::quiet::gone(&deps.state, session_of(&v), id);
             feed_spend(cfg, project, stdin, true, deps);
-            crate::memory::stop_with(cfg, project, stdin, true, deps.run, None, started)
+            let input = match report {
+                Some(r) => {
+                    let mut w = v.clone();
+                    w.set("last_assistant_message", Value::str(r));
+                    w.to_json()
+                }
+                None => stdin.to_string(),
+            };
+            let out =
+                crate::memory::stop_with(cfg, project, &input, true, deps.run, None, started)?;
+            if out == "{}" {
+                crate::handback::done(&deps.state, session_of(&v), id);
+            }
+            Ok(out)
         }
         other => Err(format!("unknown hook event \"{other}\"; use {EVENTS}")),
     }
@@ -635,22 +687,27 @@ mod tests {
             v.to_json()
         };
         assert_eq!(run_hook(&cfg, &dir, "post-tool", &input("")).unwrap(), "{}");
-        let t = context_of(&run_hook(&cfg, &dir, "post-tool", &input("a9")).unwrap());
-        assert!(
-            t.contains("310010 tokens, past the plan figure (300000)"),
-            "{t}"
-        );
+        // Past the plan line: the sub-agent hears nothing; its lead does.
         assert_eq!(
             run_hook(&cfg, &dir, "post-tool", &input("a9")).unwrap(),
             "{}"
+        );
+        let t = context_of(&run_hook(&cfg, &dir, "post-tool", &input("")).unwrap());
+        assert!(
+            t.contains("`general-purpose-a9` (general-purpose, agent id a9) passed its plan line"),
+            "{t}"
         );
         std::fs::write(&sub, reply("r3", 360_000) + "\n").unwrap();
         let t = context_of(&run_hook(&cfg, &dir, "post-tool", &input("a9")).unwrap());
-        assert!(t.contains("past the hand-back figure (350000)"), "{t}");
+        assert!(t.contains("hand back now"), "{t}");
+        assert!(!t.chars().any(|c| c.is_ascii_digit()), "{t}");
         assert_eq!(
             run_hook(&cfg, &dir, "post-tool", &input("a9")).unwrap(),
             "{}"
         );
+        let t = context_of(&run_hook(&cfg, &dir, "post-tool", &input("")).unwrap());
+        assert!(t.contains("reached its hand-back line"), "{t}");
+        assert_eq!(run_hook(&cfg, &dir, "post-tool", &input("")).unwrap(), "{}");
 
         let rec = mh_core::inbox::Record {
             backend: "stele".into(),
@@ -782,6 +839,7 @@ mod tests {
         let (mut cfg, _) = cfg_project();
         cfg.stores.clear();
         cfg.brief.quiet_minutes = 0;
+        cfg.brief.save_handbacks = false;
         let dir =
             std::env::temp_dir().join(format!("mh-hooks-{}-builder-start", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -912,6 +970,7 @@ mod tests {
         assert_eq!(at(&cfg, &dir, t0 + 500 * m, "post-tool", main), "{}");
         // Off: no record is written.
         cfg.brief.quiet_minutes = 0;
+        cfg.brief.save_handbacks = false;
         at(&cfg, &dir, t0, "post-tool", &sub("dddd4444"));
         at(
             &cfg,
@@ -1219,5 +1278,102 @@ mod tests {
             !sub.contains("is not registered"),
             "only session start registers"
         );
+    }
+
+    /// A sub-agent's SubagentHandback report is saved at once, its closing
+    /// text is not saved again at its stop, the stop check reads the report,
+    /// and the lead hears where it is with the agent's claim count. Without
+    /// SubagentHandback, the final message is saved at the stop.
+    #[test]
+    fn hand_backs_are_saved_and_named_to_the_lead() {
+        let (mut cfg, _) = cfg_project();
+        cfg.brief.quiet_minutes = 0;
+        for s in &mut cfg.stores {
+            s.env = format!("MH_TEST_UNSET_{}", s.tool.to_uppercase());
+        }
+        let dir = std::env::temp_dir().join(format!("mh-hooks-{}-handback", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".adsertio").join("claims")).unwrap();
+        let claim = |id: &str, author: &str, ev: &str| {
+            std::fs::write(
+                dir.join(".adsertio").join("claims").join(format!("{id}.md")),
+                format!("---\nsummary: s\nauthor: {author}\ncreated: 2026-12-09T10:00:00Z\nevidence: [{ev}]\n---\n"),
+            )
+            .unwrap();
+        };
+        claim("c1", "lane-builder-b1", "chisel:x#test:t");
+        claim("c2", "lane-builder-b1", "");
+        claim("c3", "main", "chisel:x#test:t");
+        let hb = Value::obj(vec![
+            ("session_id", Value::str("s1")),
+            ("agent_id", Value::str("b1")),
+            ("agent_type", Value::str("lane-builder")),
+            ("tool_name", Value::str("SubagentHandback")),
+            (
+                "tool_input",
+                Value::obj(vec![("message", Value::str("Done: x\nClaims: c1, c2"))]),
+            ),
+        ]);
+        at(&cfg, &dir, 1_765_275_000, "post-tool", &hb.to_json());
+        let folder = dir.join(crate::handback::DIR);
+        let files: Vec<_> = std::fs::read_dir(&folder)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(files.len(), 1, "{files:?}");
+        let saved = std::fs::read_to_string(&files[0]).unwrap();
+        assert!(
+            saved.contains("- Agent: `lane-builder-b1` (lane-builder, agent id b1)"),
+            "{saved}"
+        );
+        assert!(saved.ends_with("Done: x\nClaims: c1, c2\n"), "{saved}");
+        // The stop: closing text only; nothing more is saved, and the
+        // builder is not asked for Claims (the report has them).
+        let stop = r#"{"session_id":"s1","agent_id":"b1","agent_type":"lane-builder","last_assistant_message":"Handed back."}"#;
+        assert_eq!(at(&cfg, &dir, 1_765_275_001, "subagent-stop", stop), "{}");
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+        let t = context_of(&at(
+            &cfg,
+            &dir,
+            1_765_275_002,
+            "post-tool",
+            r#"{"session_id":"s1","tool_name":"Read"}"#,
+        ));
+        assert!(t.contains("`lane-builder-b1` (lane-builder) handed back; its report is saved at `.swarmwork/handbacks/"), "{t}");
+        assert!(t.contains("claims by it: 2, 1 with evidence"), "{t}");
+        // No SubagentHandback: the final message, at the stop.
+        let stop = r#"{"session_id":"s1","agent_id":"e1","agent_type":"Explore","last_assistant_message":"Found it in a.rs."}"#;
+        at(&cfg, &dir, 1_765_275_003, "subagent-stop", stop);
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
+        let t = context_of(&at(
+            &cfg,
+            &dir,
+            1_765_275_004,
+            "prompt-submit",
+            r#"{"session_id":"s1"}"#,
+        ));
+        assert!(
+            t.contains("`explore-e1` (Explore) handed back") && t.contains("claims by it: none"),
+            "{t}"
+        );
+        // Off: nothing saved.
+        cfg.brief.save_handbacks = false;
+        let stop = r#"{"session_id":"s1","agent_id":"e2","agent_type":"Explore","last_assistant_message":"More."}"#;
+        at(&cfg, &dir, 1_765_275_005, "subagent-stop", stop);
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
+        // Pruned by count.
+        cfg.brief.save_handbacks = true;
+        cfg.brief.handbacks_keep = 2;
+        at(&cfg, &dir, 1_765_275_006, "subagent-stop", stop);
+        let mut names: Vec<String> = std::fs::read_dir(&folder)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(names[1].ends_with("-explore-e2.md"), "{names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

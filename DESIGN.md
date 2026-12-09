@@ -299,7 +299,25 @@ agent started the job, and a sub-agent blocked on its call gets the result
 itself (C6). `inbox::take` returns only the records whose file this
 process removed, so two hooks reading at once never both print one.
 
-**Context figures** (`mh_hooks::context`). The session record has one
+**Hand-backs on disk** (`mh_hooks::handback`, `brief.save_handbacks`).
+A `SubagentHandback` call's `tool_input.message` is saved at its
+PostToolUse; else SubagentStop saves the record's last `SubagentHandback`
+message (when it is the last tool call), `last_assistant_message`, or the
+record's last text, to `.swarmwork/handbacks/<time>-<agent>.md` (temp file,
+rename retried while Windows holds it). `<state>/agents/<session>/<id>.handback`
+holds `source TAB hash TAB file`, so one text is saved once and the stop
+check reads the report; it goes when the stop is let through. The lead's
+lines go to `<state>/agents/<session>/.lead-news`, taken (renamed first)
+by the main agent's PostToolUse and UserPromptSubmit, never at Stop. Claims
+are counted from `.adsertio/claims/*.md` headers (`author`, `evidence`),
+files older than the agent's start skipped, at most 5000 files.
+
+**Context figures** (`mh_hooks::context`). No text states an agent's own
+count, limit or share. At the hand-back figure a sub-agent is told, without
+numbers, to hand back now; its lead (lead news) that it reached the line;
+the main session to save and tell the user. At the plan figure only the
+lead of a sub-agent hears. Template lines naming `{plan_tokens}` or
+`{handback_tokens}` load and are left out. The session record has one
 line per content block of a reply, each repeating `requestId`,
 `message.model` and `message.usage`. Context = `input_tokens +
 cache_read_input_tokens + cache_creation_input_tokens` of the latest
@@ -379,8 +397,10 @@ one existence check.
 reviewer; skeptic, check, judge -> checker; finish, runner -> finisher;
 build, implement, coder -> builder), else `general`. `Templates::fill`
 leaves out a line naming a tool whose backend is not configured or whose
-own name is disabled (the hook has no catalog; a group switch-off is not
-seen there).
+own name is disabled, or that is missing from the list the MCP server saved
+for that backend (`mh_core::offered`, `<harness>/tools/<backend>.json`,
+trusted while it was made under the same disable list), so a tool off
+through its group is not named.
 
 **The stop check's "rules" mode.** Edited files are the edit tools'
 `file_path` / `notebook_path`, made relative to the project and matched

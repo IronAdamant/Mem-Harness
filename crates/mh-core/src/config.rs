@@ -239,14 +239,22 @@ pub struct Route {
 }
 
 /// The `templates` setting: texts `harness_template` returns, with
-/// `{<exposed tool name>}`, `{plan_tokens}` and `{handback_tokens}` filled
-/// in. A line naming a tool that is not on in this session is left out.
-/// Only the user's own config may set it (it is text the model reads).
+/// `{<exposed tool name>}` filled in. A line naming a tool that is not on
+/// in this session is left out. Only the user's own config may set it (it
+/// is text the model reads).
+///
+/// The context figures are applied from outside the agent (the PostToolUse
+/// context check) and never shown to it: models shown how close they are
+/// to a cap make mistakes over it. A text line still naming
+/// `{plan_tokens}` or `{handback_tokens}` (a config written before this
+/// rule) loads, and is left out.
 #[derive(Clone, Debug)]
 pub struct Templates {
-    /// Context at which an agent should plan to have finished.
+    /// Context at which the lead hears that a sub-agent passed its plan
+    /// line (the agent itself is told nothing).
     pub plan_tokens: u64,
-    /// Context at which an agent hands back whatever state it is in.
+    /// Context at which a sub-agent is told, without numbers, to hand back
+    /// now, and the main session that a compact or fresh session is due.
     pub handback_tokens: u64,
     /// Kind -> lines.
     pub texts: BTreeMap<String, Vec<String>>,
@@ -284,9 +292,10 @@ pub fn group_digits(n: u64) -> String {
 }
 
 impl Templates {
-    /// The text of template `kind`: `{plan_tokens}` and `{handback_tokens}`
-    /// filled in, `{<tool>}` replaced by the tool's name when `on(tool)`,
-    /// and a line naming a tool that is not on left out. Used by
+    /// The text of template `kind`: `{<tool>}` replaced by the tool's name
+    /// when `on(tool)`, a line naming a tool that is not on left out, and a
+    /// line naming a context figure (`{plan_tokens}`, `{handback_tokens}`)
+    /// left out: no text shows an agent its own limit. Used by
     /// `harness_template` (with the live catalog) and SubagentStart.
     pub fn fill(&self, kind: &str, on: &dyn Fn(&str) -> bool) -> Result<String, String> {
         let Some(lines) = self.texts.get(kind) else {
@@ -301,9 +310,7 @@ impl Templates {
             let mut text = line.clone();
             for name in placeholders(line) {
                 let value = match name {
-                    "plan_tokens" => group_digits(self.plan_tokens),
-                    "handback_tokens" => group_digits(self.handback_tokens),
-                    _ if TEMPLATE_VARS.contains(&name) => continue,
+                    _ if TEMPLATE_VARS.contains(&name) => continue 'lines,
                     tool if on(tool) => tool.to_string(),
                     _ => continue 'lines,
                 };
@@ -335,7 +342,10 @@ impl Templates {
     }
 }
 
-/// The variables a template line may use besides tool names.
+/// The variables a template line may name besides tool names. Both are
+/// context figures, which no agent is shown: a line naming one loads (a
+/// config written for an earlier version) but is left out by
+/// [`Templates::fill`].
 pub const TEMPLATE_VARS: &[&str] = &["plan_tokens", "handback_tokens"];
 
 #[derive(Clone, Debug)]
@@ -384,6 +394,14 @@ pub struct BriefConfig {
     /// PostToolUse: after an agent's first edit-tool call of a session, give
     /// it the `first-edit` template once (the main agent and `general` ones).
     pub first_edit_hint: bool,
+    /// Save every sub-agent's hand-back (its `SubagentHandback` report, else
+    /// its final message) to `.swarmwork/handbacks/` in the project, and
+    /// tell the lead where.
+    pub save_handbacks: bool,
+    /// The most hand-back files kept; older ones are removed past it.
+    pub handbacks_keep: u64,
+    /// Hand-back files older than this many days are removed.
+    pub handbacks_days: u64,
 }
 
 /// Default `brief.nudge_paths`: configuration, rules and agent definitions.
@@ -1459,6 +1477,9 @@ fn parse_config(v: &Value, _source: &str) -> Result<Config, String> {
             "ask_handback",
             "quiet_minutes",
             "first_edit_hint",
+            "save_handbacks",
+            "handbacks_keep",
+            "handbacks_days",
         ],
         "brief",
     )?;
@@ -1520,6 +1541,9 @@ fn parse_config(v: &Value, _source: &str) -> Result<Config, String> {
         ask_handback: bool_or(&b, "ask_handback", true, "brief")?,
         quiet_minutes: int_in(&b, "quiet_minutes", 30, 0, 1440, "brief")?,
         first_edit_hint: bool_or(&b, "first_edit_hint", true, "brief")?,
+        save_handbacks: bool_or(&b, "save_handbacks", true, "brief")?,
+        handbacks_keep: int_in(&b, "handbacks_keep", 200, 1, 100_000, "brief")?,
+        handbacks_days: int_in(&b, "handbacks_days", 30, 1, 3650, "brief")?,
     };
 
     let mut backends = Vec::new();
@@ -2311,5 +2335,48 @@ mod round3_tests {
         assert_eq!(t.role_for("Explore"), Some("general"));
         t.texts.remove("general");
         assert_eq!(t.role_for("Explore"), None);
+    }
+
+    /// No text shows an agent a context figure: a line naming one (a user
+    /// config written earlier) loads and is left out; the built-in texts
+    /// name none.
+    #[test]
+    fn no_template_shows_a_context_figure() {
+        let c = Config::builtin();
+        for (kind, lines) in &c.templates.texts {
+            for l in lines {
+                assert!(
+                    !l.contains("tokens") && !l.contains("{plan") && !l.contains("{handback"),
+                    "{kind}: {l}"
+                );
+            }
+        }
+        let mut v = mh_json::parse(DEFAULT_JSON).unwrap();
+        let t = v.get_mut("templates").unwrap().get_mut("texts").unwrap();
+        t.set(
+            "builder",
+            mh_json::parse(r#"["You are a BUILDER.", "Context: plan to end by {plan_tokens} tokens; hand back at {handback_tokens}.", "Tests: {chisel_diff_impact}"]"#).unwrap(),
+        );
+        let c = Config::from_json(&v.to_json(), "old user config").unwrap();
+        let card = c.templates.fill("builder", &|_| true).unwrap();
+        assert_eq!(card, "You are a BUILDER.\nTests: chisel_diff_impact");
+    }
+
+    #[test]
+    fn hand_back_settings() {
+        let c = Config::builtin();
+        assert!(c.brief.save_handbacks);
+        assert_eq!((c.brief.handbacks_keep, c.brief.handbacks_days), (200, 30));
+        let c = with_brief(r#"{"save_handbacks":false,"handbacks_keep":5,"handbacks_days":2}"#)
+            .unwrap();
+        assert!(!c.brief.save_handbacks);
+        assert_eq!((c.brief.handbacks_keep, c.brief.handbacks_days), (5, 2));
+        for bad in [
+            r#"{"save_handbacks":"no"}"#,
+            r#"{"handbacks_keep":0}"#,
+            r#"{"handbacks_days":0}"#,
+        ] {
+            assert!(with_brief(bad).is_err(), "{bad}");
+        }
     }
 }
