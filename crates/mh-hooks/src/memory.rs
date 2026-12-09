@@ -217,19 +217,17 @@ pub fn unrecorded_items(summary: &str) -> Vec<(String, String)> {
         if text.is_empty() || text.trim_end_matches('.').eq_ignore_ascii_case("none") {
             continue;
         }
-        out.push((kind, clip(text, MAX_SUMMARY)));
+        out.push((kind, text.to_string()));
     }
     out
 }
 
-fn clip(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        return s.to_string();
-    }
-    let mut t: String = s.chars().take(max - 1).collect();
-    t.truncate(t.trim_end().len());
-    t.push('…');
-    t
+/// A note's summary for an item's whole text: the text when it fits
+/// Libellus's limit, else its sentences or clauses that fit, else its
+/// words that fit with `…`. The whole text goes in the note's body
+/// ([`notes_json`]), so nothing is lost and no line ends inside a word.
+pub fn note_summary(text: &str) -> String {
+    mh_core::text::summary(text, MAX_SUMMARY)
 }
 
 type Runner<'a> = dyn Fn(&str, &[&str], &Path, Duration) -> Result<CmdOut, String> + Sync + 'a;
@@ -400,16 +398,24 @@ fn saved_from_compact(
     e
 }
 
+/// The `--notes` batch: each item's [`note_summary`], and its whole text
+/// as the body when the summary is shorter (Libellus 1.7 takes `body` in
+/// a batch item).
 fn notes_json(items: &[(String, String)]) -> String {
     Value::Array(
         items
             .iter()
             .map(|(kind, text)| {
-                Value::obj(vec![
+                let summary = note_summary(text);
+                let mut fields = vec![
                     ("kind", Value::str(kind.as_str())),
-                    ("summary", Value::str(text.as_str())),
-                    ("tags", Value::Array(vec![Value::str(FROM_COMPACT)])),
-                ])
+                    ("summary", Value::str(summary.as_str())),
+                ];
+                if summary != *text {
+                    fields.push(("body", Value::str(text.as_str())));
+                }
+                fields.push(("tags", Value::Array(vec![Value::str(FROM_COMPACT)])));
+                Value::obj(fields)
             })
             .collect(),
     )
@@ -477,10 +483,11 @@ pub fn post_compact(
     let timeout = Duration::from_secs(cfg.brief.command_timeout_s.max(1));
     let agent = cfg.main_agent.as_str();
     let mut report = Vec::new();
-    let wanted: Vec<&str> = items.iter().map(|(_, s)| s.as_str()).collect();
+    let summaries: Vec<String> = items.iter().map(|(_, s)| note_summary(s)).collect();
+    let wanted: Vec<&str> = summaries.iter().map(String::as_str).collect();
     let earlier = saved_from_compact(project, agent, &wanted, timeout, deadline, run);
     if !earlier.found.is_empty() {
-        items.retain(|(_, s)| !earlier.found.contains(s));
+        items.retain(|(_, s)| !earlier.found.contains(&note_summary(s)));
         report.push(format!(
             "skipped {} item(s) already saved by an earlier compact",
             earlier.found.len()
@@ -1285,8 +1292,13 @@ mod tests {
         );
         assert!(unrecorded_items("## Not yet recorded\n- none\n").is_empty());
         assert!(unrecorded_items("no heading\n- decision: x\n").is_empty());
+        // An item is kept whole; its note's summary fits Libellus's limit.
         let long = format!("## Not yet recorded\n- finding: {}\n", "é".repeat(300));
-        assert_eq!(unrecorded_items(&long)[0].1.chars().count(), MAX_SUMMARY);
+        assert_eq!(unrecorded_items(&long)[0].1.chars().count(), 300);
+        assert_eq!(
+            note_summary(&unrecorded_items(&long)[0].1).chars().count(),
+            MAX_SUMMARY
+        );
         let many = (0..40)
             .map(|i| format!("- finding: f{i}"))
             .collect::<Vec<_>>()
@@ -1337,6 +1349,27 @@ mod tests {
         let n = &notes.as_array().unwrap()[0];
         assert_eq!(n.get("summary").and_then(Value::as_str), Some("use \"y\""));
         assert_eq!(n.get("kind").and_then(Value::as_str), Some("decision"));
+        assert!(n.get("body").is_none(), "a short item needs no body");
+        // A long item: its sentence that fits is the summary, the whole
+        // text the body (no note ends inside a word).
+        let long = format!("Kept the cache in src/a.rs. {}", "because ".repeat(40));
+        let stdin_long = Value::obj(vec![(
+            "compact_summary",
+            Value::str(format!("## Not yet recorded\n- decision: {long}\n")),
+        )])
+        .to_json();
+        calls.lock().unwrap().clear();
+        post_compact(&cfg, &dir, &stdin_long, &run).unwrap();
+        let call = calls.lock().unwrap()[1].clone();
+        let n = &mh_json::parse(&call[5]).unwrap().as_array().unwrap()[0].clone();
+        assert_eq!(
+            n.get("summary").and_then(Value::as_str),
+            Some("Kept the cache in src/a.rs.")
+        );
+        assert_eq!(
+            n.get("body").and_then(Value::as_str),
+            Some(mh_core::text::flat(&long).as_str())
+        );
         assert_eq!(
             post_compact(&cfg, &dir, r#"{"compact_summary":"nothing"}"#, &run).unwrap(),
             ""
@@ -1388,13 +1421,19 @@ mod tests {
             kinds_of(s),
             [("finding".into(), "col separated output [0m".into())]
         );
-        // Clipping never leaves a trailing space before the ellipsis.
+        // A summary cut short never ends inside a word or on a space.
         let long = format!(
             "## Not yet recorded\n- finding: {} tail\n",
-            "a ".repeat(150)
+            "ab ".repeat(150)
         );
-        let t = &unrecorded_items(&long)[0].1;
-        assert!(!t.ends_with(" …") && t.ends_with('…') && t.chars().count() <= MAX_SUMMARY);
+        let t = note_summary(&unrecorded_items(&long)[0].1);
+        assert!(
+            t.ends_with("ab…") && t.chars().count() <= MAX_SUMMARY,
+            "{t}"
+        );
+        // At a sentence end when one fits.
+        let s = format!("Kept the cache. {}", "why ".repeat(80));
+        assert_eq!(note_summary(&s), "Kept the cache.");
     }
 
     fn kinds_of(s: &str) -> Vec<(String, String)> {

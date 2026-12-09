@@ -11,6 +11,7 @@ pub mod inbox;
 pub mod offered;
 pub mod project;
 pub mod storage;
+pub mod text;
 pub mod usage;
 
 pub use config::{

@@ -157,16 +157,19 @@ pub fn assemble(agent: &str, sections: &[Section], budget: usize) -> String {
     out
 }
 
-fn one_line(s: &str, n: usize) -> String {
-    let t: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    if t.chars().count() <= n {
-        t
-    } else {
-        format!("{}...", t.chars().take(n).collect::<String>())
-    }
+/// Longest error line shown whole.
+const MAX_ERROR: usize = 300;
+
+/// `s` on one line: whole within `n` characters, else cut at a sentence
+/// or clause end naming `rest`, the call that gives the rest, else left
+/// out naming it. Never cut inside a word (field report of 2026-12-09).
+fn one_line(s: &str, n: usize, rest: &str) -> String {
+    mh_core::text::shown(s, n, rest)
 }
 
-fn first_err_line(out: &CmdOut) -> String {
+/// The first line of a failed command's output, for a section whose tool
+/// is `tool` (which gives the whole error when it is cut).
+fn first_err_line(out: &CmdOut, tool: &str) -> String {
     let line = out
         .stderr
         .lines()
@@ -175,22 +178,26 @@ fn first_err_line(out: &CmdOut) -> String {
         .find(|l| !l.is_empty())
         .unwrap_or("failed with no message");
     let line = line.strip_prefix("error: ").unwrap_or(line);
-    one_line(line, 160)
+    one_line(line, MAX_ERROR, tool)
 }
 
 fn text_lines(s: &str) -> Vec<String> {
     s.trim_end().lines().map(str::to_string).collect()
 }
 
-/// Lines from `libellus brief` output. A missing store is silent.
-pub fn libellus_lines(label: &str, res: Result<CmdOut, String>) -> Option<Vec<String>> {
+/// Lines from `libellus brief` output. A missing store is silent. `tool`
+/// is the call that gives a cut error whole.
+pub fn libellus_lines(label: &str, tool: &str, res: Result<CmdOut, String>) -> Option<Vec<String>> {
     match res {
-        Err(e) => Some(vec![format!("- {label}: {}", one_line(&e, 160))]),
+        Err(e) => Some(vec![format!(
+            "- {label}: {}",
+            one_line(&e, MAX_ERROR, tool)
+        )]),
         Ok(o) if o.code != Some(0) => {
             if o.stderr.contains("no .libellus folder") {
                 return None;
             }
-            Some(vec![format!("- {label}: {}", first_err_line(&o))])
+            Some(vec![format!("- {label}: {}", first_err_line(&o, tool))])
         }
         Ok(o) if o.stdout.trim().is_empty() => None,
         Ok(o) => Some(text_lines(&o.stdout)),
@@ -204,7 +211,12 @@ pub fn rules_lines(
     res: Option<Result<mh_adapters::relatum::Rules, String>>,
 ) -> Option<Vec<String>> {
     let found = match res? {
-        Err(e) => return Some(vec![format!("- relatum: {}", one_line(&e, 160))]),
+        Err(e) => {
+            return Some(vec![format!(
+                "- relatum: {}",
+                one_line(&e, MAX_ERROR, "relatum_check")
+            )])
+        }
         Ok(r) => r,
     };
     if found.rules.is_empty()
@@ -220,7 +232,7 @@ pub fn rules_lines(
             "- {} ({}): {}",
             n.id,
             n.kind,
-            one_line(&n.summary, 200)
+            one_line(&n.summary, 200, "relatum_get")
         ));
     }
     if found.rules.len() > MAX_RULES {
@@ -234,9 +246,15 @@ pub fn rules_lines(
             .logs
             .iter()
             .take(MAX_LOGS)
-            .map(|n| match relatum::last_section(&n.body) {
-                Some(h) => format!("{} (last: {})", n.id, one_line(&h, 60)),
-                None => n.id.clone(),
+            .map(|n| {
+                // A heading too long for the line is left out: the line
+                // names the call that reads it.
+                match relatum::last_section(&n.body).map(|h| mh_core::text::fit(&h, 80)) {
+                    Some(mh_core::text::Fit::Whole(h) | mh_core::text::Fit::Cut(h)) => {
+                        format!("{} (last: {h})", n.id)
+                    }
+                    _ => n.id.clone(),
+                }
             })
             .collect();
         let more = found.logs.len().saturating_sub(MAX_LOGS);
@@ -313,11 +331,11 @@ fn damage_lines(found: &relatum::Rules) -> Vec<String> {
 pub fn claims_lines(label: &str, res: Result<CmdOut, String>) -> Option<Vec<String>> {
     let err = |m: String| Some(vec![format!("- {label}: {m}")]);
     let o = match res {
-        Err(e) => return err(one_line(&e, 160)),
+        Err(e) => return err(one_line(&e, MAX_ERROR, "adsertio_doctor")),
         Ok(o) => o,
     };
     if o.code != Some(0) {
-        return err(first_err_line(&o));
+        return err(first_err_line(&o, "adsertio_doctor"));
     }
     if o.stdout.trim().is_empty() {
         return None;
@@ -344,7 +362,7 @@ pub fn claims_lines(label: &str, res: Result<CmdOut, String>) -> Option<Vec<Stri
             "- [{}] {}: {}",
             f("verdict"),
             f("id"),
-            one_line(f("summary"), 200)
+            one_line(f("summary"), 200, "adsertio_view")
         ));
     }
     Some(lines)
@@ -389,15 +407,21 @@ pub fn neutralise(line: &str) -> String {
 /// (`chisel issues --brief` is one), each passed through [`neutralise`]:
 /// the output is a third party's text, and only the harness writes
 /// headings. Empty output is no section; a failure is one
-/// `- <label>: <reason>` line.
+/// `- <label>: <reason>` line, whose cut names `tool`.
 pub fn text_section_lines(
     label: &str,
+    tool: &str,
     heading: &str,
     res: Result<CmdOut, String>,
 ) -> Option<Vec<String>> {
     match res {
-        Err(e) => Some(vec![format!("- {label}: {}", one_line(&e, 160))]),
-        Ok(o) if o.code != Some(0) => Some(vec![format!("- {label}: {}", first_err_line(&o))]),
+        Err(e) => Some(vec![format!(
+            "- {label}: {}",
+            one_line(&e, MAX_ERROR, tool)
+        )]),
+        Ok(o) if o.code != Some(0) => {
+            Some(vec![format!("- {label}: {}", first_err_line(&o, tool))])
+        }
         Ok(o) if o.stdout.trim().is_empty() => None,
         Ok(o) => {
             let mut lines = vec![heading.to_string()];
@@ -465,12 +489,12 @@ fn run_section(
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let res = run(&spec.command, &args, project, timeout);
     match spec.parse.as_str() {
-        "libellus" => libellus_lines(&label(spec), res),
+        "libellus" => libellus_lines(&label(spec), &spec.tool, res),
         "adsertio-claims" => claims_lines(&label(spec), res),
-        "chisel-issues" => text_section_lines(&label(spec), CHISEL_HEADING, res),
+        "chisel-issues" => text_section_lines(&label(spec), &spec.tool, CHISEL_HEADING, res),
         "hub-plan" => crate::hub::plan_lines(&label(spec), res, agent != cfg.main_agent),
         "hub-open-work" => crate::hub::open_work_lines(&label(spec), res),
-        "text" => text_section_lines(&spec.name, &spec.heading, res),
+        "text" => text_section_lines(&spec.name, &spec.tool, &spec.heading, res),
         other => Some(vec![format!("- {}: unknown parse {other:?}", spec.name)]),
     }
 }
@@ -493,7 +517,10 @@ fn setup_section(
         .unwrap_or_default();
     for (tool, state) in crate::stores::missing(&cfg.stores, project) {
         match state {
-            State::Refused(why) => refused.push(format!("- {tool}: {}", one_line(&why, 240))),
+            State::Refused(why) => refused.push(format!(
+                "- {tool}: {}",
+                one_line(&why, MAX_ERROR, "harness_status")
+            )),
             _ if self_made.contains(&tool) => {}
             _ => absent.push(tool),
         }
@@ -727,7 +754,7 @@ mod tests {
 
     #[test]
     fn libellus_cases() {
-        let l = |r| libellus_lines("libellus", r);
+        let l = |r| libellus_lines("libellus", "libellus_brief", r);
         assert!(l(fail(
             "error: no .libellus folder here or above. Run `libellus init`"
         ))
@@ -767,7 +794,7 @@ mod tests {
 
     #[test]
     fn chisel_cases() {
-        let chisel_section = |r| text_section_lines("chisel", CHISEL_HEADING, r);
+        let chisel_section = |r| text_section_lines("chisel", "chisel_issues", CHISEL_HEADING, r);
         assert!(chisel_section(ok("")).is_none());
         let s = chisel_section(ok("chisel: 1 open test issue(s): x.\nSuspects: y\n")).unwrap();
         assert_eq!(s.len(), 3);
@@ -971,7 +998,7 @@ mod tests {
 - broken: broken-cli not found on PATH\n\n{FOOTER}"
             )
         );
-        let r = text_section_lines("x", "## X", fail("error: bad flag"));
+        let r = text_section_lines("x", "x_tool", "## X", fail("error: bad flag"));
         assert_eq!(r.unwrap(), ["- x: bad flag"]);
     }
 

@@ -91,13 +91,11 @@ fn deny(reason: &str) -> String {
     .to_json()
 }
 
-fn one_line(s: &str) -> String {
-    let t: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    if t.chars().count() <= 200 {
-        t
-    } else {
-        format!("{}...", t.chars().take(200).collect::<String>())
-    }
+/// `s` on one line: whole within 300 characters, else cut at a sentence
+/// or clause end naming `rest`, the call that gives the rest, else left
+/// out naming it; never inside a word.
+fn one_line(s: &str, rest: &str) -> String {
+    mh_core::text::shown(s, 300, rest)
 }
 
 fn first_line(out: &CmdOut) -> String {
@@ -106,7 +104,7 @@ fn first_line(out: &CmdOut) -> String {
         .chain(out.stdout.lines())
         .map(str::trim)
         .find(|l| !l.is_empty())
-        .map(one_line)
+        .map(|l| one_line(l, "hub_status"))
         .unwrap_or_else(|| format!("exit {:?} with no message", out.code))
 }
 
@@ -194,7 +192,7 @@ pub fn gate(cfg: &Config, project: &Path, stdin: &str, state: &Path, run: &Runne
     let timeout = GATE_TIMEOUT.min(Duration::from_secs(cfg.brief.command_timeout_s.max(1)));
     let out = match run(&program, &argv, &root, timeout) {
         Ok(o) => o,
-        Err(e) => return allow_warning(state, session, &one_line(&e)),
+        Err(e) => return allow_warning(state, session, &one_line(&e, "hub_status")),
     };
     if out.code == Some(0) {
         return "{}".to_string();
@@ -311,7 +309,7 @@ pub fn register_main(cfg: &Config, project: &Path, run: &Runner) -> Option<Strin
     let out = match run(&program, &argv, project, timeout) {
         Ok(o) => o,
         Err(e) if e.contains("not found") => return None,
-        Err(e) => return problem(one_line(&e)),
+        Err(e) => return problem(one_line(&e, "hub_status")),
     };
     if out.code != Some(0) {
         return problem(first_line(&out));
@@ -319,7 +317,7 @@ pub fn register_main(cfg: &Config, project: &Path, run: &Runner) -> Option<Strin
     let Ok(v) = mh_json::parse(out.stdout.trim()) else {
         return problem(format!(
             "its answer is not JSON: {}",
-            one_line(out.stdout.lines().next().unwrap_or(""))
+            one_line(out.stdout.lines().next().unwrap_or(""), "hub_status")
         ));
     };
     if v.get("registered").and_then(Value::as_bool) == Some(false) {
@@ -345,7 +343,7 @@ pub fn register_main(cfg: &Config, project: &Path, run: &Runner) -> Option<Strin
 pub fn plan_lines(label: &str, res: Result<CmdOut, String>, subagent: bool) -> Option<Vec<String>> {
     let err = |m: String| Some(vec![format!("- {label}: {m}")]);
     let o = match res {
-        Err(e) => return err(one_line(&e)),
+        Err(e) => return err(one_line(&e, "hub_plan_get")),
         Ok(o) => o,
     };
     if too_old(&o, "plan") {
@@ -362,7 +360,7 @@ pub fn plan_lines(label: &str, res: Result<CmdOut, String>, subagent: bool) -> O
     let text = |x: &Value, k: &str| {
         x.get(k)
             .and_then(Value::as_str)
-            .map(|s| crate::brief::neutralise(&one_line(s)))
+            .map(|s| crate::brief::neutralise(&one_line(s, "hub_plan_get")))
             .filter(|s| !s.is_empty())
     };
     let objective = text(&v, "objective");
@@ -427,7 +425,7 @@ pub const OPEN_SHOWN: usize = 5;
 pub fn open_work_lines(label: &str, res: Result<CmdOut, String>) -> Option<Vec<String>> {
     let err = |m: String| Some(vec![format!("- {label}: {m}")]);
     let o = match res {
-        Err(e) => return err(one_line(&e)),
+        Err(e) => return err(one_line(&e, "hub_seal_ls")),
         Ok(o) => o,
     };
     if too_old(&o, "seals") {
@@ -453,7 +451,7 @@ pub fn open_work_lines(label: &str, res: Result<CmdOut, String>) -> Option<Vec<S
     let text = |x: &Value, k: &str| {
         x.get(k)
             .and_then(Value::as_str)
-            .map(|s| crate::brief::neutralise(&one_line(s)))
+            .map(|s| crate::brief::neutralise(&one_line(s, "hub_seal_ls")))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "?".into())
     };

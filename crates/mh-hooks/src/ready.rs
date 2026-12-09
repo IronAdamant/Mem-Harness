@@ -21,8 +21,9 @@ pub const STATES: &[&str] = &[
     "ready", "empty", "missing", "stale", "building", "damaged", "unknown",
 ];
 
-/// Longest `summary` or `fix` kept from a tool's answer.
-const MAX_TEXT: usize = 200;
+/// Longest `summary` or `fix` kept from a tool's answer (`harness_status`
+/// shows it whole; the brief shows at most [`crate::start::BRIEF_TEXT`]).
+const MAX_TEXT: usize = 1000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Readiness {
@@ -168,20 +169,18 @@ fn check_one(cfg: &Config, b: &BackendSpec, root: &Path, run: &Runner<'_>) -> Re
     parse(&b.name, &argv[0], &spec.since, res)
 }
 
+/// A tool's text on one line: whole up to [`MAX_TEXT`] characters, else
+/// cut at a sentence or clause end, else left out; never inside a word.
 fn clean(s: &str) -> String {
     let flat: String = s
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
-    let flat = flat.trim();
-    if flat.len() <= MAX_TEXT {
-        return flat.to_string();
+    match mh_core::text::fit(&flat, MAX_TEXT) {
+        mh_core::text::Fit::Whole(t) => t,
+        mh_core::text::Fit::Cut(t) => format!("{t} (cut)"),
+        mh_core::text::Fit::Out => "(too long to show)".to_string(),
     }
-    let mut cut = MAX_TEXT;
-    while !flat.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    format!("{}...", &flat[..cut])
 }
 
 /// A tool's version from its `--version` output: the string `version` of
@@ -406,6 +405,28 @@ mod tests {
             out(0, "{\"ready\":true,\"state\":\"great\"}", ""),
         );
         assert_eq!((odd.ready, odd.state.as_str()), (Some(true), "ready"));
+        // A long summary is kept whole (the brief shortens its own copy);
+        // one past the limit is cut at a sentence end, never in a word.
+        let long = format!("{}. {}", "word ".repeat(100).trim(), "tail ".repeat(200));
+        let r = parse(
+            "stele",
+            "stele-context",
+            "",
+            out(
+                0,
+                &format!(
+                    "{{\"ready\":true,\"summary\":\"{}\"}}",
+                    "word ".repeat(150).trim()
+                ),
+                "",
+            ),
+        );
+        assert_eq!(r.summary, "word ".repeat(150).trim());
+        assert_eq!(
+            clean(&long),
+            format!("{}. (cut)", "word ".repeat(100).trim())
+        );
+        assert_eq!(clean(&"x".repeat(1200)), "(too long to show)");
         // Ready, but the store is made by the first write: the state shows.
         let lazy = parse(
             "libellus",
