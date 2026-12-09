@@ -298,6 +298,16 @@ impl Templates {
     /// left out: no text shows an agent its own limit. Used by
     /// `harness_template` (with the live catalog) and SubagentStart.
     pub fn fill(&self, kind: &str, on: &dyn Fn(&str) -> bool) -> Result<String, String> {
+        self.fill_named(kind, on).map(|(text, _)| text)
+    }
+
+    /// [`Templates::fill`], and the tool names the kept lines name, each
+    /// once, in order (for [`Config::unlisted_line`]).
+    pub fn fill_named(
+        &self,
+        kind: &str,
+        on: &dyn Fn(&str) -> bool,
+    ) -> Result<(String, Vec<String>), String> {
         let Some(lines) = self.texts.get(kind) else {
             let kinds: Vec<&str> = self.texts.keys().map(String::as_str).collect();
             return Err(format!(
@@ -306,8 +316,10 @@ impl Templates {
             ));
         };
         let mut out = Vec::new();
+        let mut named: Vec<String> = Vec::new();
         'lines: for line in lines {
             let mut text = line.clone();
+            let mut tools = Vec::new();
             for name in placeholders(line) {
                 let value = match name {
                     _ if TEMPLATE_VARS.contains(&name) => continue 'lines,
@@ -315,10 +327,16 @@ impl Templates {
                     _ => continue 'lines,
                 };
                 text = text.replace(&format!("{{{name}}}"), &value);
+                tools.push(value);
+            }
+            for t in tools {
+                if !named.contains(&t) {
+                    named.push(t);
+                }
             }
             out.push(text);
         }
-        Ok(out.join("\n"))
+        Ok((out.join("\n"), named))
     }
 
     /// The role card kind for a sub-agent type: `roles` first (exact, any
@@ -858,6 +876,32 @@ impl Config {
             return false;
         }
         b.only_tools.is_empty() || b.only_tools.iter().any(hit)
+    }
+
+    /// Is `exposed` in the tool list Claude Code shows: on the short list,
+    /// or one of the harness's own `harness_*` tools (always listed).
+    pub fn in_tool_list(&self, exposed: &str) -> bool {
+        exposed.starts_with("harness_") || self.short_listed(exposed)
+    }
+
+    /// With a short list (`listed_tools`), one line naming the tools of
+    /// `named` it hides and how to reach them; `None` when every one is
+    /// listed. Texts that name tools (role cards, the first-edit hint,
+    /// `harness_template`) end with it, so no agent calls a tool it was
+    /// never shown.
+    pub fn unlisted_line(&self, named: &[String]) -> Option<String> {
+        let hidden: Vec<&str> = named
+            .iter()
+            .map(String::as_str)
+            .filter(|t| !self.in_tool_list(t))
+            .collect();
+        (!hidden.is_empty()).then(|| {
+            format!(
+                "Not in your tool list, so run {} through harness_call {{tool, arguments}}: {}.",
+                if hidden.len() == 1 { "it" } else { "them" },
+                hidden.join(", ")
+            )
+        })
     }
 
     /// Is the exposed tool `exposed` on the short list? Always true when

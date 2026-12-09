@@ -49,11 +49,17 @@ pub fn instructions(cfg: &Config) -> String {
             lines.push(format!("{}: {}", o.feature, o.owner));
         }
     }
-    let mut routes: Vec<String> = cfg
-        .routes
-        .iter()
-        .map(|r| format!("{} -> {}", r.question, r.tool))
-        .collect();
+    // Routes to listed tools first; those the short list hides come under
+    // a line of their own that says how to reach them (dropped first when
+    // the text is too long).
+    let route = |r: &&mh_core::Route| format!("{} -> {}", r.question, r.tool);
+    let (shown, hidden): (Vec<&mh_core::Route>, Vec<&mh_core::Route>) =
+        cfg.routes.iter().partition(|r| cfg.in_tool_list(&r.tool));
+    let mut routes: Vec<String> = shown.iter().map(route).collect();
+    if !hidden.is_empty() {
+        routes.push(HIDDEN_ROUTES.to_string());
+        routes.extend(hidden.iter().map(route));
+    }
     if !routes.is_empty() {
         routes.insert(0, "Which tool answers which question:".to_string());
     }
@@ -69,6 +75,10 @@ pub fn instructions(cfg: &Config) -> String {
     let mut text = join(&lines, &routes, false);
     while text.len() > INSTRUCTIONS_MAX && routes.len() > 1 {
         routes.pop();
+        // The heading of the hidden routes never ends the list.
+        if routes.last().map(String::as_str) == Some(HIDDEN_ROUTES) {
+            routes.pop();
+        }
         text = join(&lines, &routes, true);
     }
     while text.len() > INSTRUCTIONS_MAX && lines.len() > 1 {
@@ -84,6 +94,10 @@ pub fn instructions(cfg: &Config) -> String {
     }
     text
 }
+
+/// The line before routes whose tool the short list (`listed_tools`)
+/// hides.
+pub const HIDDEN_ROUTES: &str = "Not in your tool list; run these through harness_call:";
 
 pub const STATUS_TOOL: &str = "harness_status";
 

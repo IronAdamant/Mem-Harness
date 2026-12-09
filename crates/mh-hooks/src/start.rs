@@ -243,14 +243,19 @@ pub fn tool_on_in(cfg: &Config, harness: Option<&Path>, exposed: &str) -> bool {
 /// (`brief.context_check`). No line states a context figure.
 pub fn role_card(cfg: &Config, harness: Option<&Path>, agent_type: &str) -> Option<String> {
     let kind = cfg.templates.role_for(agent_type)?;
-    let text = cfg
+    let (text, named) = cfg
         .templates
-        .fill(kind, &|t| tool_on_in(cfg, harness, t))
+        .fill_named(kind, &|t| tool_on_in(cfg, harness, t))
         .ok()?;
     if text.trim().is_empty() {
         return None;
     }
     let mut out = format!("## Role card ({kind})\n{text}");
+    // A short list (`listed_tools`) may hide a tool the card names.
+    if let Some(line) = cfg.unlisted_line(&named) {
+        out.push('\n');
+        out.push_str(&line);
+    }
     if cfg.brief.save_handbacks {
         out.push('\n');
         out.push_str(&crate::handback::card_line());
@@ -433,6 +438,31 @@ mod tests {
         assert!(!tool_on(&cfg, "probatio_mutate_diff"));
         cfg.templates.texts.clear();
         assert!(role_card(&cfg, None, "builder").is_none());
+    }
+
+    /// With a short list (`listed_tools`), a card that names a tool the
+    /// list hides ends with one line naming those tools and how to reach
+    /// them; the harness's own tools are always listed.
+    #[test]
+    fn a_card_names_the_tools_the_short_list_hides() {
+        let mut cfg = Config::builtin();
+        let card = role_card(&cfg, None, "Explore").unwrap();
+        assert!(!card.contains("harness_call"), "{card}");
+        cfg.listed_tools = Some(vec!["chisel_*".into()]);
+        let card = role_card(&cfg, None, "Explore").unwrap();
+        assert!(card.contains("chisel_diff_impact") && card.contains("harness_ask"));
+        assert!(
+            card.contains("Not in your tool list, so run them through harness_call {tool, arguments}: stele_find_references, wikifier_get_dependents."),
+            "{card}"
+        );
+        cfg.listed_tools = Some(vec![
+            "chisel_*".into(),
+            "stele_*".into(),
+            "wikifier_get_dependents".into(),
+        ]);
+        assert!(!role_card(&cfg, None, "Explore")
+            .unwrap()
+            .contains("harness_call"));
     }
 
     /// A tool switched off through its group is not on once the MCP server
