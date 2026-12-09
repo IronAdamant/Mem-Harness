@@ -533,7 +533,7 @@ mod tests {
             "seed these faults",
             "sed a fault in and run the narrow test",
         ] {
-            let v = ask(&cfg, &tools, q);
+            let v = ask(&cfg, &tools, &all, q);
             let first = v.get("tools").unwrap().as_array().unwrap()[0].clone();
             assert_eq!(
                 first.get("tool").and_then(Value::as_str),
