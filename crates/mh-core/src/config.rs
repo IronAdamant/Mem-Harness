@@ -524,6 +524,12 @@ pub struct Config {
     /// mem-harness`), for the `mcp__<server>__<tool>` names of an
     /// agent definition's allow-list.
     pub server_name: String,
+    /// The short list (`listed_tools`): when set, `tools/list` holds only
+    /// the tools that are on and match an entry (an exposed name, or a
+    /// prefix ending in `*`), plus the native `harness_*` tools; the rest
+    /// stay callable through `harness_call`. It only narrows what is
+    /// listed, never turns a tool on, so a project file may set it.
+    pub listed_tools: Option<Vec<String>>,
     /// Where the config came from (`built-in`, a file path, plus any
     /// project overlay).
     pub source: String,
@@ -535,7 +541,13 @@ pub struct Config {
 /// runs commands, hides tools, or writes text the model reads as the
 /// harness's guidance (`backends`, `stores`, `brief_sections`, `profiles`,
 /// `ownership`, `routes`, `templates`) comes only from the user's own config.
-pub const PROJECT_KEYS: &[&str] = &["version", "profile", "brief", "main_agent"];
+/// `listed_tools` is allowed: it only hides tools from the list (each one
+/// stays callable through `harness_call`), carries no text, and cannot
+/// list a tool that is off.
+pub const PROJECT_KEYS: &[&str] = &["version", "profile", "brief", "main_agent", "listed_tools"];
+
+/// Most entries `listed_tools` may hold.
+pub const LISTED_TOOLS_MAX: usize = 200;
 
 const ALL_KEYS: &[&str] = &[
     "version",
@@ -543,6 +555,7 @@ const ALL_KEYS: &[&str] = &[
     "profiles",
     "brief",
     "main_agent",
+    "listed_tools",
     "routes",
     "ownership",
     "backends",
@@ -845,6 +858,16 @@ impl Config {
             return false;
         }
         b.only_tools.is_empty() || b.only_tools.iter().any(hit)
+    }
+
+    /// Is the exposed tool `exposed` on the short list? Always true when
+    /// `listed_tools` is unset. Only names already exposed are asked, so a
+    /// match never turns a tool on.
+    pub fn short_listed(&self, exposed: &str) -> bool {
+        match &self.listed_tools {
+            None => true,
+            Some(list) => list.iter().any(|e| listed_entry_matches(e, exposed)),
+        }
     }
 
     /// Every program the hooks and `init` run, with what needs it.
@@ -1208,6 +1231,50 @@ fn apply_overlay(base: &mut Value, overlay: &Value) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Does a `listed_tools` entry match an exposed tool name? An entry is the
+/// name itself, or a prefix followed by one `*` (`stele_*`).
+pub fn listed_entry_matches(entry: &str, exposed: &str) -> bool {
+    match entry.strip_suffix('*') {
+        Some(prefix) => exposed.starts_with(prefix),
+        None => entry == exposed,
+    }
+}
+
+/// `listed_tools`: a list of exposed names or `<prefix>*` patterns
+/// (letters, digits, `_`, `-`; one `*`, last). An absent key or `null` is
+/// no short list.
+fn listed_tools(v: Option<&Value>) -> Result<Option<Vec<String>>, String> {
+    let list = match v {
+        None | Some(Value::Null) => return Ok(None),
+        some => str_list(some, "listed_tools")?,
+    };
+    if list.len() > LISTED_TOOLS_MAX {
+        return Err(format!(
+            "listed_tools: at most {LISTED_TOOLS_MAX} entries; use `<backend>_*` patterns"
+        ));
+    }
+    for e in &list {
+        if let Some(rest) = e.strip_prefix("mcp__") {
+            let bare = rest.split_once("__").map_or(rest, |(_, t)| t);
+            return Err(format!(
+                "listed_tools: {e:?} is Claude Code's full name; write the tool's own name, {bare:?}"
+            ));
+        }
+        let name = e.strip_suffix('*').unwrap_or(e);
+        let ok = !name.is_empty()
+            && name.len() <= 64
+            && name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-');
+        if !ok {
+            return Err(format!(
+                "listed_tools: {e:?} is not a tool name or a `<backend>_*` pattern; write it as `stele_find_references` or `stele_*`"
+            ));
+        }
+    }
+    Ok(Some(list))
 }
 
 /// One group or tool name, as the backends' `*_DISABLE` lists take them.
@@ -1824,6 +1891,7 @@ fn parse_config(v: &Value, _source: &str) -> Result<Config, String> {
                 s.to_string()
             }
         },
+        listed_tools: listed_tools(v.get("listed_tools"))?,
         source: _source.to_string(),
     })
 }
@@ -2221,6 +2289,18 @@ mod review_tests {
         assert_eq!(c.brief.budget_chars, 8000);
         assert_eq!(c.backends.len(), 11);
         assert!(c.source.contains(" + "), "{}", c.source);
+        assert_eq!(c.listed_tools, None);
+
+        // And the short list, which only hides tools from the list.
+        std::fs::write(&overlay, r#"{"listed_tools":["vigil_*","libellus_note"]}"#).unwrap();
+        let c = Config::load(&project).unwrap();
+        let list = c.listed_tools.clone().unwrap();
+        assert_eq!(list, ["vigil_*", "libellus_note"]);
+        assert!(c.short_listed("vigil_stale") && c.short_listed("libellus_note"));
+        assert!(!c.short_listed("libellus_notes") && !c.short_listed("stele_search"));
+        std::fs::write(&overlay, r#"{"listed_tools":["stele search"]}"#).unwrap();
+        let e = Config::load(&project).unwrap_err();
+        assert!(e.contains("listed_tools") && e.contains("stele_*"), "{e}");
 
         // The user's own file may name commands.
         std::fs::remove_file(&overlay).unwrap();
@@ -2378,5 +2458,60 @@ mod round3_tests {
         ] {
             assert!(with_brief(bad).is_err(), "{bad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod short_list_tests {
+    use super::*;
+
+    fn with_list(list: &str) -> Result<Config, String> {
+        let mut v = mh_json::parse(DEFAULT_JSON).unwrap();
+        v.set("listed_tools", mh_json::parse(list).unwrap());
+        Config::from_json(&v.to_json(), "test")
+    }
+
+    #[test]
+    fn listed_tools_takes_names_and_prefix_patterns_only() {
+        // Unset or null: no short list, everything is listed.
+        let c = Config::builtin();
+        assert_eq!(c.listed_tools, None);
+        assert!(c.short_listed("stele_search"));
+        assert_eq!(with_list("null").unwrap().listed_tools, None);
+        // An empty list lists only the harness's own tools.
+        let c = with_list("[]").unwrap();
+        assert!(!c.short_listed("stele_search"));
+        let c = with_list(r#"["stele_*", "libellus_note", "hub-x"]"#).unwrap();
+        assert!(c.short_listed("stele_find_references"));
+        assert!(c.short_listed("libellus_note"));
+        assert!(!c.short_listed("libellus_notes"));
+        assert!(!c.short_listed("chisel_stats"));
+        for bad in [
+            r#"["*"]"#,
+            r#"["stele_*_x"]"#,
+            r#"["*_search"]"#,
+            r#"["stele search"]"#,
+            r#"[""]"#,
+            r#"["mcp__mem-harness__stele_search"]"#,
+            r#"[1]"#,
+            r#""stele_*""#,
+        ] {
+            let e = with_list(bad).unwrap_err();
+            assert!(e.contains("listed_tools"), "{bad}: {e}");
+        }
+        let many: Vec<String> = (0..=LISTED_TOOLS_MAX)
+            .map(|i| format!("\"t{i}\""))
+            .collect();
+        let e = with_list(&format!("[{}]", many.join(","))).unwrap_err();
+        assert!(e.contains("at most"), "{e}");
+    }
+
+    #[test]
+    fn entries_match_whole_names_or_a_prefix() {
+        assert!(listed_entry_matches("vigil_*", "vigil_stale"));
+        assert!(listed_entry_matches("vigil_*", "vigil_"));
+        assert!(!listed_entry_matches("vigil_*", "vigilx"));
+        assert!(listed_entry_matches("hub_seal_put", "hub_seal_put"));
+        assert!(!listed_entry_matches("hub_seal", "hub_seal_put"));
     }
 }

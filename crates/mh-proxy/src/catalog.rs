@@ -3,7 +3,7 @@
 
 use mh_core::Config;
 use mh_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Where an exposed tool name leads.
 #[derive(Clone, Debug, PartialEq)]
@@ -16,11 +16,17 @@ pub enum Target {
     Template,
     /// The built-in `harness_lint_brief`.
     LintBrief,
+    /// The built-in `harness_call` (only with a short list).
+    Call,
     /// `natives[i]`.
     Native(usize),
     /// Backend `i`, with the tool's own (unprefixed) name.
     Backend(usize, String),
 }
+
+/// How many of the read-only tools the short list hides
+/// [`ReadOnly::not_listed_line`] names.
+const NOT_LISTED_SHOWN: usize = 8;
 
 /// The read-only subset of the catalog (see [`Catalog::read_only`]).
 pub struct ReadOnly {
@@ -30,6 +36,10 @@ pub struct ReadOnly {
     pub unknown: Vec<(String, String)>,
     /// The MCP server name for `mcp__<server>__<tool>`.
     pub server: String,
+    /// Read-only tools that are on but not listed (`listed_tools`): an
+    /// agent definition cannot name them, so they are not in
+    /// [`ReadOnly::allow_line`].
+    pub not_listed: Vec<String>,
 }
 
 impl ReadOnly {
@@ -44,6 +54,29 @@ impl ReadOnly {
             }
         }
         format!("tools: {}", parts.join(", "))
+    }
+
+    /// The line that says which read-only tools the short list hides,
+    /// with the fix; `None` when it hides none.
+    pub fn not_listed_line(&self) -> Option<String> {
+        let n = self.not_listed.len();
+        (n > 0).then(|| {
+            let mut names = self.not_listed[..n.min(NOT_LISTED_SHOWN)].join(", ");
+            if n > NOT_LISTED_SHOWN {
+                names.push_str(&format!(
+                    " and {} more (mem-harness read-only-tools --json lists them)",
+                    n - NOT_LISTED_SHOWN
+                ));
+            }
+            let (are, it, them) = if n == 1 {
+                (" is", "it", "it")
+            } else {
+                ("s are", "the ones it needs", "them")
+            };
+            format!(
+                "{n} read-only tool{are} not listed (listed_tools), so not in the allow-list: {names}; add {it} to listed_tools for a reviewer to call {them}"
+            )
+        })
     }
 
     pub fn to_value(&self) -> Value {
@@ -64,8 +97,15 @@ impl ReadOnly {
 
 #[derive(Default)]
 pub struct Catalog {
-    /// The tool objects as `tools/list` returns them.
+    /// Every tool that is on, natives first: what `harness_ask` and
+    /// `harness_call` reach.
     pub tools: Vec<Value>,
+    /// What `tools/list` returns: `tools` narrowed by the short list
+    /// (`listed_tools`); natives are always listed. Without a short list,
+    /// all of `tools`.
+    pub listed: Vec<Value>,
+    /// The names in `listed`.
+    pub listed_names: HashSet<String>,
     pub targets: HashMap<String, Target>,
     /// Exposed tool count per backend.
     pub counts: Vec<usize>,
@@ -75,7 +115,8 @@ pub struct Catalog {
     /// their exact name is in its computed disable list: the backend
     /// ignored its `disable_env`. Groups cannot be checked this way.
     pub ignored_disable: Vec<Vec<String>>,
-    /// `tools` as JSON, to tell whether a rebuild changed anything.
+    /// `listed` as JSON, to tell whether a rebuild changed what the
+    /// client sees.
     pub json: String,
 }
 
@@ -110,6 +151,8 @@ impl Catalog {
             owner_of.insert(name.to_string(), "a native tool".to_string());
             cat.targets.insert(name.to_string(), target.clone());
             cat.tools.push(def.clone());
+            cat.listed.push(def.clone());
+            cat.listed_names.insert(name.to_string());
         }
         for (bi, (bname, tools)) in backends.iter().enumerate() {
             let disabled = cfg.disabled_in(bname);
@@ -140,13 +183,18 @@ impl Catalog {
                 let mut def = tool.clone();
                 def.set("name", Value::str(exposed.clone()));
                 owner_of.insert(exposed.clone(), format!("{bname}'s {orig:?}"));
+                // The short list only narrows what is already exposed.
+                if cfg.short_listed(&exposed) {
+                    cat.listed.push(def.clone());
+                    cat.listed_names.insert(exposed.clone());
+                }
                 cat.targets
                     .insert(exposed, Target::Backend(bi, orig.to_string()));
                 cat.tools.push(def);
                 cat.counts[bi] += 1;
             }
         }
-        cat.json = Value::Array(cat.tools.clone()).to_json();
+        cat.json = Value::Array(cat.listed.clone()).to_json();
         (cat, notes)
     }
 
@@ -159,6 +207,7 @@ impl Catalog {
             .map(|b| (b.to_string(), Vec::new()))
             .collect();
         let mut annotated = vec![false; backends.len()];
+        let mut not_listed = Vec::new();
         for def in &self.tools {
             let Some(name) = def.get("name").and_then(Value::as_str) else {
                 continue;
@@ -173,7 +222,11 @@ impl Catalog {
                 annotated[slot - 1] = true;
             }
             if hint.and_then(Value::as_bool) == Some(true) {
-                by[slot].1.push(name.to_string());
+                if self.listed_names.contains(name) {
+                    by[slot].1.push(name.to_string());
+                } else {
+                    not_listed.push(name.to_string());
+                }
             }
         }
         let unknown = backends
@@ -199,7 +252,72 @@ impl Catalog {
             by_backend: by,
             unknown,
             server: cfg.server_name.clone(),
+            not_listed,
         }
+    }
+
+    /// The short list's entries that match no tool that is on, each as a
+    /// line saying why. `down` names the backends that have not listed
+    /// their tools (failed, or still starting), with their state: an
+    /// entry under one of them may match once it is up.
+    pub fn unmatched(&self, cfg: &Config, down: &[(String, String)]) -> Vec<String> {
+        let Some(list) = &cfg.listed_tools else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for e in list {
+            if self
+                .targets
+                .keys()
+                .any(|t| mh_core::config::listed_entry_matches(e, t))
+            {
+                continue;
+            }
+            let bare = e.trim_end_matches('*');
+            let owner = cfg
+                .backends
+                .iter()
+                .filter(|b| bare.starts_with(&format!("{}_", b.name)))
+                .max_by_key(|b| b.name.len());
+            out.push(match owner {
+                Some(b) => match down.iter().find(|(n, _)| n == &b.name) {
+                    Some((_, why)) => format!(
+                        "{e}: {} has not listed its tools ({why}); see harness_status",
+                        b.name
+                    ),
+                    None => format!(
+                        "{e}: matches no tool that is on in {}; check the name with harness_ask, or it is switched off",
+                        b.name
+                    ),
+                },
+                None if bare.starts_with("harness_") => {
+                    format!("{e}: matches no harness tool; harness_* tools are always listed")
+                }
+                None => format!("{e}: names no backend; tool names are <backend>_<tool>"),
+            });
+        }
+        out
+    }
+
+    /// For `harness_status`, `doctor`: how many tools are listed of how
+    /// many are on, the short list and its entries that match nothing.
+    pub fn listing_value(&self, cfg: &Config, down: &[(String, String)]) -> Value {
+        let unmatched = self.unmatched(cfg, down);
+        Value::obj(vec![
+            ("listed", Value::int(self.listed.len() as i64)),
+            ("on", Value::int(self.tools.len() as i64)),
+            (
+                "listed_tools",
+                match &cfg.listed_tools {
+                    Some(l) => Value::Array(l.iter().cloned().map(Value::str).collect()),
+                    None => Value::Null,
+                },
+            ),
+            (
+                "unmatched",
+                Value::Array(unmatched.into_iter().map(Value::str).collect()),
+            ),
+        ])
     }
 
     /// Exposed names that look like `name` under another prefix: the same
@@ -228,5 +346,37 @@ impl Catalog {
         out.sort();
         out.truncate(3);
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The line stays short in harness_status: a count, the first few
+    /// names, and where the rest are.
+    #[test]
+    fn the_not_listed_line_names_a_few_and_says_where_the_rest_are() {
+        let ro = |n: usize| ReadOnly {
+            by_backend: Vec::new(),
+            unknown: Vec::new(),
+            server: "mem-harness".into(),
+            not_listed: (0..n).map(|i| format!("t_{i}")).collect(),
+        };
+        assert_eq!(ro(0).not_listed_line(), None);
+        assert_eq!(
+            ro(1).not_listed_line().unwrap(),
+            "1 read-only tool is not listed (listed_tools), so not in the allow-list: t_0; add it to listed_tools for a reviewer to call it"
+        );
+        let line = ro(NOT_LISTED_SHOWN + 3).not_listed_line().unwrap();
+        assert!(
+            line.starts_with("11 read-only tools are not listed"),
+            "{line}"
+        );
+        assert!(
+            line.contains("t_7 and 3 more (mem-harness read-only-tools --json lists them)"),
+            "{line}"
+        );
+        assert!(!line.contains("t_8"), "{line}");
     }
 }

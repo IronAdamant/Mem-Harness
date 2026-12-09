@@ -187,9 +187,68 @@ pub fn previous(dir: &Path) -> Option<Session> {
     load_all(dir).into_iter().find(|s| s.ended)
 }
 
+/// Calls per exposed tool over `sessions`, most called first (then by
+/// name). The native `harness_*` tools (backend `harness`) are left out:
+/// they are always listed. For `mem-harness used-tools`.
+pub fn tool_totals(sessions: &[Session]) -> Vec<(String, u64)> {
+    let mut totals: std::collections::BTreeMap<&str, u64> = Default::default();
+    for s in sessions {
+        for b in s.backends.iter().filter(|b| b.name != "harness") {
+            for (t, n) in b.tools.iter().filter(|(_, n)| *n > 0) {
+                *totals.entry(t.as_str()).or_default() += n;
+            }
+        }
+    }
+    let mut out: Vec<(String, u64)> = totals
+        .into_iter()
+        .map(|(t, n)| (t.to_string(), n))
+        .collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn totals_add_up_across_sessions_without_the_harness_tools() {
+        let s = |tools: &[(&str, &str, u64)]| Session {
+            id: "1-1".into(),
+            backends: ["vigil", "libellus", "harness"]
+                .iter()
+                .map(|b| BackendUse {
+                    name: b.to_string(),
+                    tools: tools
+                        .iter()
+                        .filter(|(o, _, _)| o == b)
+                        .map(|(_, t, n)| (t.to_string(), *n))
+                        .collect(),
+                    ..BackendUse::default()
+                })
+                .collect(),
+            ..Session::default()
+        };
+        let a = s(&[
+            ("vigil", "vigil_stale", 2),
+            ("harness", "harness_status", 9),
+        ]);
+        let b = s(&[
+            ("vigil", "vigil_stale", 1),
+            ("libellus", "libellus_note", 3),
+            ("libellus", "libellus_get", 0),
+            ("vigil", "vigil_list", 3),
+        ]);
+        assert_eq!(
+            tool_totals(&[a, b]),
+            [
+                ("libellus_note".to_string(), 3),
+                ("vigil_list".to_string(), 3),
+                ("vigil_stale".to_string(), 3)
+            ]
+        );
+        assert!(tool_totals(&[]).is_empty());
+    }
 
     #[test]
     fn sessions_round_trip_and_previous_skips_running_ones() {

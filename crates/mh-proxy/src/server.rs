@@ -158,6 +158,9 @@ pub fn builtin_defs(cfg: &Config) -> Vec<(Value, Target)> {
     if !kinds.is_empty() {
         v.push((text::template_def(&kinds), Target::Template));
     }
+    if cfg.listed_tools.is_some() {
+        v.push((text::call_def(), Target::Call));
+    }
     v
 }
 
@@ -1089,7 +1092,7 @@ impl Shared {
     fn reply_list(self: &Arc<Self>, id: Value) {
         let mut st = lock(&self.state);
         st.listed = true;
-        let result = Value::obj(vec![("tools", Value::Array(st.catalog.tools.clone()))]);
+        let result = Value::obj(vec![("tools", Value::Array(st.catalog.listed.clone()))]);
         // Written under the state lock so no list_changed can overtake it.
         self.send_result(id, result);
         self.retry_failed(&mut st);
@@ -1139,9 +1142,33 @@ impl Shared {
                 None,
             );
         };
-        let target = lock(&self.state).catalog.targets.get(name).cloned();
-        // Not listed: when it falls under a backend that is starting or
-        // failed, the call thread fetches that backend's tools first.
+        let mut name = name.to_string();
+        let mut arguments = match params.get("arguments") {
+            None | Some(Value::Null) => Value::obj(vec![]),
+            Some(a) => a.clone(),
+        };
+        let mut target = lock(&self.state).catalog.targets.get(&name).cloned();
+        // harness_call: from here on the call is the named tool's own, so
+        // it gets everything a direct call gets (the fetch of a starting
+        // backend, cancellation, counts under its name, the seal feed,
+        // the job watch, the init hint, the same errors).
+        if target == Some(Target::Call) {
+            match unwrap_call(&arguments) {
+                Ok((tool, args)) => {
+                    name = tool;
+                    arguments = args;
+                    target = lock(&self.state).catalog.targets.get(&name).cloned();
+                }
+                Err(why) => {
+                    self.count("harness", text::CALL_TOOL, true);
+                    let r = text::text_result(text::bad_call(&why), true);
+                    return self.send_result(id, r);
+                }
+            }
+        }
+        let name = name.as_str();
+        // Not in the catalog: when it falls under a backend that is
+        // starting or failed, the call thread fetches its tools first.
         let pending = match target {
             Some(t) => Ok(t),
             None => match self.recoverable(name) {
@@ -1151,10 +1178,6 @@ impl Shared {
                     return self.send_error(id, INVALID_PARAMS, msg, None);
                 }
             },
-        };
-        let arguments = match params.get("arguments") {
-            None | Some(Value::Null) => Value::obj(vec![]),
-            Some(a) => a.clone(),
         };
         let meta = params.get("_meta").cloned();
         let key = id.to_json();
@@ -1229,6 +1252,8 @@ impl Shared {
             Target::Ask => native(self.run_ask(&arguments)),
             Target::Template => native(self.run_template(&arguments)),
             Target::LintBrief => native(self.run_lint(&arguments)),
+            // Unwrapped in on_call; only a call naming itself gets here.
+            Target::Call => native(Err(text::bad_call("it cannot call itself"))),
             Target::Native(i) => {
                 let run = self.natives[i].run.clone();
                 match catch_unwind(AssertUnwindSafe(|| run(arguments))) {
@@ -1481,16 +1506,19 @@ impl Shared {
 
     fn run_ask(&self, args: &Value) -> Result<Value, String> {
         let q = Self::string_arg(args, "question")?;
-        let tools: HashMap<String, Value> = {
+        let (tools, listed): (HashMap<String, Value>, HashSet<String>) = {
             let st = lock(&self.state);
-            st.catalog
-                .tools
-                .iter()
-                .filter_map(|t| Some((t.get("name")?.as_str()?.to_string(), t.clone())))
-                .collect()
+            (
+                st.catalog
+                    .tools
+                    .iter()
+                    .filter_map(|t| Some((t.get("name")?.as_str()?.to_string(), t.clone())))
+                    .collect(),
+                st.catalog.listed_names.clone(),
+            )
         };
         Ok(text::text_result(
-            assist::ask(&self.cfg, &tools, q).to_json(),
+            assist::ask(&self.cfg, &tools, &|n: &str| listed.contains(n), q).to_json(),
             false,
         ))
     }
@@ -1833,14 +1861,29 @@ impl Shared {
             None => Vec::new(),
         };
         let names: Vec<&str> = self.backends().iter().map(|b| b.name()).collect();
-        let (slots, counts, hidden, ignored, read_only) = {
+        let (slots, counts, hidden, ignored, read_only, listing) = {
             let st = lock(&self.state);
+            // Backends that have not listed their tools: an entry of the
+            // short list under one of them may match once it is up.
+            let down: Vec<(String, String)> = names
+                .iter()
+                .zip(&st.slots)
+                .filter_map(|(n, s)| {
+                    let why = if !s.settled {
+                        "still starting".to_string()
+                    } else {
+                        s.error.clone()?
+                    };
+                    Some((n.to_string(), why))
+                })
+                .collect();
             (
                 st.slots.clone(),
                 st.catalog.counts.clone(),
                 st.catalog.hidden.clone(),
                 st.catalog.ignored_disable.clone(),
                 st.catalog.read_only(&self.cfg, &names),
+                st.catalog.listing_value(&self.cfg, &down),
             )
         };
         let mut backends = Vec::new();
@@ -1948,8 +1991,9 @@ impl Shared {
                 ])
             })
             .collect();
-        Value::obj(vec![
+        let mut out = Value::obj(vec![
             ("config", Value::str(self.cfg.source.clone())),
+            ("tools", listing),
             ("backends", Value::Array(backends)),
             ("read_only_tools", read_only.to_value()),
             ("allow_list", Value::str(read_only.allow_line())),
@@ -1967,8 +2011,29 @@ impl Shared {
             ("seal_feed", lock(&self.seal_stats).to_value()),
             ("ownership", Value::Array(ownership)),
             ("native_tools", Value::int(self.native_defs.len() as i64)),
-        ])
+        ]);
+        if let Some(line) = read_only.not_listed_line() {
+            out.set("read_only_not_listed", Value::str(line));
+        }
+        out
     }
+}
+
+/// A `harness_call`'s own arguments: the tool to run and its arguments
+/// (absent or null is `{}`, as for a direct call).
+fn unwrap_call(args: &Value) -> Result<(String, Value), String> {
+    let tool = match args.get("tool") {
+        Some(Value::Str(t)) if !t.trim().is_empty() => t.clone(),
+        _ => return Err("give tool as the name of the tool to run".into()),
+    };
+    if tool == text::CALL_TOOL {
+        return Err("it cannot call itself".into());
+    }
+    let arguments = match args.get("arguments") {
+        None | Some(Value::Null) => Value::obj(vec![]),
+        Some(a) => a.clone(),
+    };
+    Ok((tool, arguments))
 }
 
 #[cfg(test)]
