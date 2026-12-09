@@ -401,12 +401,12 @@ fn saved_from_compact(
 /// The `--notes` batch: each item's [`note_summary`], and its whole text
 /// as the body when the summary is shorter (Libellus 1.7 takes `body` in
 /// a batch item).
-fn notes_json(items: &[(String, String)]) -> String {
+fn notes_json(items: &[(String, String)], max: usize) -> String {
     Value::Array(
         items
             .iter()
             .map(|(kind, text)| {
-                let summary = note_summary(text);
+                let summary = mh_core::text::summary(text, max);
                 let mut fields = vec![
                     ("kind", Value::str(kind.as_str())),
                     ("summary", Value::str(summary.as_str())),
@@ -420,6 +420,47 @@ fn notes_json(items: &[(String, String)]) -> String {
             .collect(),
     )
     .to_json()
+}
+
+/// An item of a batch Libellus refused while it wrote the others
+/// (Libellus 1.8: exit 0, a `partial` line and a `refused` list).
+struct Refusal {
+    /// Its place in the batch sent.
+    index: usize,
+    reason: String,
+    /// The limit it broke, when it broke one (a summary's length).
+    limit: Option<usize>,
+}
+
+/// The `refused` items of a `libellus note` reply that wrote the rest.
+/// Empty for a reply that wrote everything, or one that is not JSON (an
+/// older Libellus that exited 0 wrote the whole batch).
+fn refusals(stdout: &str, batch: usize) -> Vec<Refusal> {
+    let Ok(v) = mh_json::parse(stdout.trim()) else {
+        return Vec::new();
+    };
+    let Some(list) = v.get("refused").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    list.iter()
+        .filter_map(|r| {
+            let index = r.get("index").and_then(Value::as_i64)?;
+            let index = usize::try_from(index).ok().filter(|i| *i < batch)?;
+            Some(Refusal {
+                index,
+                reason: r
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("refused")
+                    .to_string(),
+                limit: r
+                    .get("limit")
+                    .and_then(Value::as_i64)
+                    .and_then(|l| usize::try_from(l).ok())
+                    .filter(|l| *l > 1),
+            })
+        })
+        .collect()
 }
 
 /// Why a `libellus note` call saved nothing.
@@ -436,9 +477,12 @@ enum NoteErr {
 /// notes for the main agent. Lines already saved by an earlier compact (a
 /// `from-compact` note with the same summary) are skipped; when that check
 /// cannot finish, the lines are saved anyway and the report says so. When
-/// Libellus refuses the batch, each line is retried alone so one bad line
-/// does not lose the rest; a batch that timed out or could not run is not
-/// retried. The whole hook stops after `COMPACT_DEADLINE` (30 s) and reports what
+/// Libellus refuses the whole batch (1.7 and older), each line is retried
+/// alone so one bad line does not lose the rest; when it writes the good
+/// lines and lists the refused ones (1.8), only those are looked at, never
+/// the written ones: one refused for a limit is sent once more with its
+/// summary cut to that limit at a word end (the whole text stays in the
+/// body). A batch that timed out or could not run is not retried. The whole hook stops after `COMPACT_DEADLINE` (30 s) and reports what
 /// it did not save. Returns a short report for stderr (empty when there
 /// was nothing to do); `Err` only when nothing could be saved. Never
 /// blocks anything.
@@ -501,14 +545,15 @@ pub fn post_compact(
     if items.is_empty() {
         return Ok(report.join("; "));
     }
-    let save = |batch: &[(String, String)]| -> Result<(), NoteErr> {
+    // Ok: the items Libellus refused while it wrote the others.
+    let save = |batch: &[(String, String)], max: usize| -> Result<Vec<Refusal>, NoteErr> {
         let Some(t) = left(deadline, timeout) else {
             return Err(NoteErr::Failed("out of time".to_string()));
         };
-        let notes = notes_json(batch);
+        let notes = notes_json(batch, max);
         let args = ["note", "--agent", agent, "--notes", notes.as_str()];
         match run("libellus", &args, project, t) {
-            Ok(o) if o.code == Some(0) => Ok(()),
+            Ok(o) if o.code == Some(0) => Ok(refusals(&o.stdout, batch.len())),
             Ok(o) => Err(NoteErr::Refused(first_line(&o))),
             Err(e) => Err(NoteErr::Failed(e)),
         }
@@ -517,14 +562,37 @@ pub fn post_compact(
     let mut refused: Vec<String> = Vec::new();
     // Items not tried at all, and why.
     let mut skipped: Option<(usize, String)> = None;
-    match save(&items) {
-        Ok(()) => saved = items.len(),
+    match save(&items, MAX_SUMMARY) {
+        Ok(left_out) => {
+            saved = items.len() - left_out.len();
+            for (n, r) in left_out.iter().enumerate() {
+                let item = std::slice::from_ref(&items[r.index]);
+                // Sent again only when a shorter summary meets the limit:
+                // the same text would be refused the same way.
+                let sent = note_summary(&item[0].1).chars().count();
+                let Some(limit) = r.limit.filter(|l| *l < sent) else {
+                    refused.push(r.reason.clone());
+                    continue;
+                };
+                // Only this item, never one already written.
+                match save(item, limit) {
+                    Ok(again) if again.is_empty() => saved += 1,
+                    Ok(_) => refused.push(r.reason.clone()),
+                    Err(NoteErr::Refused(e)) => refused.push(e),
+                    Err(NoteErr::Failed(e)) => {
+                        skipped = Some((left_out.len() - n, e));
+                        break;
+                    }
+                }
+            }
+        }
         Err(NoteErr::Failed(e)) => skipped = Some((items.len(), e)),
         Err(NoteErr::Refused(e)) if items.len() == 1 => refused.push(e),
         Err(NoteErr::Refused(_)) => {
             for (i, it) in items.iter().enumerate() {
-                match save(std::slice::from_ref(it)) {
-                    Ok(()) => saved += 1,
+                match save(std::slice::from_ref(it), MAX_SUMMARY) {
+                    Ok(again) if again.is_empty() => saved += 1,
+                    Ok(again) => refused.extend(again.into_iter().map(|r| r.reason)),
                     Err(NoteErr::Refused(e)) => refused.push(e),
                     Err(NoteErr::Failed(e)) => {
                         skipped = Some((items.len() - i, e));
@@ -1441,17 +1509,27 @@ mod tests {
     }
 
     /// A Libellus stand-in: `ls` lists summaries, `get` returns tags, and
-    /// `note` refuses the whole batch when any summary contains "BAD".
+    /// `note` refuses an item whose summary contains "BAD" or is longer
+    /// than `limit` characters: the whole batch (Libellus 1.7), or, with
+    /// `partial`, only those items while it writes the rest (Libellus 1.8).
     struct FakeLibellus {
         notes: Mutex<Vec<(String, String, Vec<String>)>>,
         calls: Mutex<Vec<String>>,
+        partial: bool,
+        limit: usize,
     }
 
     impl FakeLibellus {
         fn new() -> FakeLibellus {
+            FakeLibellus::with(false, MAX_SUMMARY)
+        }
+
+        fn with(partial: bool, limit: usize) -> FakeLibellus {
             FakeLibellus {
                 notes: Mutex::new(Vec::new()),
                 calls: Mutex::new(Vec::new()),
+                partial,
+                limit,
             }
         }
 
@@ -1492,14 +1570,38 @@ mod tests {
                             .unwrap()
                             .to_string()
                     };
-                    if batch.iter().any(|n| sum(n).contains("BAD")) {
+                    let why = |n: &Value| {
+                        let s = sum(n);
+                        if s.contains("BAD") {
+                            Some(("bad".to_string(), None))
+                        } else if s.chars().count() > self.limit {
+                            Some((
+                                format!("summary is longer than {} characters", self.limit),
+                                Some(self.limit),
+                            ))
+                        } else {
+                            None
+                        }
+                    };
+                    let bad: Vec<(usize, String, Option<usize>)> = batch
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, n)| why(n).map(|(r, l)| (i, r, l)))
+                        .collect();
+                    if !bad.is_empty() && (!self.partial || bad.len() == batch.len()) {
                         return Ok(CmdOut {
                             code: Some(1),
                             stdout: String::new(),
-                            stderr: "error: nothing written: notes[0]: bad".into(),
+                            stderr: format!(
+                                "error: nothing written: notes[{}]: {}",
+                                bad[0].0, bad[0].1
+                            ),
                         });
                     }
-                    for n in batch {
+                    for (i, n) in batch.iter().enumerate() {
+                        if bad.iter().any(|b| b.0 == i) {
+                            continue;
+                        }
                         let tags = n
                             .get("tags")
                             .and_then(Value::as_array)
@@ -1513,7 +1615,36 @@ mod tests {
                         let id = format!("n{}", notes.len());
                         notes.push((id, sum(n), tags));
                     }
-                    ok("{}".into())
+                    if bad.is_empty() {
+                        return ok("{}".into());
+                    }
+                    let refused = bad
+                        .iter()
+                        .map(|(i, r, l)| {
+                            let mut v = Value::obj(vec![
+                                ("index", Value::Num(i.to_string())),
+                                ("start", Value::str("...")),
+                                ("reason", Value::str(r.as_str())),
+                            ]);
+                            if let Some(l) = l {
+                                v.set("limit", Value::Num(l.to_string()));
+                            }
+                            v
+                        })
+                        .collect();
+                    ok(Value::obj(vec![
+                        (
+                            "partial",
+                            Value::str(format!(
+                                "wrote {} of {} notes; {} refused and NOT written (see refused). Send only those again, fixed.",
+                                batch.len() - bad.len(),
+                                batch.len(),
+                                bad.len()
+                            )),
+                        ),
+                        ("refused", Value::Array(refused)),
+                    ])
+                    .to_json())
                 }
                 other => panic!("{other}"),
             }
@@ -1558,6 +1689,90 @@ mod tests {
         let r = post_compact(&cfg, &dir, &s, &run).unwrap();
         assert_eq!(r, "skipped 2 item(s) already saved by an earlier compact");
         assert_eq!(lib.summaries(), ["by hand", "a", "by hand", "new"]);
+    }
+
+    /// Libellus 1.8 writes the good items of a batch and lists the refused
+    /// ones: only those are looked at, a summary over its limit is sent
+    /// once more cut to it, and nothing written is sent twice. Libellus 1.7
+    /// refuses the whole batch: each item is tried alone.
+    #[test]
+    fn a_partial_batch_sends_again_only_what_was_refused() {
+        if std::env::var_os("LIBELLUS_DIR").is_some() {
+            return;
+        }
+        let dir = temp("partial");
+        std::fs::create_dir_all(dir.join(".libellus")).unwrap();
+        let cfg = Config::builtin();
+        let long = format!("kept {}", "the cache ".repeat(12));
+        let s = compact(&format!(
+            "## Not yet recorded\n- decision: a\n- finding: BAD one\n- finding: {long}\n- finding: c\n"
+        ));
+        // 1.8: one call writes a and c; the long one alone, cut to 60.
+        let lib = FakeLibellus::with(true, 60);
+        let run = |p: &str, a: &[&str], c: &Path, t: Duration| lib.run(p, a, c, t);
+        let r = post_compact(&cfg, &dir, &s, &run).unwrap();
+        assert!(
+            r.starts_with("saved 3 ") && r.contains("1 item(s) refused: bad"),
+            "{r}"
+        );
+        let sums = lib.summaries();
+        assert_eq!(&sums[..2], ["a", "c"]);
+        assert_eq!(sums.len(), 3, "{sums:?}");
+        // Cut at a word end, the whole text in the body.
+        let cut = sums[2].strip_suffix('…').unwrap();
+        assert!(
+            long.starts_with(cut) && long[cut.len()..].starts_with(' '),
+            "{}",
+            sums[2]
+        );
+        assert!(sums[2].chars().count() <= 60, "{}", sums[2]);
+        let notes = lib
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| *c == "note")
+            .count();
+        assert_eq!(notes, 2);
+        // A refusal with no limit, or one the summary already met, is not
+        // sent again.
+        let lib = FakeLibellus::with(true, MAX_SUMMARY);
+        let run = |p: &str, a: &[&str], c: &Path, t: Duration| lib.run(p, a, c, t);
+        let s2 = compact("## Not yet recorded\n- decision: a\n- finding: BAD one\n");
+        let r = post_compact(&cfg, &dir, &s2, &run).unwrap();
+        assert!(
+            r.starts_with("saved 1 ") && r.contains("1 item(s) refused: bad"),
+            "{r}"
+        );
+        let notes = lib
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| *c == "note")
+            .count();
+        assert_eq!(notes, 1);
+        // 1.7: the whole batch refused, each item alone; the long one is
+        // refused alone too and said so.
+        let lib = FakeLibellus::with(false, 60);
+        let run = |p: &str, a: &[&str], c: &Path, t: Duration| lib.run(p, a, c, t);
+        let r = post_compact(&cfg, &dir, &s, &run).unwrap();
+        assert!(
+            r.starts_with("saved 2 ") && r.contains("2 item(s) refused"),
+            "{r}"
+        );
+        assert_eq!(lib.summaries(), ["a", "c"]);
+        // Every item refused in a 1.8 batch: nothing written, an error.
+        let lib = FakeLibellus::with(true, 60);
+        let run = |p: &str, a: &[&str], c: &Path, t: Duration| lib.run(p, a, c, t);
+        let e = post_compact(
+            &cfg,
+            &dir,
+            &compact("## Not yet recorded\n- finding: BAD\n"),
+            &run,
+        )
+        .unwrap_err();
+        assert!(e.starts_with("libellus note failed: "), "{e}");
     }
 
     #[test]
