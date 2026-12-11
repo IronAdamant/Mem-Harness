@@ -1,5 +1,6 @@
-//! The merged compaction brief and Claude Code hook handling.
+//! The merged compaction brief and Claude Code / Antigravity (AGY) hook handling.
 
+pub mod agy;
 pub mod background;
 pub mod brief;
 pub mod context;

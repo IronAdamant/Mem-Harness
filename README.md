@@ -86,6 +86,17 @@ In order, they:
 Restart Claude Code, and `/mcp` should show `mem-harness` connected. Old
 servers or hooks left in place show every tool and the brief twice.
 
+## Wire it into Antigravity (AGY)
+
+```sh
+mem-harness install --host agy
+```
+
+writes a ready-to-install AGY plugin (`plugin.json`, `mcp_config.json`,
+`hooks.json` running native `mem-harness hook --host agy <event>`, and
+`rules/AGENTS.md`) and prints the `agy plugin validate` and `agy plugin install`
+commands. AGY and Claude Code share the same project stores and memory files.
+
 ## What survives a compact
 
 The brief comes back after every compact, and holds what was **saved**:

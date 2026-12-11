@@ -665,7 +665,7 @@ pub struct Turn {
 
 /// Tools that run shell commands, which can change files the transcript
 /// does not name.
-pub const SHELL_TOOLS: &[&str] = &["Bash", "PowerShell"];
+pub const SHELL_TOOLS: &[&str] = &["Bash", "PowerShell", "run_command"];
 
 /// The start of the text Claude Code writes back as a user entry when a
 /// Stop or SubagentStop hook blocks.
@@ -770,12 +770,19 @@ pub fn last_turn(jsonl: &str, brief: &BriefConfig) -> Turn {
     };
     for line in jsonl.lines() {
         // A cheap filter before parsing; any spacing around the colon.
-        if !line.contains("\"user\"") && !line.contains("\"assistant\"") {
+        if !line.contains("\"user\"")
+            && !line.contains("\"assistant\"")
+            && !line.contains("\"USER_INPUT\"")
+            && !line.contains("\"PLANNER_RESPONSE\"")
+        {
             continue;
         }
         let Ok(v) = mh_json::parse(line) else {
             continue;
         };
+        if crate::agy::parse_agy_turn_line(&v, brief, &mut turn) {
+            continue;
+        }
         let Some(content) = v.get("message").and_then(|m| m.get("content")) else {
             continue;
         };

@@ -1,6 +1,6 @@
 # Mem-Harness design
 
-A harness around Claude Code that fronts ten std-only Rust tools as one MCP
+A harness around Claude Code and Antigravity (AGY) that fronts eleven std-only Rust tools as one MCP
 server and one set of hooks. Goal: less drift and hallucination, and
 memories that survive compaction.
 

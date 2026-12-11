@@ -1,5 +1,7 @@
 //! `mem-harness`: one MCP server and one set of hooks in front of the
-//! nine suite tools. See DESIGN.md.
+//! eleven suite tools. See DESIGN.md.
+
+mod agy_install;
 
 use mh_core::{config, identity, project, Config};
 use mh_json::Value;
@@ -12,10 +14,11 @@ const USAGE: &str = "\
 mem-harness: one MCP server and one set of hooks for the suite tools
 
 Usage:
-  mem-harness mcp                       serve MCP on stdio (what Claude Code starts)
-  mem-harness hook <event>              run a Claude Code hook; event: session-start | prompt-submit |
-                                        pre-tool | post-tool | subagent-start | pre-compact |
-                                        post-compact | stop | subagent-stop
+  mem-harness mcp                       serve MCP on stdio (Claude Code, AGY, any MCP client)
+  mem-harness hook [--host auto|claude|agy] <event>
+                                        run a host lifecycle hook; event: session-start | prompt-submit |
+                                        pre-invocation | pre-tool | post-tool | subagent-start |
+                                        pre-compact | post-compact | stop | subagent-stop
   mem-harness brief [--agent NAME]      print the merged compaction brief
   mem-harness init                      create the Relatum, Libellus and Adsertio stores here if missing
   mem-harness ownership                 print who owns each feature and what is hidden where
@@ -29,7 +32,8 @@ Usage:
   mem-harness projects                  list the projects with stores kept by the harness
   mem-harness projects move OLD NEW     carry a renamed or moved project's stores to its new path
   mem-harness projects forget PROJECT   delete a project's stores (PROJECT: its path or id)
-  mem-harness install                   print the user-wide MCP entry and hook settings to paste
+  mem-harness install [--host claude|agy] [--out DIR]
+                                        print Claude Code settings or write an AGY plugin directory
   mem-harness print-config              print the built-in harness.json (copy to ~/.mem-harness/harness.json to edit)
   mem-harness --version
 
@@ -54,7 +58,7 @@ fn main() -> ExitCode {
         "doctor" => return cmd_doctor(rest),
         "read-only-tools" => cmd_read_only(rest),
         "used-tools" => cmd_used_tools(rest),
-        "install" => no_args(rest).and_then(|_| cmd_install()),
+        "install" => cmd_install(rest),
         "env" => cmd_env(rest),
         "projects" => cmd_projects(rest),
         "print-config" => no_args(rest).map(|_| print!("{}", config::DEFAULT_JSON)),
@@ -257,34 +261,94 @@ fn cmd_mcp() -> Result<(), String> {
     mh_proxy::serve(cfg, root, natives, input, std::io::stdout())
 }
 
+/// Parse `hook [--host auto|claude|agy] <event>`.
+fn parse_hook_args(rest: &[String]) -> Result<(String, String), String> {
+    let mut host = "auto".to_string();
+    let mut event: Option<String> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--host" => {
+                let Some(val) = rest.get(i + 1) else {
+                    return Err("missing value for --host (use auto, claude or agy)".into());
+                };
+                host = val.to_ascii_lowercase();
+                i += 2;
+            }
+            s if s.starts_with("--host=") => {
+                host = s["--host=".len()..].to_ascii_lowercase();
+                i += 1;
+            }
+            arg => {
+                if event.is_some() {
+                    return Err(format!("unexpected argument {arg:?}"));
+                }
+                event = Some(arg.to_string());
+                i += 1;
+            }
+        }
+    }
+    if !matches!(host.as_str(), "auto" | "claude" | "agy") {
+        return Err(format!("unknown --host {host:?}; use auto, claude or agy"));
+    }
+    let Some(ev) = event else {
+        return Err(format!("give an event: {}", mh_hooks::hook::EVENTS));
+    };
+    Ok((host, ev))
+}
+
+/// Fail-open fallback JSON for AGY when an unexpected error or panic occurs.
+fn agy_fallback(event: &str) -> &'static str {
+    match event {
+        "pre-tool" | "stop" => r#"{"decision":"allow"}"#,
+        _ => "{}",
+    }
+}
+
 /// A hook never stops the session: errors go to stderr and the exit code is 0.
 fn cmd_hook(rest: &[String]) -> ExitCode {
-    // Windows: what a hook command leaves running must not hold Claude
-    // Code's pipes to us (see mh_hooks::run).
+    // Windows: what a hook command leaves running must not hold the host's
+    // pipes to us (see mh_hooks::run).
     mh_sys::stop_std_inheritance();
-    let Some(event) = rest.first() else {
-        eprintln!(
-            "mem-harness hook: give an event: {}",
-            mh_hooks::hook::EVENTS
-        );
-        return ExitCode::SUCCESS;
+    let (host, event) = match parse_hook_args(rest) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            eprintln!("mem-harness hook: {e}");
+            return ExitCode::SUCCESS;
+        }
     };
     let mut stdin = String::new();
     let _ = std::io::stdin().take(1 << 20).read_to_string(&mut stdin);
+    let is_agy = host == "agy"
+        || (host == "auto" && (event == "pre-invocation" || mh_hooks::agy::is_agy_payload(&stdin)));
     // A hook never stops the session, even if something panics.
     let ran = std::panic::catch_unwind(|| {
-        load().and_then(|(root, cfg)| {
-            // PostToolUse runs after every tool call and starts no command:
-            // it skips the environment and the project's bookkeeping.
-            // PreToolUse (the write gate) runs before every edit and starts
-            // one command: it gets the environment, no file work.
-            match event.as_str() {
-                "post-tool" => {}
-                "pre-tool" => child_env(&root, &cfg),
-                _ => prepare(&root, &cfg),
+        let root_res = if is_agy {
+            match mh_hooks::agy::project_root_from_stdin(&stdin) {
+                Some(dir) => project::root_from(&dir),
+                None => project::root(),
             }
-            mh_hooks::run_hook(&cfg, &root, event, &stdin)
-        })
+        } else {
+            project::root()
+        };
+        root_res
+            .and_then(|root| Config::load(&root).map(|cfg| (root, cfg)))
+            .and_then(|(root, cfg)| {
+                // PostToolUse runs after tool calls and starts no command:
+                // it skips the environment and the project's bookkeeping.
+                // PreToolUse (the write gate) runs before every edit and starts
+                // one command: it gets the environment, no file work.
+                match event.as_str() {
+                    "post-tool" if !is_agy => {}
+                    "post-tool" | "pre-tool" => child_env(&root, &cfg),
+                    _ => prepare(&root, &cfg),
+                }
+                if is_agy {
+                    mh_hooks::agy::run_agy_hook(&cfg, &root, &event, &stdin)
+                } else {
+                    mh_hooks::run_hook(&cfg, &root, &event, &stdin)
+                }
+            })
     })
     .unwrap_or_else(|_| Err("internal error (panic); please report it".to_string()));
     match ran {
@@ -295,7 +359,15 @@ fn cmd_hook(rest: &[String]) -> ExitCode {
                 let _ = so.write_all(b"\n");
             }
         }
-        Err(e) => eprintln!("mem-harness hook {event}: {e}"),
+        Err(e) => {
+            eprintln!("mem-harness hook {event}: {e}");
+            if is_agy {
+                let fallback = agy_fallback(&event);
+                let mut so = std::io::stdout();
+                let _ = so.write_all(fallback.as_bytes());
+                let _ = so.write_all(b"\n");
+            }
+        }
     }
     ExitCode::SUCCESS
 }
@@ -879,12 +951,74 @@ and every hook would then fail. Install it for good and run install again:
   npm install -g @iron_adamant/mem-harness
   mem-harness install";
 
-fn cmd_install() -> Result<(), String> {
+fn cmd_install(rest: &[String]) -> Result<(), String> {
+    let mut host = "claude".to_string();
+    let mut out_dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--host" => {
+                let Some(val) = rest.get(i + 1) else {
+                    return Err("install: missing value for --host (use claude or agy)".into());
+                };
+                host = val.to_ascii_lowercase();
+                i += 2;
+            }
+            s if s.starts_with("--host=") => {
+                host = s["--host=".len()..].to_ascii_lowercase();
+                i += 1;
+            }
+            "--out" => {
+                let Some(val) = rest.get(i + 1) else {
+                    return Err("install: missing value for --out".into());
+                };
+                out_dir = Some(PathBuf::from(val));
+                i += 2;
+            }
+            s if s.starts_with("--out=") => {
+                out_dir = Some(PathBuf::from(&s["--out=".len()..]));
+                i += 1;
+            }
+            other => {
+                return Err(format!(
+                    "install: unexpected argument {other:?} (use --host claude|agy [--out DIR])"
+                ));
+            }
+        }
+    }
     let exe = std::env::current_exe().map_err(|e| format!("cannot find own path: {e}"))?;
     if in_runner_cache(&exe) {
         eprintln!("{RUNNER_CACHE_WARNING}\n");
     }
     let exe = exe.display().to_string();
+    if host == "agy" {
+        let dir = out_dir.unwrap_or_else(|| std::env::temp_dir().join("mem-harness-agy-plugin"));
+        agy_install::write_plugin(&dir, &exe)?;
+        let shown = dir.display().to_string();
+        let (q_dir, q_exe) = if cfg!(windows) {
+            (ps_quote(&shown), ps_quote(&exe))
+        } else {
+            (sh_quote(&shown), sh_quote(&exe))
+        };
+        println!("# Wrote AGY hooks + rules plugin to {shown}");
+        println!(
+            "# 1. Register the MCP server globally (so AGY launches it in your active workspace):"
+        );
+        println!("agy mcp add mem-harness {q_exe} mcp\n");
+        println!("# 2. Install the hooks + rules plugin into AGY (~/.gemini/config/plugins/mem-harness):");
+        println!("agy plugin validate {q_dir} --strict");
+        println!("agy plugin install {q_dir}\n");
+        println!("# 3. Restart AGY; the mem-harness MCP server, native hooks and rules load automatically.");
+        return Ok(());
+    }
+    if host != "claude" {
+        return Err(format!(
+            "install: unknown --host {host:?}; use claude or agy"
+        ));
+    }
+    if out_dir.is_some() {
+        return Err("install: --out is only used with --host agy".into());
+    }
     let hooks = Value::obj(vec![(
         "hooks",
         Value::obj(

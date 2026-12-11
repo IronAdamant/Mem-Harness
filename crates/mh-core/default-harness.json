@@ -186,7 +186,7 @@
     {
       "name": "vigil",
       "kind": "stdio-mcp",
-      "ready": { "command": ["vigil", "ready", "--json"], "since": "0.1.0" },
+      "ready": { "command": ["vigil", "ready", "--json"], "since": "0.1.0", "timeout_s": 15 },
       "command": "vigil-mcp",
       "args": [],
       "env": {},

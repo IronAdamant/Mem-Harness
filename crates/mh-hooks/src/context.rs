@@ -43,14 +43,15 @@ impl Usage {
     }
 }
 
-/// The usage of one record line, when it is a model reply carrying one.
+/// The usage of one record line, when it is a model reply carrying one
+/// (Claude Code `assistant` or AGY `PLANNER_RESPONSE`).
 pub fn usage_of(line: &str) -> Option<Usage> {
     if !line.contains("\"usage\"") {
-        return None;
+        return crate::agy::parse_agy_usage(line);
     }
     let v = mh_json::parse(line).ok()?;
     if v.get("type").and_then(Value::as_str) != Some("assistant") {
-        return None;
+        return crate::agy::parse_agy_usage(line);
     }
     let m = v.get("message")?;
     let u = m.get("usage")?;

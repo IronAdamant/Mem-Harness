@@ -430,10 +430,14 @@ pub struct BriefConfig {
 pub const DEFAULT_NUDGE_PATHS: &[&str] = &[
     ".claude/*",
     "*/.claude/*",
+    ".agents/*",
+    "*/.agents/*",
     "AGENTS.md",
     "*/AGENTS.md",
     "CLAUDE.md",
     "*/CLAUDE.md",
+    "GEMINI.md",
+    "*/GEMINI.md",
     ".mem-harness/*",
     ".swarmnotes/*",
     ".github/workflows/*",
@@ -1495,7 +1499,17 @@ pub const DEFAULT_SAVE_TOOLS: &[&str] = &[
 ];
 
 /// Default file-editing tools for the stop check.
-pub const DEFAULT_EDIT_TOOLS: &[&str] = &["Edit", "Write", "MultiEdit", "NotebookEdit"];
+pub const DEFAULT_EDIT_TOOLS: &[&str] = &[
+    "Edit",
+    "Write",
+    "MultiEdit",
+    "NotebookEdit",
+    "write_file",
+    "edit_file",
+    "write_to_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+];
 
 /// An integer field: absent gives `default`; present must be a whole
 /// number in `min..=max`, never silently replaced.
