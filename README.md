@@ -100,7 +100,9 @@ Two hooks cover what was not saved:
   writes the good lines of a batch, only the refused ones are looked at;
   none is written twice). A line longer than a note's 200-character
   summary keeps its sentences that fit as the summary and the whole line
-  as the note's body.
+  as the note's body. A line with no kind, or of kind `context`, is saved
+  as a `finding`: from Libellus 1.9 a `context` note is the agent's one
+  current state, and writing one retires the older.
 - **When a turn changes configuration, rules or agent definitions and
   saves nothing**, the agent is asked once to save its decisions, rules or
   results before it stops. Plain code edits stay quiet (`brief.nudge_paths`
@@ -179,13 +181,20 @@ neither wrote down nor put in the summary.
   says so in one line when `HANDOFF.md`, `ROADMAP.md` or `DESIGN.md` (the
   `brief.save_paths` entries that name one file) changed more than a day
   after Libellus's newest state note for it, naming both, so the state is
-  brought up to date before it is trusted.
+  brought up to date before it is trusted. A state note a later note
+  retired (Libellus 1.9, `superseded: true`) is no current state: no line.
+  When the brief is trimmed, Libellus's lines keep their state line under
+  its heading, or show neither.
 - **At a sub-agent's start**: its role card (builder, reviewer, finisher,
   checker, or a short general one), picked by `templates.roles`
   (`{"lane-reviewer": "reviewer"}`) or words in the agent type. Without a
   readiness check from a session start in the last 6 hours, its brief says
   a missing store is made by the first note, rule or claim (and to call
-  `harness_init` only if that call fails).
+  `harness_init` only if that call fails). The builder, reviewer and
+  finisher cards and the review template say the same about long runs, as
+  Vigil 0.2.0 does: start the run in the background, start at most one
+  wait, then end your turn, you will be told when it ends; never a loop of
+  short waits.
 - **Whole lines, under Claude Code's limit.** A line of the brief is
   shown whole, or cut at a sentence end with the call that gives the rest,
   or left out naming that call; never cut inside a word. Claude Code shows
@@ -197,7 +206,11 @@ neither wrote down nor put in the summary.
   for 30 minutes (`brief.quiet_minutes`) is named to the main agent at its
   next tool call, prompt or stop, once, most quiet first, and once more at
   three times the figure. One long tool call looks the same (a 25-minute
-  build), so the line says to check before acting.
+  build), so the line says to check before acting. A sub-agent that ended
+  its turn to wait on its own background work is counted from that stop:
+  while Vigil shows that work running it is not named; once the work has
+  ended (or with no Vigil to ask) and it has made no call since, it is
+  named as one that may never be woken.
 - **After the first edit**: the main agent and sub-agents with the general
   card are told once which tests to run (`chisel_diff_impact`), who breaks
   (`wikifier_get_dependents`, `stele_impact_radius`) and whether a test
@@ -311,7 +324,7 @@ what to call if not (for example `stele_index` on an empty index).
 | `mem-harness brief [--agent NAME]` | Print the brief the hooks inject |
 | `mem-harness ownership` | Which tool owns each feature, and what is hidden where |
 | `mem-harness doctor` | Config, project, every backend binary, each backend's readiness, tools without annotations |
-| `mem-harness read-only-tools [--json]` | The allow-list line of read-only tools, to paste into an agent definition |
+| `mem-harness read-only-tools [--json]` | The allow-list line of read-only tools, to paste into an agent definition, and a reviewer's line that adds Probatio's seeded-fault tools |
 | `mem-harness used-tools [--sessions N] [--top N] [--json]` | This project's tools by calls in its newest N saved sessions (default all kept, 20), and the `listed_tools` setting of the top N (default 12), ready to paste |
 | `mem-harness print-config` | The built-in `harness.json` |
 
@@ -319,8 +332,8 @@ In a session:
 
 | Tool | Answers |
 |---|---|
-| `harness_status` | Per backend: `ready` (true, false, or null when it cannot be asked), `state`, `summary`, `fix`; whether its server is up; `tools` (how many are listed of how many are on, and short-list entries that match nothing); `read_only_tools` and `allow_list`; jobs the harness is waiting on; calls this session; `seal_feed` (seals recorded in the hub, and the last one refused) |
-| `harness_ask` | "Which tool answers this?" in your own words; up to three tools, each with its input schema. A tool the short list leaves out comes with the `harness_call` that runs it |
+| `harness_status` | Per backend: `ready` (true, false, or null when it cannot be asked), `state`, `summary`, `fix`; whether its server is up; `tools` (how many are listed of how many are on, and short-list entries that match nothing); `read_only_tools`, `allow_list`, `reviewer_allow_list` and `seeded_fault_tools`; jobs the harness is waiting on; calls this session; `seal_feed` (seals recorded in the hub, and the last one refused) |
+| `harness_ask` | "Which tool answers this?" in your own words; up to three tools, each with its input schema, and `how` to call it where the route says (a lane's worktree form for seeded faults). A tool the short list leaves out comes with the `harness_call` that runs it |
 | `harness_call` | Only with a short list: runs a tool that is on but not listed, `{tool, arguments}`, with the same reply and errors as the tool itself |
 | `harness_template` | Role cards (`builder`, `reviewer`, `finisher`, `checker`), a builder's `handback`, a narrowed `review` brief, the `lead`'s loop, with this session's tool names |
 | `harness_lint_brief` | How much a brief makes an agent read: the files it names, about how many tokens (bytes / 4), the largest |
@@ -332,13 +345,30 @@ index. Each backend's `ready` command (`<cli> ready --json`) is run in the
 project with the server's environment, all at once, each within its
 `timeout_s`. A tool older than the version in its `ready` setting is asked
 `--version` first and never sent `ready`; it shows as
-`unknown: upgrade <tool> to <version> or later`, never as ready.
+`unknown: upgrade <tool> to <version> or later`, never as ready. A map
+behind HEAD is `ready` in Chisel 0.27, Wikifier 5.8 and stele-context 2.7,
+since their next read brings it up to date and says so in its answer
+(`map_refreshed`, `map_age`, `index_refreshed`); the brief shows how far
+behind in the tool's words ("chisel: ready, 2 commits behind, the next read
+call brings it up to date") and never asks for an update. An older tool's
+`stale` is shown with its fix, as before.
 
 **A reviewer's allow-list.** An agent definition's `tools:` line admits only
 what it names, and the whole-server wildcard (`mcp__mem-harness__*`) is
 refused by the permission system. `allow_list` (and `mem-harness
 read-only-tools`) is the line to paste instead: `Read, Glob, Grep` and every
-tool marked `readOnlyHint: true`, by full name.
+tool marked `readOnlyHint: true`, by full name. A lane reviewer that seeds
+faults also needs Probatio, whose tools are not read-only:
+`reviewer_allow_list` (the second line of `read-only-tools`) is that line
+plus the seeded-fault tools, and `seeded_fault_tools` says what each
+writes: `probatio_mutate_diff` its out folder in the worktree
+(`.probatio/diff/`) and mutant trees in Probatio's cache (with
+`worktree_root` and `targetDir`; without them its baseline runs in the
+package and writes its `target/`), `probatio_mutate_patch` mutant trees in
+the cache and, with `faults`, the worktree's `.probatio/faults/`,
+`probatio_cancel_job` nothing. The reviewer card and the review template
+give the lane call: `probatio_mutate_diff {worktree_root, since:
+"<base>...HEAD", targetDir}` with `estimate: true` first.
 
 **Jobs that end on their own.** A long call that answers early with a
 `job_id` is waited on by the harness (through that backend's `job_status`).

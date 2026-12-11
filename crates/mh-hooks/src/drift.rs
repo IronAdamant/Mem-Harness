@@ -36,6 +36,16 @@ pub struct StateNote {
     pub seq: u64,
 }
 
+/// A note's frontmatter fields read here.
+struct Head {
+    kind: String,
+    created: String,
+    seq: u64,
+    /// Libellus 1.9 retired it (`superseded: true`): a later note replaced
+    /// it, so it is no longer anyone's current state.
+    superseded: bool,
+}
+
 fn mtime(p: &Path) -> Option<u64> {
     let m = std::fs::metadata(p).ok()?;
     m.is_file()
@@ -59,9 +69,9 @@ pub fn record_files(cfg: &Config, project: &Path) -> Vec<(String, u64)> {
     out
 }
 
-/// `kind`, `created` and `seq` (0 when absent) from a note's frontmatter
-/// (the first lines between `---` markers).
-fn head(path: &Path) -> Option<(String, String, u64)> {
+/// `kind`, `created`, `seq` (0 when absent) and `superseded` from a note's
+/// frontmatter (the first lines between `---` markers).
+fn head(path: &Path) -> Option<Head> {
     use std::io::Read;
     let mut buf = vec![0; HEAD_BYTES];
     let mut f = std::fs::File::open(path).ok()?;
@@ -71,7 +81,7 @@ fn head(path: &Path) -> Option<(String, String, u64)> {
     if lines.next()?.trim() != "---" {
         return None;
     }
-    let (mut kind, mut created, mut seq) = (None, None, 0);
+    let (mut kind, mut created, mut seq, mut superseded) = (None, None, 0, false);
     for l in lines {
         if l.trim() == "---" {
             break;
@@ -82,9 +92,16 @@ fn head(path: &Path) -> Option<(String, String, u64)> {
             created = Some(v.trim().to_string());
         } else if let Some(v) = l.strip_prefix("seq:") {
             seq = v.trim().parse().unwrap_or(0);
+        } else if let Some(v) = l.strip_prefix("superseded:") {
+            superseded = v.trim() == "true";
         }
     }
-    Some((kind?, created?, seq))
+    Some(Head {
+        kind: kind?,
+        created: created?,
+        seq,
+        superseded,
+    })
 }
 
 /// Every `.md` file under `dir` (notes may sit in sub-folders), with its
@@ -112,29 +129,33 @@ fn note_files(dir: &Path, out: &mut Vec<(PathBuf, u64)>) {
 }
 
 /// The newest state note (`kind: context`, by `created`, then `seq`, as
-/// Libellus orders them) of `agent` in the Libellus store `store`.
+/// Libellus orders them) of `agent` in the Libellus store `store`. None
+/// when that note was retired (`superseded: true`, Libellus 1.9): a later
+/// note replaced it, so the agent has no current state, and an older state
+/// note is never shown in its place (as Libellus's own brief does).
 pub fn newest_state(store: &Path, agent: &str) -> Option<StateNote> {
     let notes = store.join("agents").join(agent).join("notes");
     let mut files = Vec::new();
     note_files(&notes, &mut files);
     files.sort_by_key(|f| std::cmp::Reverse(f.1));
-    let mut best: Option<StateNote> = None;
+    let mut best: Option<(StateNote, bool)> = None;
     for (path, modified) in files {
         // A file older than the best note's `created` cannot hold a newer
         // note (allow a few seconds for clocks that disagree).
-        if best.as_ref().is_some_and(|b| modified + 5 < b.created) {
+        if best.as_ref().is_some_and(|b| modified + 5 < b.0.created) {
             break;
         }
-        let Some((kind, created, seq)) = head(&path) else {
+        let Some(h) = head(&path) else {
             continue;
         };
-        let Some(created) = mh_core::inbox::parse_utc(&created) else {
+        let Some(created) = mh_core::inbox::parse_utc(&h.created) else {
             continue;
         };
-        if kind != "context"
+        let seq = h.seq;
+        if h.kind != "context"
             || best
                 .as_ref()
-                .is_some_and(|b| (b.created, b.seq) >= (created, seq))
+                .is_some_and(|b| (b.0.created, b.0.seq) >= (created, seq))
         {
             continue;
         }
@@ -144,9 +165,9 @@ pub fn newest_state(store: &Path, agent: &str) -> Option<StateNote> {
             .with_extension("")
             .to_string_lossy()
             .replace('\\', "/");
-        best = Some(StateNote { id, created, seq });
+        best = Some((StateNote { id, created, seq }, h.superseded));
     }
-    best
+    best.filter(|b| !b.1).map(|b| b.0)
 }
 
 /// `3d`, `5h`, `40m`.
@@ -285,6 +306,45 @@ mod tests {
         // Within a day: nothing.
         set_mtime(&dir.join("HANDOFF.md"), t0 + 2 * day + 3600);
         assert_eq!(line(&cfg, &dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Libellus 1.9: a note that retires the newest state (`supersedes`)
+    /// leaves the agent with no current state; the older state it had
+    /// retired before is never shown in its place, and no drift line is
+    /// written against a state nobody holds. The frontmatter is the one the
+    /// Libellus 1.9.0 build writes.
+    #[test]
+    fn a_retired_newest_state_is_no_current_state() {
+        let dir = std::env::temp_dir().join(format!("mh-drift-retired-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let notes = dir.join(".libellus/agents/main/notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        let t0 = 1_800_000_000;
+        let retired = |id: &str, created: u64, seq: u64, by: &str| {
+            let p = notes.join(format!("{id}.md"));
+            let when = mh_core::inbox::utc(UNIX_EPOCH + Duration::from_secs(created));
+            std::fs::write(
+                &p,
+                format!("---\nkind: context\nstatus: resolved\nsummary: s\nagent: main\ncreated: {when}\nseq: {seq}\nsuperseded: true\nstamp: sha256-c1:ab\n---\n\nOutcome: SUPERSEDED: by {by}\n"),
+            )
+            .unwrap();
+            set_mtime(&p, created + 60);
+        };
+        retired("state-one", t0, 1, "state-two");
+        retired("state-two", t0 + 10, 2, "f1");
+        note(&notes, "f1", "finding", t0 + 20);
+        assert_eq!(newest_state(&dir.join(".libellus"), "main"), None);
+        let cfg = Config::builtin();
+        std::fs::write(dir.join("HANDOFF.md"), "x").unwrap();
+        set_mtime(&dir.join("HANDOFF.md"), t0 + 5 * 86_400);
+        assert_eq!(line(&cfg, &dir), None);
+        // A fresh state after them is current again.
+        note(&notes, "state-three", "context", t0 + 30);
+        assert_eq!(
+            newest_state(&dir.join(".libellus"), "main").unwrap().id,
+            "state-three"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

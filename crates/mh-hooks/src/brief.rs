@@ -21,6 +21,10 @@ pub struct Section {
     /// The tool named in the `(trimmed; ...)` marker.
     pub tool: String,
     pub lines: Vec<String>,
+    /// Leading lines shown together or not at all (at least the first):
+    /// for Libellus's brief, through its state line, so a trim never shows
+    /// the "Current state" heading without the state under it.
+    pub head: usize,
 }
 
 impl Section {
@@ -29,7 +33,14 @@ impl Section {
             weight,
             tool: tool.to_string(),
             lines,
+            head: 1,
         }
+    }
+
+    /// The same section, its first `head` lines kept together.
+    pub fn with_head(mut self, head: usize) -> Section {
+        self.head = head.max(1);
+        self
     }
 
     fn chars(&self) -> usize {
@@ -43,10 +54,15 @@ impl Section {
 }
 
 impl Section {
-    /// The least room that still shows the section: its first line and the
+    /// The least room that still shows the section: its head lines and the
     /// trim marker (what [`trim`] needs to keep both).
     fn floor(&self) -> usize {
-        let first = self.lines.first().map_or(0, |l| l.chars().count() + 1);
+        let first: usize = self
+            .lines
+            .iter()
+            .take(self.head)
+            .map(|l| l.chars().count() + 1)
+            .sum();
         first + marker(&self.tool).chars().count() + 3
     }
 }
@@ -56,7 +72,9 @@ fn marker(tool: &str) -> String {
 }
 
 /// Cut a section at a line boundary to fit `alloc` chars, ending in a
-/// marker. `None` when not even the marker fits.
+/// marker. Its head lines stay together: when they do not all fit, only
+/// the first line is kept before the marker. `None` when not even the
+/// marker fits.
 fn trim(sec: &Section, alloc: usize) -> Option<Vec<String>> {
     if sec.chars() <= alloc {
         return Some(sec.lines.clone());
@@ -74,8 +92,25 @@ fn trim(sec: &Section, alloc: usize) -> Option<Vec<String>> {
         used += c;
         kept.push(l.clone());
     }
+    if kept.len() < sec.head.min(sec.lines.len()) {
+        kept.truncate(1);
+    }
     kept.push(m);
     Some(kept)
+}
+
+/// The head of a Libellus brief: its lines through the first item under
+/// `## Current state` (the state line, or Libellus 1.9's `- none current`
+/// and `- none shown` lines), which a trim never separates from the
+/// heading. 1 when there is no such section (an error line).
+pub fn libellus_head(lines: &[String]) -> usize {
+    let Some(h) = lines.iter().position(|l| l.trim() == "## Current state") else {
+        return 1;
+    };
+    lines[h + 1..]
+        .iter()
+        .position(|l| l.starts_with("- "))
+        .map_or(1, |i| h + 2 + i)
 }
 
 /// Split `avail` among sections: first each gets its `floors` entry (room
@@ -624,7 +659,11 @@ pub fn compose_brief_extras(
                 let lines = h
                     .join()
                     .unwrap_or_else(|_| Some(vec![format!("- {}: section panicked", spec.name)]))?;
-                Some(Section::new(spec.weight, &spec.tool, lines))
+                let head = match spec.parse.as_str() {
+                    "libellus" => libellus_head(&lines),
+                    _ => 1,
+                };
+                Some(Section::new(spec.weight, &spec.tool, lines).with_head(head))
             })
             .collect();
         ready = check.and_then(|h| h.join().ok());
@@ -740,6 +779,54 @@ mod tests {
         assert!(out.contains("- relatum_ls line 1"));
         assert!(!out.contains("call issues"));
         assert!(out.contains("call libellus_brief"));
+    }
+
+    /// Libellus 1.9's brief (state line as its 1.9.0 build writes it, then
+    /// project lines and old questions): at any budget the brief shows the
+    /// state line whole under its heading or shows neither, and once the
+    /// floors fit it shows the state line first.
+    #[test]
+    fn the_state_line_is_never_cut_from_its_heading() {
+        let state = "- none current: the last state note, state-two, was retired by a later note (2h old). Read it with libellus_get --id state-two; write a fresh state with libellus_note --kind context.";
+        let mut lines: Vec<String> = [
+            "# Libellus brief for main",
+            "",
+            "## Current state",
+            state,
+            "",
+            "## Board",
+            "- project order-1211: the order of 2026-12-11, 4 open (2h)",
+            "- project order-1204: the order of 2026-12-04, 11 open (7d, possibly stale: no change for 3d or more, not shown as work)",
+            "",
+            "## Open questions (2 fresh, 40 over 3d)",
+        ]
+        .iter()
+        .map(|l| l.to_string())
+        .collect();
+        lines.extend((0..60).map(|i| {
+            format!("- q{i}: an open question with enough words to take room (5d) [lane l{i}]")
+        }));
+        assert_eq!(libellus_head(&lines), 4);
+        let lib = Section::new(50, "libellus_brief", lines).with_head(4);
+        let mut secs = vec![lib];
+        secs.extend(all([0, 100, 100, 100]).into_iter().skip(1));
+        let mut shown = 0;
+        for budget in (300..4000).step_by(7) {
+            let out = assemble("main", &secs, budget);
+            assert!(out.chars().count() <= budget.max(200), "{budget}");
+            if out.contains("## Current state") {
+                assert!(
+                    out.contains(&format!("## Current state\n{state}\n")),
+                    "budget {budget}: the heading without its state line:\n{out}"
+                );
+                shown += 1;
+            }
+        }
+        assert!(shown > 400, "{shown}");
+        // Floors fit: the state line is there.
+        assert!(assemble("main", &secs, 1500).contains(state));
+        // No Current state section: the head is the first line.
+        assert_eq!(libellus_head(&["- libellus: failed".to_string()]), 1);
     }
 
     #[test]

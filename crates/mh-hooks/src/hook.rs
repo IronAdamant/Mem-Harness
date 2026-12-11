@@ -223,12 +223,15 @@ fn note_path(v: &Value, deps: &Deps) -> Option<PathBuf> {
 
 /// What the main agent hears unasked: jobs that ended, then sub-agents of
 /// its session that have gone quiet (checked at most every few minutes).
-fn main_news(cfg: &Config, v: &Value, deps: &Deps) -> Option<String> {
+fn main_news(cfg: &Config, project: &Path, v: &Value, deps: &Deps) -> Option<String> {
+    let session = session_of(v);
+    let runs = |ids: &[String]| crate::background::vigil_runs(cfg, project, session, ids, deps.run);
     let quiet = crate::quiet::check(
         &deps.state,
-        session_of(v),
+        session,
         cfg.brief.quiet_minutes,
         deps.now,
+        &runs,
     );
     let parts: Vec<String> = jobs_text(deps).into_iter().chain(quiet).collect();
     (!parts.is_empty()).then(|| parts.join("\n\n"))
@@ -252,12 +255,12 @@ fn lead_news(v: &Value, deps: &Deps) -> Option<String> {
 /// going once to hear them (the owner's rule: news reaches the agent
 /// unasked), added to the save nudge when there is one. Each piece of news
 /// is taken or marked told as it is said, so it blocks one stop only.
-fn with_news(cfg: &Config, out: String, stdin: &str, deps: &Deps) -> String {
+fn with_news(cfg: &Config, project: &Path, out: String, stdin: &str, deps: &Deps) -> String {
     let v = mh_json::parse(stdin.trim()).unwrap_or(Value::Null);
     if v.get("stop_hook_active").and_then(Value::as_bool) == Some(true) {
         return out;
     }
-    let Some(jobs) = main_news(cfg, &v, deps) else {
+    let Some(jobs) = main_news(cfg, project, &v, deps) else {
         return out;
     };
     let mut o = mh_json::parse(&out).unwrap_or_else(|_| Value::obj(vec![]));
@@ -284,7 +287,7 @@ fn post_tool(cfg: &Config, project: &Path, stdin: &str, deps: &Deps) -> String {
     let agent = field("agent_id");
     let mut parts = Vec::new();
     if agent.is_empty() {
-        parts.extend(main_news(cfg, &v, deps));
+        parts.extend(main_news(cfg, project, &v, deps));
         parts.extend(lead_news(&v, deps));
     } else if cfg.brief.quiet_minutes > 0 {
         let (session, kind) = (field("session_id"), field("agent_type"));
@@ -431,7 +434,7 @@ fn hook_reply(
             record_baseline(cfg, project, stdin, false);
             let v = mh_json::parse(stdin.trim()).unwrap_or(Value::Null);
             let note = note_path(&v, deps).and_then(|p| crate::memory::take_note(&p));
-            let parts: Vec<String> = main_news(cfg, &v, deps)
+            let parts: Vec<String> = main_news(cfg, project, &v, deps)
                 .into_iter()
                 .chain(lead_news(&v, deps))
                 .chain(note)
@@ -519,7 +522,7 @@ fn hook_reply(
                 note.as_deref(),
                 None,
             )?;
-            Ok(with_news(cfg, out, stdin, deps))
+            Ok(with_news(cfg, project, out, stdin, deps))
         }
         "subagent-stop" => {
             let v = mh_json::parse(stdin.trim()).unwrap_or(Value::Null);
@@ -533,8 +536,18 @@ fn hook_reply(
             // for the stop after that work reports.
             let report =
                 match crate::handback::at_stop(cfg, project, &deps.state, &v, deps.now, deps.run) {
-                    crate::handback::AtStop::Interim(_) => {
-                        crate::quiet::waiting(&deps.state, session_of(&v), id);
+                    crate::handback::AtStop::Interim(tasks) => {
+                        if cfg.brief.quiet_minutes > 0 {
+                            let kind = v.get("agent_type").and_then(Value::as_str).unwrap_or("");
+                            crate::quiet::waiting(
+                                &deps.state,
+                                session_of(&v),
+                                id,
+                                kind,
+                                &tasks,
+                                deps.now,
+                            );
+                        }
                         feed_spend(cfg, project, stdin, true, deps);
                         return Ok("{}".to_string());
                     }

@@ -1997,6 +1997,8 @@ impl Shared {
             ("backends", Value::Array(backends)),
             ("read_only_tools", read_only.to_value()),
             ("allow_list", Value::str(read_only.allow_line())),
+            ("reviewer_allow_list", Value::str(read_only.reviewer_line())),
+            ("seeded_fault_tools", read_only.seeded_value()),
             (
                 "jobs",
                 Value::obj(vec![

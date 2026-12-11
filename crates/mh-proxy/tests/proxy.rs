@@ -43,6 +43,11 @@ struct Fake {
     job_end: Mutex<Option<String>>,
     /// Fixed answers: (tool, text, isError).
     canned: Mutex<Vec<(String, String, bool)>>,
+    /// Fixed whole results: (tool, result JSON).
+    raw: Mutex<Vec<(String, String)>>,
+    /// When set, an ended `job_status` answers with this result JSON
+    /// (`{id}` and `{end}` filled in) instead of one JSON text block.
+    job_raw: Mutex<Option<String>>,
 }
 
 fn tool(name: &str) -> Value {
@@ -143,6 +148,16 @@ impl Backend for Fake {
             .iter()
             .find(|(t, _, _)| t == tool)
             .cloned();
+        let raw = self
+            .raw
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(t, _)| t == tool)
+            .map(|(_, r)| r.clone());
+        if let Some(r) = raw {
+            return Ok(parse(&r).unwrap());
+        }
         if let Some((_, t, err)) = canned {
             return Ok(Value::obj(vec![
                 (
@@ -198,6 +213,10 @@ impl Backend for Fake {
                 let peek = arguments.get("waitSeconds").and_then(Value::as_i64) == Some(0);
                 loop {
                     if let Some(end) = self.job_end.lock().unwrap().clone() {
+                        if let Some(r) = self.job_raw.lock().unwrap().clone() {
+                            let r = r.replace("{id}", &id).replace("{end}", &end);
+                            return Ok(parse(&r).unwrap());
+                        }
                         return text(format!(
                             r#"{{"job_id":"{id}","status":"{end}","summary":"5 survivors"}}"#
                         ));
@@ -1912,6 +1931,106 @@ fn a_job_answered_early_reaches_the_inbox_when_it_ends() {
     assert_eq!(rec.status_tool, "alpha_job_status");
     assert_eq!(rec.summary, "5 survivors");
     h.finish();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Probatio 0.12's finished answer: the table first, then the envelope
+/// JSON without it, as two text blocks; `structuredContent` keeps the
+/// table (from a real `probatio mcp` reply of the 0.12.0 build).
+const TABLE_REPLY: &str = r#"{"content":[{"type":"text","text":"| file:line | change | outcome |\n|---|---|---|\n| src/lib.rs:1 | fn body -> `{ Default::default() }` | survived |\nTotals: 1 mutant: 1 survived."},{"type":"text","text":"{\"schemaVersion\":2,\"ok\":true,\"command\":\"mutate.diff\",\"summary\":\"1 changed line: 1 survived\",\"job_id\":\"{id}\",\"status\":\"{end}\"}"}]}"#;
+
+/// A reply of two content blocks (Probatio 0.12: table first, JSON
+/// second) reaches the agent unchanged, directly and through
+/// harness_call; the job watch reads the status and summary from the JSON
+/// block, never from the table, with or without `structuredContent`.
+#[test]
+fn a_table_first_reply_passes_through_and_its_job_is_read_from_the_json_block() {
+    let dir = scratch("job-table");
+    let a = job_backend();
+    let done = TABLE_REPLY
+        .replace("{id}", "j0")
+        .replace("{end}", "completed");
+    a.raw.lock().unwrap().push(("echo".into(), done.clone()));
+    // A short list that leaves alpha_echo out: harness_call reaches it.
+    let h = start_opts(
+        short(r#"["alpha_start_long", "alpha_job_status"]"#),
+        vec![],
+        vec![a.clone()],
+        data_opts(&dir),
+    );
+    h.init();
+    h.tool_names(1);
+    for (id, name, args) in [
+        (2, "alpha_echo", "{}".to_string()),
+        (
+            3,
+            "harness_call",
+            r#"{"tool":"alpha_echo","arguments":{}}"#.to_string(),
+        ),
+    ] {
+        let v = call(&h, id, name, &args);
+        let result = v.get("result").unwrap();
+        assert_eq!(result.to_json(), parse(&done).unwrap().to_json(), "{name}");
+    }
+    // A finished answer naming its job is not watched.
+    assert_eq!(jobs_waiting(&h, 4), 0);
+    // A job answered early whose end comes back table first.
+    *a.job_raw.lock().unwrap() = Some(TABLE_REPLY.to_string());
+    call(&h, 5, "alpha_start_long", "{}");
+    wait_for("the watcher's job_status", || {
+        a.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(t, _, _)| t == "job_status")
+    });
+    *a.job_end.lock().unwrap() = Some("completed".into());
+    wait_for("the inbox record", || !inbox_of(&dir).is_empty());
+    let rec = &inbox_of(&dir)[0];
+    assert_eq!(
+        (rec.job_id.as_str(), rec.status.as_str()),
+        ("j1", "completed")
+    );
+    assert_eq!(rec.summary, "1 changed line: 1 survived");
+    assert!(!rec.failed);
+    h.finish();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// stele-context 2.7: a lookup whose index refresh takes longer than its
+/// wait answers isError `building` with a job (origin "refresh"), as its
+/// first index always did; a read tool's answer can carry `index_refreshed`,
+/// Chisel's `map_refreshed` or `map_age` (a list reply wrapped as
+/// `{"items": [...]}`), and Wikifier's `map_refreshed` can come on an error
+/// reply. Each reaches the agent unchanged and none starts a job watch:
+/// the building answer tells the agent to call job_status itself.
+#[test]
+fn refresh_notes_and_a_building_answer_pass_through_unwatched() {
+    let dir = scratch("refresh-notes");
+    let a = job_backend();
+    let replies = [
+        r#"{"content":[{"type":"text","text":"{\"error\":\"The index is being built (job j9: refreshing 40 files), so stele_find_references cannot answer yet\",\"status\":\"building\",\"job_id\":\"j9\",\"next\":\"stele_job_status job_id=\\\"j9\\\" waits until it ends\",\"index_behind\":{\"warning\":\"behind\"},\"refreshed_so_far\":3}"}],"isError":true}"#,
+        r#"{"content":[{"type":"text","text":"{\"items\":[],\"map_refreshed\":\"the map was analysed at 25311c8a66, HEAD a38708367b, 2 commits behind; brought up to date in 146 ms\"}"}]}"#,
+        r#"{"content":[{"type":"text","text":"{\"items\":[],\"map_age\":\"analysed at 25311c8a66, HEAD a38708367b, 2 commits behind; update job u1 is catching up\",\"auto_update_job_id\":\"u1\"}"}]}"#,
+        r#"{"content":[{"type":"text","text":"{\"success\":false,\"error\":\"no such file\",\"map_refreshed\":\"1 file (1 edited) changed on disk since the map was made; refreshed it in 9 ms (1 files parsed).\"}"}],"isError":true}"#,
+        r#"{"content":[{"type":"text","text":"{\"references\":[],\"index_refreshed\":\"The index was behind HEAD (built at 11111111, HEAD is 22222222); refreshed it in 40 ms (2 files indexed, 1 removed).\"}"}]}"#,
+    ];
+    for (i, r) in replies.iter().enumerate() {
+        a.raw.lock().unwrap().retain(|_| false);
+        a.raw.lock().unwrap().push(("echo".into(), r.to_string()));
+        let h = start_opts(cfg(), vec![], vec![a.clone()], data_opts(&dir));
+        h.init();
+        h.tool_names(1);
+        let v = call(&h, 2, "alpha_echo", "{}");
+        assert_eq!(
+            v.get("result").unwrap().to_json(),
+            parse(r).unwrap().to_json(),
+            "reply {i}"
+        );
+        assert_eq!(jobs_waiting(&h, 3), 0, "reply {i}");
+        h.finish();
+    }
+    assert!(inbox_of(&dir).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

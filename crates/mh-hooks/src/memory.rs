@@ -33,6 +33,12 @@ const FROM_COMPACT: &str = "from-compact";
 
 /// Libellus note kinds, in the order the summary is asked to use them.
 const KINDS: &[&str] = &["decision", "dead-end", "question", "finding", "context"];
+/// Libellus's state kind: one slot per agent from Libellus 1.9, so a write
+/// of it retires the agent's current state. PostCompact never writes it.
+const STATE_KIND: &str = "context";
+/// The kind of an unsaved line with no kind of its own (or of kind
+/// [`STATE_KIND`]).
+const UNKINDED: &str = "finding";
 const MAX_ITEMS: usize = 20;
 const MAX_SUMMARY: usize = 200;
 /// How much of the end of a transcript is read to find the current turn.
@@ -157,7 +163,11 @@ enum Open {
 /// in ``` fences are skipped. Inside the section, a line that starts with
 /// a known kind and a colon (bulleted, numbered or bare) is always an
 /// item, even when it ends in a colon; other bulleted or numbered lines are
-/// items of kind `context`. A section opened by a heading ends at a heading
+/// items of kind `finding`. No item is ever of kind `context`: in Libellus
+/// 1.9 a `context` note is the agent's one current state and writing it
+/// retires the older one, and a line the compact summary left unsaved is
+/// not a state (a `context:` line is sent as a `finding` too). A section
+/// opened by a heading ends at a heading
 /// of the same or a higher level or at a numbered label; one opened by a
 /// numbered label ends at any heading or numbered label (a bold line inside
 /// either is a sub-heading); one opened by a bold label ends at any label.
@@ -210,8 +220,9 @@ pub fn unrecorded_items(summary: &str) -> Vec<(String, String)> {
             continue;
         }
         let (kind, text) = match known {
+            Some((k, text)) if k == STATE_KIND => (UNKINDED.to_string(), text),
             Some((k, text)) => (k, text),
-            None if marked.is_some() => ("context".to_string(), item.as_str()),
+            None if marked.is_some() => (UNKINDED.to_string(), item.as_str()),
             None => continue,
         };
         if text.is_empty() || text.trim_end_matches('.').eq_ignore_ascii_case("none") {
@@ -1410,6 +1421,24 @@ mod tests {
         assert!(t.len() < 10_000);
     }
 
+    /// Libellus 1.9: a `context` note is the agent's one current state and
+    /// writing one retires the older. An unsaved line from a compact
+    /// summary is not a state, with or without a `context:` kind, so none
+    /// is sent as `context`.
+    #[test]
+    fn compact_lines_never_take_the_state_slot() {
+        let s = "## Not yet recorded\n- a line with no kind\n1. a numbered one\n\
+- context: the build is half done\n- Context: two\n- decision: d\n";
+        let items = unrecorded_items(s);
+        assert_eq!(items.len(), 5, "{items:?}");
+        assert!(items.iter().all(|(k, _)| k != "context"), "{items:?}");
+        assert_eq!(
+            items[2],
+            ("finding".to_string(), "the build is half done".to_string())
+        );
+        assert_eq!(items[4].0, "decision");
+    }
+
     #[test]
     fn unrecorded_lines_are_read_from_their_section_only() {
         let s = "# Summary\n- decision: not this one\n\n## Not yet recorded\n\
@@ -1422,8 +1451,8 @@ mod tests {
                 ("decision".into(), "keep the cache in src/a.rs".into()),
                 ("dead-end".into(), "retrying the lock".into()),
                 ("question".into(), "why?".into()),
-                ("context".into(), "a line with no kind".into()),
-                ("context".into(), "rule: odd kind: kept whole".into()),
+                ("finding".into(), "a line with no kind".into()),
+                ("finding".into(), "rule: odd kind: kept whole".into()),
             ]
         );
         assert!(unrecorded_items("## Not yet recorded\n- none\n").is_empty());

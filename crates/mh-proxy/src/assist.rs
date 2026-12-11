@@ -53,10 +53,15 @@ fn score(query: &[String], query_text: &str, phrase: &str) -> usize {
 /// One tool of an answer: its name, the question it answers, its
 /// description and schema; for a tool the short list leaves out
 /// (`listed` false), the `harness_call` that runs it.
-fn answer(name: &str, answers: &str, def: &Value, listed: bool) -> Value {
+fn answer(name: &str, answers: &str, how: &str, def: &Value, listed: bool) -> Value {
     let mut v = Value::obj(vec![
         ("tool", Value::str(name)),
         ("answers", Value::str(answers)),
+    ]);
+    if !how.is_empty() {
+        v.set("how", Value::str(how));
+    }
+    for (k, x) in [
         (
             "description",
             def.get("description").cloned().unwrap_or(Value::Null),
@@ -65,7 +70,9 @@ fn answer(name: &str, answers: &str, def: &Value, listed: bool) -> Value {
             "inputSchema",
             def.get("inputSchema").cloned().unwrap_or(Value::Null),
         ),
-    ]);
+    ] {
+        v.set(k, x);
+    }
     if !listed {
         v.set(
             "not_listed",
@@ -100,7 +107,7 @@ pub fn ask(
             continue;
         };
         if seen.insert(token.to_string()) {
-            out.push(answer(token, "named in the question", def, false));
+            out.push(answer(token, "named in the question", "", def, false));
         }
     }
     let q = words(question);
@@ -135,7 +142,8 @@ pub fn ask(
             if !seen.insert(name.clone()) {
                 continue;
             }
-            out.push(answer(name, &r.question, def, listed(name)));
+            let how = if *name == r.tool { r.how.as_str() } else { "" };
+            out.push(answer(name, &r.question, how, def, listed(name)));
         }
     }
     if out.is_empty() {
@@ -454,6 +462,46 @@ mod tests {
             "{}",
             v.to_json()
         );
+    }
+
+    /// A lane reviewer's question is answered with the worktree form of
+    /// the seeded-fault calls (Probatio 0.12's worktree_root and
+    /// targetDir), not the bare tool that would read the main checkout.
+    #[test]
+    fn a_lane_question_gets_the_worktree_form() {
+        let cfg = Config::builtin();
+        let tools = defs(&cfg);
+        for q in [
+            "which changed lines does no test hold in this lane",
+            "review a lane: are the changed lines actually tested",
+        ] {
+            let v = ask(&cfg, &tools, &all, q);
+            assert_eq!(first_tool(&v), "probatio_mutate_diff", "{q}");
+            let t = &v.get("tools").unwrap().as_array().unwrap()[0];
+            let how = t.get("how").and_then(Value::as_str).unwrap_or("");
+            assert!(
+                how.contains("worktree_root: <worktree>")
+                    && how.contains("since: \"<base>...HEAD\"")
+                    && how.contains("targetDir")
+                    && how.contains("estimate: true"),
+                "{q}: {how}"
+            );
+        }
+        let v = ask(
+            &cfg,
+            &tools,
+            &all,
+            "seed these faults and say which survive",
+        );
+        assert_eq!(first_tool(&v), "probatio_mutate_patch");
+        let t = &v.get("tools").unwrap().as_array().unwrap()[0];
+        assert!(t
+            .get("how")
+            .and_then(Value::as_str)
+            .is_some_and(|h| h.contains("faults: [{file, line, replacement}]")));
+        // A route with no `how` adds none, and `also` tools carry none.
+        let v = ask(&cfg, &tools, &all, "who breaks if I change this file");
+        assert!(!v.to_json().contains("\"how\""), "{}", v.to_json());
     }
 
     // A question in the server's first moment, before a backend's tools
