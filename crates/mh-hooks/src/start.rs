@@ -49,14 +49,21 @@ pub fn save_ready(harness: &Path, list: &[Readiness]) {
 
 /// The saved readiness check, when it is younger than `max_age`.
 pub fn load_ready(harness: &Path, max_age: Duration) -> Option<Vec<Readiness>> {
+    load_ready_aged(harness, max_age).map(|(list, _)| list)
+}
+
+/// [`load_ready`] and how old the check is, in seconds.
+pub fn load_ready_aged(harness: &Path, max_age: Duration) -> Option<(Vec<Readiness>, u64)> {
     let text = std::fs::read_to_string(ready_file(harness)).ok()?;
     let v = mh_json::parse(text.trim()).ok()?;
     let at = v.get("at").and_then(Value::as_i64)? as u64;
-    if now_secs().saturating_sub(at) > max_age.as_secs() {
+    let age = now_secs().saturating_sub(at);
+    if age > max_age.as_secs() {
         return None;
     }
     let s = |x: &Value, k: &str| x.get(k).and_then(Value::as_str).map(str::to_string);
-    v.get("backends")?
+    let list = v
+        .get("backends")?
         .as_array()?
         .iter()
         .map(|x| {
@@ -70,7 +77,20 @@ pub fn load_ready(harness: &Path, max_age: Duration) -> Option<Vec<Readiness>> {
                 version: s(x, "version"),
             })
         })
-        .collect()
+        .collect::<Option<Vec<_>>>()?;
+    Some((list, age))
+}
+
+/// `age` seconds as the brief says it: "under a minute", "12 min",
+/// "3 h 5 min".
+fn age_words(age: u64) -> String {
+    let m = age / 60;
+    match (m / 60, m % 60) {
+        (0, 0) => "under a minute".to_string(),
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) => format!("{h} h {m} min"),
+    }
 }
 
 /// Longest readiness summary or fix the brief shows; a longer one is cut
@@ -141,6 +161,25 @@ pub fn catching_up(summary: &str) -> Option<String> {
 /// version to upgrade to). An older tool's `stale` state is shown with its
 /// fix, as it gives them: its next read does not catch up.
 pub fn ready_lines(cfg: &Config, list: &[Readiness]) -> Vec<String> {
+    lines_of(cfg, list, None)
+}
+
+/// [`ready_lines`] for a check saved `age` seconds ago (a sub-agent's
+/// brief, `harness_brief`, `mem-harness brief`). Field report 2026-12-11
+/// (F3): those briefs said "chisel: ready, 2 commits behind" and "stele:
+/// ready, HEAD is now e70b47a8" from the session start's check while a
+/// commit had moved both. A count or a hash from a saved check is stale
+/// as current, so these lines state neither: a map behind HEAD is in the
+/// plain `ready:` list, an older tool's `stale` line keeps its fix but not
+/// its summary, and one line says how old the check is, that the next read
+/// call brings a map behind HEAD up to date, and that `harness_status`
+/// asks now. The exact figures stay on the live paths (`harness_status`,
+/// `doctor`, the session start that has just asked).
+pub fn cached_ready_lines(cfg: &Config, list: &[Readiness], age: u64) -> Vec<String> {
+    lines_of(cfg, list, Some(age))
+}
+
+fn lines_of(cfg: &Config, list: &[Readiness], cached: Option<u64>) -> Vec<String> {
     let mut ready = Vec::new();
     let mut first_write = Vec::new();
     let mut old = Vec::new();
@@ -151,6 +190,18 @@ pub fn ready_lines(cfg: &Config, list: &[Readiness]) -> Vec<String> {
             .then(|| catching_up(&whole.summary))
             .flatten();
         match r.ready {
+            Some(true) if behind.is_some() && cached.is_some() => ready.push(r.backend.clone()),
+            // An older tool's `stale`: its summary names commits.
+            Some(true) if cached.is_some() && r.state != "ready" && r.state != "missing" => said
+                .push(format!(
+                    "- {}: ready ({}){}",
+                    r.backend,
+                    r.state,
+                    r.fix
+                        .as_ref()
+                        .map(|f| format!("; fix: {f}"))
+                        .unwrap_or_default()
+                )),
             Some(true) if behind.is_some() => said.push(format!(
                 "- {}: ready, {}",
                 r.backend,
@@ -210,6 +261,12 @@ pub fn ready_lines(cfg: &Config, list: &[Readiness]) -> Vec<String> {
         lines.push(format!(
             "- Too old to report readiness (upgrade to): {}. Their answers may be empty because nothing is built; harness_status shows more.",
             old.join(", ")
+        ));
+    }
+    if let (Some(age), false) = (cached, lines.is_empty()) {
+        lines.push(format!(
+            "- Readiness as of the session start {} ago: a map behind HEAD is brought up to date by the next read call; harness_status asks now.",
+            age_words(age)
         ));
     }
     lines
@@ -435,6 +492,68 @@ mod tests {
         }
     }
 
+    /// Field report 2026-12-11 (F3): a brief built from the saved check
+    /// states no distance and no commit, and says how old the check is.
+    #[test]
+    fn a_saved_check_states_no_distance_or_commit_and_says_its_age() {
+        let cfg = Config::builtin();
+        let mut chisel = r(
+            "chisel",
+            Some(true),
+            "ready",
+            "1 code files; analysed at 25311c8a66, HEAD a38708367b, 2 commits behind, the next read call brings it up to date",
+        );
+        chisel.fix = None;
+        let mut stele = r(
+            "stele",
+            Some(true),
+            "ready",
+            "12 documents; HEAD is now e70b47a8: the next lookup refreshes it.",
+        );
+        stele.fix = None;
+        let mut old = r(
+            "chisel",
+            Some(true),
+            "stale",
+            "analysed at 59b79140e6, HEAD is 1a2b3c4d5e",
+        );
+        old.fix = Some("chisel_update".into());
+        let list = [
+            chisel,
+            stele,
+            old,
+            r("trammel", Some(false), "missing", "no plans"),
+        ];
+        let live = ready_lines(&cfg, &list).join("\n");
+        assert!(
+            live.contains("2 commits behind") && live.contains("e70b47a8"),
+            "{live}"
+        );
+        let lines = cached_ready_lines(&cfg, &list, 750);
+        assert_eq!(
+            lines,
+            [
+                "- ready: chisel, stele",
+                "- chisel: ready (stale); fix: chisel_update",
+                "- trammel: builds on first use (no plans); to build it now: trammel_index",
+                "- Readiness as of the session start 12 min ago: a map behind HEAD is brought up to date by the next read call; harness_status asks now.",
+            ]
+        );
+        let all = lines.join("\n");
+        for figure in [
+            "commits behind",
+            "e70b47a8",
+            "a38708367b",
+            "59b79140e6",
+            "HEAD is now",
+        ] {
+            assert!(!all.contains(figure), "{figure}: {all}");
+        }
+        assert_eq!(age_words(30), "under a minute");
+        assert_eq!(age_words(3 * 3600 + 300), "3 h 5 min");
+        assert!(cached_ready_lines(&cfg, &[], 60).is_empty());
+    }
+
     #[test]
     fn ready_ones_are_one_line_and_the_rest_say_why() {
         let cfg = Config::builtin();
@@ -503,6 +622,7 @@ mod tests {
         ];
         save_ready(&dir, &list);
         assert_eq!(load_ready(&dir, READY_MAX_AGE).unwrap(), list);
+        assert!(load_ready_aged(&dir, READY_MAX_AGE).unwrap().1 < 60);
         let text = std::fs::read_to_string(ready_file(&dir)).unwrap();
         let old = text.replacen(&format!("\"at\":{}", now_secs()), "\"at\":1000", 1);
         std::fs::write(ready_file(&dir), old).unwrap();

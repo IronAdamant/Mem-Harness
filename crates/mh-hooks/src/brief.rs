@@ -25,6 +25,9 @@ pub struct Section {
     /// for Libellus's brief, through its state line, so a trim never shows
     /// the "Current state" heading without the state under it.
     pub head: usize,
+    /// Rules or verdicts (Relatum rules, Adsertio claims): the footer that
+    /// says to re-read them is printed only when one of these is shown.
+    pub facts: bool,
 }
 
 impl Section {
@@ -34,7 +37,14 @@ impl Section {
             tool: tool.to_string(),
             lines,
             head: 1,
+            facts: false,
         }
+    }
+
+    /// The same section, marked as holding rules or verdicts.
+    pub fn with_facts(mut self, facts: bool) -> Section {
+        self.facts = facts;
+        self
     }
 
     /// The same section, its first `head` lines kept together.
@@ -167,28 +177,52 @@ fn by_weight(needs: &[usize], weights: &[usize], avail: usize) -> Vec<usize> {
 }
 
 /// Pure assembly: header, the non-empty sections trimmed to `budget`
-/// characters in total, footer. Never longer than `budget` unless the
-/// budget cannot hold the header and footer.
+/// characters in total, and the footer when a rule or verdict is shown.
+/// Never longer than `budget` unless the budget cannot hold the header and
+/// one line. Nothing at all when there is no section; the header is never
+/// printed alone (field report 2026-12-11, F7): when no section fits, one
+/// line under it says so.
 pub fn assemble(agent: &str, sections: &[Section], budget: usize) -> String {
     let header = format!("# Mem-Harness brief for {agent}");
     let sections: Vec<&Section> = sections
         .iter()
         .filter(|s| s.lines.iter().any(|l| !l.trim().is_empty()))
         .collect();
-    let fixed = header.chars().count() + 2 + FOOTER.chars().count();
+    if sections.is_empty() {
+        return String::new();
+    }
+    let footer = sections.iter().any(|s| s.facts);
+    let fixed = header.chars().count()
+        + if footer {
+            2 + FOOTER.chars().count()
+        } else {
+            0
+        };
     let needs: Vec<usize> = sections.iter().map(|s| s.chars()).collect();
     let weights: Vec<usize> = sections.iter().map(|s| s.weight).collect();
     let floors: Vec<usize> = sections.iter().map(|s| s.floor()).collect();
     let alloc = allocate(&needs, &weights, &floors, budget.saturating_sub(fixed));
     let mut out = header;
+    let mut shown = 0;
+    let mut facts_shown = false;
     for (s, a) in sections.iter().zip(alloc) {
         if let Some(lines) = trim(s, a) {
+            let m = marker(&s.tool);
+            facts_shown |= s.facts && lines.iter().skip(1).any(|l| l.starts_with("- ") && *l != m);
+            shown += 1;
             out.push_str("\n\n");
             out.push_str(&lines.join("\n"));
         }
     }
-    out.push_str("\n\n");
-    out.push_str(FOOTER);
+    if shown == 0 {
+        out.push_str(&format!(
+            "\n- (trimmed: {budget} characters hold none of this brief's sections; raise brief.budget_chars, or call harness_status and libellus_brief)"
+        ));
+    }
+    if facts_shown {
+        out.push_str("\n\n");
+        out.push_str(FOOTER);
+    }
     out
 }
 
@@ -528,10 +562,74 @@ fn run_section(
         "adsertio-claims" => claims_lines(&label(spec), res),
         "chisel-issues" => text_section_lines(&label(spec), &spec.tool, CHISEL_HEADING, res),
         "hub-plan" => crate::hub::plan_lines(&label(spec), res, agent != cfg.main_agent),
-        "hub-open-work" => crate::hub::open_work_lines(&label(spec), res),
+        "hub-open-work" => {
+            let check = |refs: &[String]| still_open(cfg, project, timeout, run, refs);
+            crate::hub::open_work_lines(&label(spec), res, &check)
+        }
         "text" => text_section_lines(&spec.name, &spec.tool, &spec.heading, res),
         other => Some(vec![format!("- {}: unknown parse {other:?}", spec.name)]),
     }
+}
+
+/// Whether each open seal's note is still open where it lives, for the
+/// "Open work" section: a `libellus:<agent>/<id>` note is asked with
+/// `libellus get` (all at once, about 20 ms each), a `relatum:<id>` note is
+/// read from its store (superseded is closed); anything else, or a note
+/// that cannot be read, is shown as the hub has it.
+fn still_open(
+    cfg: &Config,
+    project: &Path,
+    timeout: Duration,
+    run: &Runner,
+    refs: &[String],
+) -> Vec<bool> {
+    let relatum = || match cfg_store(&cfg.stores, "relatum") {
+        Some(st) => crate::stores::locate(project, st).ok().flatten(),
+        None => mh_adapters::relatum::store_dir(project),
+    };
+    std::thread::scope(|s| {
+        let handles: Vec<_> = refs
+            .iter()
+            .map(|r| {
+                s.spawn(move || {
+                    if let Some(rest) = r.strip_prefix("libellus:") {
+                        let Some((agent, id)) = rest.split_once('/') else {
+                            return true;
+                        };
+                        let args = ["get", "--agent", agent, "--id", id];
+                        let Ok(o) = run("libellus", &args, project, timeout) else {
+                            return true;
+                        };
+                        let Ok(v) = mh_json::parse(o.stdout.trim()) else {
+                            return true;
+                        };
+                        if o.code != Some(0) {
+                            return true;
+                        }
+                        let closed = v.get("superseded").and_then(Value::as_bool) == Some(true)
+                            || v.get("status")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| s != "open");
+                        return !closed;
+                    }
+                    if let Some(id) = r.strip_prefix("relatum:") {
+                        let Some(store) = relatum() else {
+                            return true;
+                        };
+                        return match mh_adapters::relatum::read_note(&store, id) {
+                            Ok(Some(n)) => n.status != "superseded" && n.superseded_by.is_none(),
+                            _ => true,
+                        };
+                    }
+                    true
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or(true))
+            .collect()
+    })
 }
 
 /// The Setup section: readiness (when known), stores `harness_init` would
@@ -541,6 +639,7 @@ fn setup_section(
     cfg: &Config,
     project: &Path,
     ready: Option<&[crate::ready::Readiness]>,
+    ready_age: Option<u64>,
     more: &[String],
 ) -> Option<Section> {
     let mut absent = Vec::new();
@@ -561,7 +660,10 @@ fn setup_section(
         }
     }
     if let Some(list) = ready {
-        lines.extend(crate::start::ready_lines(cfg, list));
+        lines.extend(match ready_age {
+            Some(age) => crate::start::cached_ready_lines(cfg, list, age),
+            None => crate::start::ready_lines(cfg, list),
+        });
     }
     if !absent.is_empty() {
         lines.push(match ready {
@@ -608,6 +710,9 @@ pub struct Extras<'a> {
     /// Readiness, run concurrently with the sections (a fresh check at
     /// session start, the saved one for other briefs).
     pub ready: Option<&'a ReadyFn<'a>>,
+    /// How old `ready`'s answer is, in seconds, when it is the saved check
+    /// rather than a fresh one: its lines then state no distance or commit.
+    pub ready_age: Option<u64>,
     /// Lines under `## Since last session`: jobs that ended while nobody
     /// asked, last session's calls.
     pub news: Vec<String>,
@@ -663,7 +768,14 @@ pub fn compose_brief_extras(
                     "libellus" => libellus_head(&lines),
                     _ => 1,
                 };
-                Some(Section::new(spec.weight, &spec.tool, lines).with_head(head))
+                // Rules or verdicts under their heading (not an error line).
+                let facts = matches!(spec.parse.as_str(), "relatum-rules" | "adsertio-claims")
+                    && lines.first().is_some_and(|l| l.starts_with("## "));
+                Some(
+                    Section::new(spec.weight, &spec.tool, lines)
+                        .with_head(head)
+                        .with_facts(facts),
+                )
             })
             .collect();
         ready = check.and_then(|h| h.join().ok());
@@ -673,7 +785,13 @@ pub fn compose_brief_extras(
     });
     more.extend(drift);
     let mut sections: Vec<Section> = Vec::new();
-    sections.extend(setup_section(cfg, project, ready.as_deref(), &more));
+    sections.extend(setup_section(
+        cfg,
+        project,
+        ready.as_deref(),
+        extras.ready_age,
+        &more,
+    ));
     if !extras.news.is_empty() {
         let mut lines = vec![NEWS_HEADING.to_string()];
         lines.extend(extras.news.iter().cloned());
@@ -690,10 +808,11 @@ pub fn compose_brief_extras(
 /// readiness the last session start saved (when it is recent).
 pub fn compose_brief(cfg: &Config, project: &Path, agent: &str) -> String {
     let saved = mh_core::inbox::harness_dir(project)
-        .and_then(|h| crate::start::load_ready(&h, crate::start::READY_MAX_AGE));
-    let f = || saved.clone().unwrap_or_default();
+        .and_then(|h| crate::start::load_ready_aged(&h, crate::start::READY_MAX_AGE));
+    let f = || saved.clone().map(|(l, _)| l).unwrap_or_default();
     let extras = Extras {
         ready: saved.as_ref().map(|_| &f as &ReadyFn),
+        ready_age: saved.as_ref().map(|(_, age)| *age),
         ..Extras::default()
     };
     compose_brief_extras(cfg, project, agent, &run_command, &extras)
@@ -712,8 +831,8 @@ mod tests {
     fn all(n: [usize; 4]) -> Vec<Section> {
         vec![
             sec(50, "libellus_brief", n[0]),
-            sec(20, "relatum_ls", n[1]),
-            sec(20, "adsertio_view", n[2]),
+            sec(20, "relatum_ls", n[1]).with_facts(n[1] > 0),
+            sec(20, "adsertio_view", n[2]).with_facts(n[2] > 0),
             sec(10, "issues", n[3]),
         ]
     }
@@ -837,7 +956,7 @@ mod tests {
             sec(10, "issues", 1),
         ];
         let out = assemble("a", &s, 1000);
-        assert_eq!(out.matches("\n\n").count(), 2, "{out}");
+        assert_eq!(out.matches("\n\n").count(), 1, "{out}");
         assert!(out.contains("## issues"));
     }
 
@@ -845,7 +964,46 @@ mod tests {
     fn tiny_budget_drops_sections() {
         let out = assemble("main", &all([5, 5, 5, 5]), 10);
         assert!(!out.contains("##"));
-        assert!(out.ends_with(FOOTER));
+        assert!(out.contains("hold none of this brief's sections"), "{out}");
+        assert!(!out.contains(FOOTER), "no rule or verdict is shown");
+    }
+
+    /// Field report 2026-12-11 (F7): the footer about verdicts and rules
+    /// was printed with none above it, and a small budget left the brief's
+    /// heading with nothing under it.
+    #[test]
+    fn the_footer_needs_a_rule_or_verdict_and_the_heading_is_never_alone() {
+        let plain = vec![sec(50, "libellus_brief", 3), sec(5, "harness_status", 2)];
+        let out = assemble("main", &plain, 8000);
+        assert!(!out.contains(FOOTER), "{out}");
+        assert!(
+            out.ends_with("- harness_status line 1 with some padding text"),
+            "{out}"
+        );
+        let mut with = plain.clone();
+        with.push(sec(20, "relatum_ls", 2).with_facts(true));
+        assert!(assemble("main", &with, 8000).ends_with(FOOTER));
+        // A rule section trimmed to its heading and marker shows no rule.
+        let out = assemble("main", &with, 330);
+        if !out.contains("- relatum_ls line") {
+            assert!(!out.contains(FOOTER), "{out}");
+        }
+        // No section at all: nothing, not a heading.
+        assert_eq!(assemble("main", &[], 600), "");
+        assert_eq!(
+            assemble("main", &[Section::new(5, "x", vec![" ".into()])], 600),
+            ""
+        );
+        // Every budget: the heading always has a line under it.
+        for budget in (0..1200).step_by(3) {
+            let out = assemble("main", &all([30, 3, 3, 3]), budget);
+            let mut lines = out.lines();
+            assert_eq!(lines.next(), Some("# Mem-Harness brief for main"));
+            assert!(
+                lines.any(|l| !l.trim().is_empty()),
+                "budget {budget}: heading alone:\n{out}"
+            );
+        }
     }
 
     fn ok(stdout: &str) -> Result<CmdOut, String> {
@@ -1134,10 +1292,8 @@ mod tests {
         let out = compose_brief_with(&cfg, &dir, "main", &runner);
         assert_eq!(
             out,
-            format!(
-                "# Mem-Harness brief for main\n\n## todo heading\n- one\n- two\n\n\
-- broken: broken-cli not found on PATH\n\n{FOOTER}"
-            )
+            "# Mem-Harness brief for main\n\n## todo heading\n- one\n- two\n\n\
+- broken: broken-cli not found on PATH"
         );
         let r = text_section_lines("x", "x_tool", "## X", fail("error: bad flag"));
         assert_eq!(r.unwrap(), ["- x: bad flag"]);

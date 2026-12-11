@@ -257,7 +257,12 @@ binary as `NativeTool`s. `harness_ask` scores each route's `question` and
 `phrases` by shared words (lower case, stop words dropped, `-ing`, `-ed`,
 `-es`, `-s` stripped from longer words; a phrase found whole scores more)
 and returns up to three of the matching routes' tools that are in the
-catalog, with their schemas. `harness_template` fills `{tool}` with the
+catalog, with their schemas. A route may name a harness tool: "is the
+index or map up to date" goes to `harness_status` (then `stele_doctor`,
+`chisel_stats`; its `how` names `wikifier_health` too and says the read
+tools refresh a map behind HEAD themselves and say so); such a route is
+left out of the server's instructions, whose first line already names
+`harness_status`. `harness_template` fills `{tool}` with the
 exposed name when it is in the catalog and drops the line otherwise.
 `harness_lint_brief` takes path-like tokens (a `/` or `\`, or `name.ext`),
 with `:12`, `:12-40` or `#L12-L40` ranges, that are files under the project
@@ -308,9 +313,11 @@ user's). `null` or absent is no short list.
   (`Catalog::listing_value`); `doctor` prints the same as lines.
 
 Measured on Windows, debug build, the built-in config with all eleven
-backends installed (profile `lean`): `tools/list` is 135,062 bytes for 157
-tools; with a twelve-tool list, 16,994 bytes for 19 (the 12 and the 7
-harness tools); with `[]`, 3,581 bytes for the 7.
+backends installed (profile `lean`): `tools/list` is 139,655 bytes for 157
+tools; with a twelve-tool list, 16,297 bytes for 19 (the 12 and the 7
+harness tools); with `[]`, 3,547 bytes for the 7. Measured again for
+0.12.0 with this round's tool releases (release build; the size does not
+depend on the build); 0.11.0 measured 135,062, 16,994 and 3,581.
 
 ## Contracts between crates
 
@@ -402,6 +409,21 @@ need. A tool's `summary` and `fix` are kept whole up to 1000 characters
 characters, cut at a sentence end naming `harness_status`, and a longer
 `fix` not at all (a call cut short is wrong), naming it.
 
+**Saved readiness states no figure** (0.12.0, field report 2026-12-11
+F3). The briefs that do not run a check (a sub-agent's, `harness_brief`,
+`mem-harness brief`) read `_harness/ready.json` (`start::load_ready_aged`,
+up to `READY_MAX_AGE`, 6 hours) and pass its age in `Extras::ready_age`;
+`start::cached_ready_lines` then puts a map behind HEAD in the `ready:`
+list without its distance, shows an older tool's `stale` with its fix but
+not its summary (it names commits), and ends with "- Readiness as of the
+session start <age> ago: a map behind HEAD is brought up to date by the
+next read call; harness_status asks now." A count or hash from the saved
+check was stale as current after one commit. The live paths keep the
+figures: `harness_status`, `doctor`, and the session start, which has just
+asked. Asking again at a sub-agent's start was not taken: the eleven
+`ready` commands are the larger part of the session start's 230 to 260 ms
+on this PC, against about 160 to 190 ms for a sub-agent's whole start.
+
 **Whole lines or none** (`mh_core::text`, field report of 2026-12-09,
 item 4 of its second entry). Every text the harness puts on one line of a
 brief (an error, a rule's or claim's summary, a log heading, a refused
@@ -410,7 +432,11 @@ shown whole when it fits its room; else cut after the last sentence or
 clause end that fits (`.`, `!`, `?`, `;` before a space), with "(cut;
 <call> gives the rest)"; else left out with "(too long to show; <call>
 gives it)". Nothing ends inside a word. A section that does not fit drops
-whole lines (`assemble`, as before). The tools' own summaries are at most
+whole lines (`assemble`, as before). The brief's heading is never printed
+alone: with no section at all the brief is empty, and when no section fits
+the budget one line under the heading says so. The footer "Verdicts and
+rules above were read just now ..." is printed only when a Relatum rule or
+an Adsertio claim is shown above it (`Section::facts`). The tools' own summaries are at most
 200 characters (Relatum, Libellus, Adsertio), so a cut there is for a
 damaged note.
 
@@ -856,9 +882,25 @@ has locked; `main` is gated like everyone else (it lifts an area with
 `relatum_append`, the proxy walks the reply's payload (as for jobs:
 `structuredContent`, else the first JSON text item) and collects every
 object with a string `ref` and a string `stamp`, at any depth, in order, a
-ref once. It sends them in one `seal_put {agent_id, items:[{ref, stamp}]}`
-to the hub backend, on a thread of its own after the reply is made: the
-reply is never changed, delayed or failed. Nothing is fed when the hub's
+ref once. It sends them in one `seal_put {agent_id, items:[...]}` to the
+hub backend, on a thread of its own after the reply is made: the reply is
+never changed, delayed or failed. Each item carries the state the note
+has (0.12.0, field report 2026-12-11 F2; before, every item was `{ref,
+stamp}`, so the hub held answered questions, findings and retired states
+as open): `status: open`, or no status (Relatum), is `open`; another
+status is `done` with `delivers: ["<ref>@<stamp>"]`; `superseded: true`
+is `superseded` with `replaced_by`, the note its body's `SUPERSEDED: by
+<id>` names (else done). `seals::plan` also reads Libellus's `retired`
+ids and the `ids` of a resolve by `lane` or `keep`, and a batch's items
+(no status), each with the backend's own `get` before sealing, and seals
+Relatum's `supersede` (`old`, `new`; its server's `structuredContent`
+wraps the reply in `result`) as the old note `superseded` by the new.
+Feeds take a ticket when their write returns and reach the hub in that
+order (`FeedTurn`), so a note's open seal never lands after its resolve.
+`hub::done_seal` (the builder's hand-back) ignores `libellus:` seals: a
+closed note is not a delivery. Adsertio's verdicts are not fed (they are
+computed at each view) and board tasks (`libellus_plan`, `closed`) never
+had seals. Nothing is fed when the hub's
 `seals` group or `seal_put` is switched off. A hub that listed its tools
 without `seal_put` (before 1.5.0) is not called. Every refusal (another
 agent's seal, a bad stamp), call failure or old hub is counted in
@@ -896,12 +938,20 @@ delivers [...]" when `hub_seal_put` is on.
 **Open work in the brief** (0.9.0). The built-in section `hub_open_work`
 (`parse: hub-open-work`, `coordinationhub seals --json --state open
 --limit 6` plus the store flag, `only_if_store: hub`, tool `hub_seal_ls`,
-weight 5) gives `## Open work (CoordinationHub)` and one line, "- Open
+weight 5; `--limit 12` since 0.12.0) gives `## Open work (CoordinationHub)` and one line, "- Open
 work: N open (ref (owner), ...)" with each ref in back-quotes, naming the
 first five (the reply is
 newest first); `N+` and `...` when the hub says `more`. Nothing when none
 is open or the hub is older than `seals`; a failure is one line. Refs and
-owners go through `brief::neutralise`. A user config written before 0.9.0
+owners go through `brief::neutralise`. Since 0.12.0 a seal is shown only
+when its note is still open where it lives (`brief::still_open`): a
+`libellus:<agent>/<id>` seal is asked with `libellus get` (all of them at
+once, about 20 ms each on Windows), a `relatum:<id>` seal is read from the
+store (superseded is closed); other refs, and notes that cannot be read,
+are shown as the hub has them. The count is of the seals checked and still
+open, `+` when the hub has more; when every listed seal is closed and the
+hub has more, the line says so and names `hub_seal_ls state=open`. This
+covers hubs written before 0.12.0 and notes closed outside the harness. A user config written before 0.9.0
 lacks the entry; add it from `print-config`.
 
 `harness_brief` still runs the sections as commands; the hooks never hold

@@ -49,7 +49,7 @@
       "args": ["view", "--compact", "--states", "unverified", "--states", "refuted", "--limit", "50", "--if-store"], "weight": 20 },
     { "name": "issues", "parse": "chisel-issues", "command": "chisel", "args": ["issues", "--brief"], "weight": 10, "only_if_store": "chisel", "tool": "chisel_issues" },
     { "name": "hub_plan", "parse": "hub-plan", "command": "coordinationhub", "args": ["plan", "--json"], "weight": 15, "only_if_store": "hub", "tool": "hub_plan_get" },
-    { "name": "hub_open_work", "parse": "hub-open-work", "command": "coordinationhub", "args": ["seals", "--json", "--state", "open", "--limit", "6"], "weight": 5, "only_if_store": "hub", "tool": "hub_seal_ls" }
+    { "name": "hub_open_work", "parse": "hub-open-work", "command": "coordinationhub", "args": ["seals", "--json", "--state", "open", "--limit", "12"], "weight": 5, "only_if_store": "hub", "tool": "hub_seal_ls" }
   ],
   "backends": [
     {
@@ -303,6 +303,9 @@
       "phrases": ["silent agent", "stuck agent", "is the agent alive", "no call for minutes"] },
     { "question": "is a background process or wait stuck", "tool": "vigil_stale", "also": ["vigil_list", "vigil_show", "vigil_kill"],
       "phrases": ["stale process", "leftover process", "background task idle", "hung test run", "dev server still running", "waiting on a notification", "until grep loop", "kill a background shell", "orphaned process"] },
+    { "question": "is the index or map up to date", "tool": "harness_status", "also": ["stele_doctor", "chisel_stats", "wikifier_health"],
+      "how": "harness_status asks every backend now; a map behind HEAD says how far, and that its next read call brings it up to date. One tool's own view: stele_doctor, chisel_stats, wikifier_health. Since stele-context 2.7, Chisel 0.27 and Wikifier 5.9 the read tools refresh a map behind HEAD or behind edits themselves and say so in the answer (index_refreshed, map_refreshed, map_age): nothing to rebuild first.",
+      "phrases": ["is the index up to date", "is the map up to date", "is the index stale", "is the map stale", "is the index current", "is the map current", "is the stele index current", "how old is the map", "how old is the index", "is the index behind HEAD", "map behind the last commit", "does the index need rebuilding", "should I reindex", "index freshness"] },
     { "question": "is this file or delivery unchanged since it was stamped", "tool": "sigillum_verify", "also": ["sigillum_verify_manifest", "sigillum_hash"],
       "phrases": ["verify a stamp", "check a stamp", "has this file changed since", "is the delivery intact", "verify a manifest", "stamp a file", "content hash", "sha256-c1"] },
     { "question": "who holds a file, or message another agent", "tool": "hub_who", "also": ["hub_send_message"],

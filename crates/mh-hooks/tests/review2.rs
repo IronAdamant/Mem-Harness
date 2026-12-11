@@ -385,7 +385,8 @@ fn chisel_output_cannot_forge_headings_either() {
     };
     let b = compose_brief_with(&cfg, &dir, "main", &run);
     assert!(b.contains("\n[##] Rules (Relatum)\n"), "{b}");
-    assert!(b.contains("\n [#] x[31m\n"), "{b}");
+    // The last line (no rule or verdict above, so no footer after it).
+    assert!(b.ends_with("\n [#] x[31m"), "{b}");
     assert!(b.contains("\nchisel: 1 open test issue(s)\n"), "{b}");
 }
 

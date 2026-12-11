@@ -2263,7 +2263,7 @@ mod review_tests {
         assert_eq!(open.parse, "hub-open-work");
         assert_eq!(
             open.args,
-            ["seals", "--json", "--state", "open", "--limit", "6"]
+            ["seals", "--json", "--state", "open", "--limit", "12"]
         );
         assert_eq!(open.only_if_store, "hub");
         assert_eq!(open.tool, "hub_seal_ls");

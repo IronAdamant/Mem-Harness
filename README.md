@@ -232,7 +232,11 @@ neither wrote down nor put in the summary.
 - **Open work** (CoordinationHub 1.6.0 or later): a line such as "Open
   work: 3 open (note:main/cache (main), ...)" under `## Open work
   (CoordinationHub)`, naming up to five open seals, newest first, with
-  their owners; nothing when none is open.
+  their owners; nothing when none is open. Each listed seal of a Libellus
+  note is checked with `libellus get` (all at once, about 20 ms each) and
+  each Relatum note is read from its store: a note that is answered,
+  retired or superseded is left out, so a hub written before 0.12.0, or a
+  note closed outside the harness, never shows finished work as open.
 - **In a linked git worktree**: the first time the harness writes its
   tool-store ignores to the repository's shared `info/exclude`, the next
   session start says so once under `## Setup`.
@@ -266,7 +270,16 @@ still works alone, and nothing here runs outside the harness.
   `libellus_resolve`, `libellus_promote`, `relatum_new`, `relatum_edit`,
   `relatum_supersede` or `relatum_append`, the harness records each `ref`
   and `stamp` the tool returned in the hub (`seal_put`), owned by the
-  agent named in the call (`agent` or `author`), else `main`. The tool's
+  agent named in the call (`agent` or `author`), else `main`, in the state
+  the note now has: an open question stays `open`; a finding, a decision,
+  a state or an answered question is `done` (delivering the note at its
+  stamp); a state retired by a newer one (Libellus 1.9's `retired`) or a
+  Relatum note replaced by `relatum_supersede` is `superseded`, naming
+  what replaced it. Notes the reply names without their state (a batch's
+  items, `retired` ids, the `ids` of a resolve by `lane` or `keep`) are
+  read with `libellus_get` first. Seals reach the hub in the order of the
+  writes. Before 0.12.0 every seal was `open`, so the brief listed
+  finished notes as open work. The tool's
   reply is never changed; a seal the hub refuses is counted under
   `seal_feed` in `harness_status` (`fed`, `sealed`, `failed`,
   `last_error`). Needs Libellus 1.6.0 and Relatum 1.6.0, whose replies
@@ -351,7 +364,16 @@ since their next read brings it up to date and says so in its answer
 (`map_refreshed`, `map_age`, `index_refreshed`); the brief shows how far
 behind in the tool's words ("chisel: ready, 2 commits behind, the next read
 call brings it up to date") and never asks for an update. An older tool's
-`stale` is shown with its fix, as before.
+`stale` is shown with its fix, as before. Those figures come only from a
+check just made (`harness_status`, `doctor`, the session start). A brief
+built from the session start's saved check (`_harness/ready.json`, used
+for up to 6 hours: a sub-agent's brief, `harness_brief`, `mem-harness
+brief`) states no distance and no commit: such a map is in the `ready:`
+list, and one line says how old the check is, that the next read call
+brings a map behind HEAD up to date, and that `harness_status` asks now.
+`harness_ask` sends "is the index up to date", "how old is the map" and the
+like to `harness_status` (and `stele_doctor`, `chisel_stats`,
+`wikifier_health` for one tool's view).
 
 **A reviewer's allow-list.** An agent definition's `tools:` line admits only
 what it names, and the whole-server wildcard (`mcp__mem-harness__*`) is
@@ -510,8 +532,9 @@ is on stays one step away:
   `harness_call` is never in an allow-list: it reaches tools that write.
 
 Measured with the built-in config (all 11 backends, profile `lean`):
-`tools/list` is 135,062 bytes for 157 tools; with a twelve-tool list it is
-16,994 bytes for 19 tools (the 12 and the 7 `harness_*` tools).
+`tools/list` is 139,655 bytes for 157 tools; with a twelve-tool list it is
+16,297 bytes for 19 tools (the 12 and the 7 `harness_*` tools). Measured
+again for 0.12.0, with this round's tool releases.
 
 ### Where the tools keep their data
 

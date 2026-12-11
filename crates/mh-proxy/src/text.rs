@@ -52,9 +52,14 @@ pub fn instructions(cfg: &Config) -> String {
     // Routes to listed tools first; those the short list hides come under
     // a line of their own that says how to reach them (dropped first when
     // the text is too long).
+    // A route to a harness tool (the freshness question -> harness_status)
+    // is said by the first line already; harness_ask still has it.
     let route = |r: &&mh_core::Route| format!("{} -> {}", r.question, r.tool);
-    let (shown, hidden): (Vec<&mh_core::Route>, Vec<&mh_core::Route>) =
-        cfg.routes.iter().partition(|r| cfg.in_tool_list(&r.tool));
+    let (shown, hidden): (Vec<&mh_core::Route>, Vec<&mh_core::Route>) = cfg
+        .routes
+        .iter()
+        .filter(|r| !r.tool.starts_with("harness_"))
+        .partition(|r| cfg.in_tool_list(&r.tool));
     let mut routes: Vec<String> = shown.iter().map(route).collect();
     if !hidden.is_empty() {
         routes.push(HIDDEN_ROUTES.to_string());

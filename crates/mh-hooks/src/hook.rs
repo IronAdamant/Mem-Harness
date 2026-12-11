@@ -391,6 +391,7 @@ fn session_start(cfg: &Config, project: &Path, stdin: &str, deps: &Deps) -> Stri
     };
     let extras = Extras {
         ready: Some(&check),
+        ready_age: None,
         news,
         setup: Some(&register),
         max_chars: Some(BRIEF_ROOM),
@@ -461,10 +462,11 @@ fn hook_reply(
             let saved = deps
                 .harness
                 .as_ref()
-                .and_then(|h| crate::start::load_ready(h, crate::start::READY_MAX_AGE));
-            let f = || saved.clone().unwrap_or_default();
+                .and_then(|h| crate::start::load_ready_aged(h, crate::start::READY_MAX_AGE));
+            let f = || saved.clone().map(|(l, _)| l).unwrap_or_default();
             let extras = Extras {
                 ready: saved.as_ref().map(|_| &f as &crate::brief::ReadyFn),
+                ready_age: saved.as_ref().map(|(_, age)| *age),
                 ..Extras::default()
             };
             let v = mh_json::parse(stdin.trim()).unwrap_or(Value::Null);
@@ -673,6 +675,15 @@ mod tests {
             vec![
                 rd("stele", Some(false), "empty", "0 documents indexed"),
                 rd("hub", Some(true), "ready", "1 agent"),
+                Readiness {
+                    fix: None,
+                    ..rd(
+                        "chisel",
+                        Some(true),
+                        "ready",
+                        "3 commits; analysed at 25311c8a66, HEAD a38708367b, 2 commits behind, the next read call brings it up to date",
+                    )
+                },
                 rd(
                     "libellus",
                     Some(true),
@@ -747,6 +758,19 @@ mod tests {
         );
         assert!(sub.contains("- stele: builds on first use"), "{sub}");
         assert!(!sub.contains("Since last session"), "{sub}");
+        // F3 (2026-12-11): the session start, which has just asked, gives
+        // the distance; the saved check behind a sub-agent's brief does not,
+        // and says how old it is.
+        assert!(
+            t.contains("- chisel: ready, 2 commits behind, the next read call"),
+            "{t}"
+        );
+        assert!(!sub.contains("commits behind"), "{sub}");
+        assert!(sub.contains("- ready: hub, chisel;"), "{sub}");
+        assert!(
+            sub.contains("- Readiness as of the session start under a minute ago: a map behind HEAD is brought up to date by the next read call; harness_status asks now."),
+            "{sub}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1188,8 +1212,9 @@ mod tests {
                 t.contains("- (trimmed; call big_tool for the rest)"),
                 "{event}"
             );
+            // No rule or verdict above: no footer about them (F7).
             assert!(
-                t.ends_with("instead of repeating them from memory."),
+                t.ends_with("- (trimmed; call big_tool for the rest)"),
                 "{event}"
             );
             assert!(!t.contains("more lines left out"), "{event}");
