@@ -49,7 +49,7 @@
       "args": ["view", "--compact", "--states", "unverified", "--states", "refuted", "--limit", "50", "--if-store"], "weight": 20 },
     { "name": "issues", "parse": "chisel-issues", "command": "chisel", "args": ["issues", "--brief"], "weight": 10, "only_if_store": "chisel", "tool": "chisel_issues" },
     { "name": "hub_plan", "parse": "hub-plan", "command": "coordinationhub", "args": ["plan", "--json"], "weight": 15, "only_if_store": "hub", "tool": "hub_plan_get" },
-    { "name": "hub_open_work", "parse": "hub-open-work", "command": "coordinationhub", "args": ["seals", "--json", "--state", "open", "--limit", "6"], "weight": 5, "only_if_store": "hub", "tool": "hub_seal_ls" }
+    { "name": "hub_open_work", "parse": "hub-open-work", "command": "coordinationhub", "args": ["seals", "--json", "--state", "open", "--limit", "12"], "weight": 5, "only_if_store": "hub", "tool": "hub_seal_ls" }
   ],
   "backends": [
     {
@@ -280,8 +280,10 @@
     { "question": "which files change together in git", "tool": "chisel_coupling", "also": ["chisel_churn"],
       "phrases": ["hot files", "files every lane appends to", "co-change", "files that conflict at every merge"] },
     { "question": "seeded faults: would a test fail if this line were wrong", "tool": "probatio_mutate_diff",
-      "phrases": ["seed faults", "seeded fault", "tests that cannot fail", "a test that cannot fail", "mutation testing", "changed lines no test holds", "untested lines", "are the changed lines actually tested"] },
+      "how": "In a lane: {worktree_root: <worktree>, since: \"<base>...HEAD\", targetDir: <worktree>/target, estimate: true} first (count and time, nothing runs), then the same without estimate and with maxMinutes. The answer is a table (file:line, change, outcome) first, then the JSON. It writes only Probatio's cache and .probatio/ in the worktree.",
+      "phrases": ["seed faults", "seeded fault", "tests that cannot fail", "a test that cannot fail", "mutation testing", "changed lines no test holds", "untested lines", "are the changed lines actually tested", "which changed lines does no test hold in this lane", "review a lane", "lane review", "seeded faults over a lane's diff", "in this worktree", "untested lines in this lane"] },
     { "question": "does a test hold this fix", "tool": "probatio_mutate_patch",
+      "how": "In a lane: {worktree_root: <worktree>, faults: [{file, line, replacement}], tests: [<narrow tests>]} seeds each fault in its own tree, never in the worktree; or {worktree_root: <worktree>, patch: <the fix undone>}. The answer is a table first, then the JSON.",
       "phrases": ["a test that fails before the mend", "fails before the fix", "prove the fix is tested", "the fix undone", "seed these faults", "seed a fault by hand", "sed a fault in and run the narrow test", "which of these faults survive", "a list of faults at file and line", "replace this line and run a narrow test", "check out the file again after a seeded fault"] },
     { "question": "check the commit before a push or merge, keep the receipt", "tool": "trammel_verify_step",
       "phrases": ["verify a commit in a clean checkout", "gate before merge", "run the suite on this commit", "before a push"] },
@@ -300,7 +302,10 @@
     { "question": "which agent has gone quiet", "tool": "hub_list_agents", "also": ["hub_heartbeat"],
       "phrases": ["silent agent", "stuck agent", "is the agent alive", "no call for minutes"] },
     { "question": "is a background process or wait stuck", "tool": "vigil_stale", "also": ["vigil_list", "vigil_show", "vigil_kill"],
-      "phrases": ["stale process", "leftover process", "background task idle", "hung test run", "dev server still running", "waiting on a notification", "until grep loop", "kill a background shell", "orphaned process"] },
+      "phrases": ["stale process", "leftover process", "background task idle", "hung test run", "dev server still running", "waiting on a notification", "until grep loop", "kill a background shell", "orphaned process", "is this wait stale", "is a wait stale", "is a background process stale"] },
+    { "question": "is the index or map up to date", "tool": "harness_status", "also": ["stele_doctor", "chisel_stats", "wikifier_health"],
+      "how": "harness_status asks every backend now; a map behind HEAD says how far, and that its next read call brings it up to date. One tool's own view: stele_doctor, chisel_stats, wikifier_health. Since stele-context 2.7, Chisel 0.27 and Wikifier 5.9 the read tools refresh a map behind HEAD or behind edits themselves and say so in the answer (index_refreshed, map_refreshed, map_age): nothing to rebuild first.",
+      "phrases": ["is the index up to date", "is the map up to date", "is the index stale", "is the map stale", "is the index current", "is the map current", "is the stele index current", "how old is the map", "how old is the index", "how fresh is the code index", "how fresh is the index", "how fresh is the map", "is the code index fresh", "is the code index current", "is the code index up to date", "is the index out of date", "is the map out of date", "is the snapshot fresh", "is the snapshot current", "is the snapshot up to date", "is the snapshot stale", "how old is the snapshot", "how stale is the index", "is the index behind HEAD", "map behind the last commit", "does the index need rebuilding", "should I reindex", "index freshness"] },
     { "question": "is this file or delivery unchanged since it was stamped", "tool": "sigillum_verify", "also": ["sigillum_verify_manifest", "sigillum_hash"],
       "phrases": ["verify a stamp", "check a stamp", "has this file changed since", "is the delivery intact", "verify a manifest", "stamp a file", "content hash", "sha256-c1"] },
     { "question": "who holds a file, or message another agent", "tool": "hub_who", "also": ["hub_send_message"],
@@ -324,22 +329,23 @@
         "- Before opening a file to find something: {stele_find_definition} / {stele_find_references} <symbol>",
         "- Before changing a shared type or signature: {wikifier_get_dependents} <file>, {stele_impact_radius} <symbol>",
         "- After an edit, before running tests: {chisel_diff_impact} (worktree_root=<worktree>); run those tests",
-        "- After a fix: {probatio_mutate_patch} (the fix undone): a test must fail",
-        "- Faults you would seed by hand (sed, a narrow test, a checkout): {probatio_mutate_patch} faults=[{file, line, replacement}] tests=[<narrow test>]: one call seeds each in its own tree and says which survived",
-        "- Before you hand back: {probatio_mutate_diff} estimate:true, then with a 10-minute budget",
+        "- After a fix: {probatio_mutate_patch} {worktree_root: <worktree>, patch: <the fix undone>}: a test must fail",
+        "- Faults you would seed by hand (sed, a narrow test, a checkout): {probatio_mutate_patch} {worktree_root: <worktree>, faults: [{file, line, replacement}], tests: [<narrow test>]}: one call seeds each in its own tree; its answer starts with a table of which survived",
+        "- Before you hand back: {probatio_mutate_diff} {worktree_root: <worktree>, since: \"<base>...HEAD\", targetDir: <worktree>/target, estimate: true}, then the same call without estimate and with maxMinutes: 10",
         "- A result someone should check: {adsertio_claim} with the run's receipt",
         "- A fact another agent needs: {relatum_new}; rules to follow: {relatum_get} <ids>",
-        "- Long work: start it once and wait for it; never poll.",
+        "- Long runs (a build, a suite, a seeded-fault call): start the run in the background (run_in_background), start at most one wait for it, then end your turn: you will be told when it ends. Never a loop of short waits.",
         "Pass worktree_root on every code-tool call. If a tool says \"not ready\", do what it says once."
       ],
       "reviewer": [
-        "You are a REVIEWER. Change no code. In order:",
+        "You are a REVIEWER of the lane in <worktree>. Change no code. In order:",
         "- Check the builder's claims first: {adsertio_view} tag=<lane> compact=true; unverified or refuted is a finding.",
-        "- Changed lines no test holds: {probatio_mutate_diff} with a budget in minutes; each survivor is a finding.",
-        "- Faults you would seed by hand (sed, a narrow test, a checkout): {probatio_mutate_patch} faults=[{file, line, replacement}] tests=[<narrow test>]: one call seeds each in its own tree; each fault that survives is a finding.",
+        "- Changed lines no test holds: {probatio_mutate_diff} {worktree_root: <worktree>, since: \"<base>...HEAD\", targetDir: <worktree>/target, estimate: true} first (count and time, nothing runs), then the same call without estimate and with maxMinutes; its answer starts with a table, and each row that survived is a finding.",
+        "- Faults you would seed by hand (sed, a narrow test, a checkout): {probatio_mutate_patch} {worktree_root: <worktree>, faults: [{file, line, replacement}], tests: [<narrow test>]}: one call seeds each in its own tree, never in the worktree; each fault that survives is a finding.",
         "- What the change reaches: {stele_impact_radius}, {wikifier_get_dependents}; read those callers, not the whole crate.",
         "- Where is X, who uses X: {stele_find_references}",
         "- Rules to judge against: {relatum_get} <ids>",
+        "- Long runs (a build, a suite, a seeded-fault call): start the run in the background (run_in_background), start at most one wait for it, then end your turn: you will be told when it ends. Never a loop of short waits.",
         "Write findings to your report file as you confirm them."
       ],
       "finisher": [
@@ -348,6 +354,7 @@
         "- Record each result: {chisel_record_result}; a test seen failing even once: {chisel_issue}",
         "- State each result so it can be checked: {adsertio_claim} with the run's receipt",
         "- A gate on a commit: {trammel_verify_step} in a clean copy",
+        "- Long runs (a build, a suite, a seeded-fault call): start the run in the background (run_in_background), start at most one wait for it, then end your turn: you will be told when it ends. Never a loop of short waits.",
         "Report commands, exit codes and passed/failed from the summary files, not from memory."
       ],
       "checker": [
@@ -362,7 +369,7 @@
         "Done:      <item> - <commit> - <test that fails without it>            (one line each)",
         "Claims:    {adsertio_claim} tag=<lane>: \"suite <cmd> passed on <commit>\" with the run's receipt",
         "Tests run: <cmd> -> exit <n>, <passed>/<failed>      (from the summary file, not from memory)",
-        "Untested:  {probatio_mutate_diff} on this diff: <N> changed lines, <M> not held: <file:line> ...",
+        "Untested:  {probatio_mutate_diff} {worktree_root: <worktree>, since: \"<base>...HEAD\", targetDir: <worktree>/target}: <N> mutants, <M> survived: <file:line> ... (from its table)",
         "Reaches:   {chisel_diff_impact}: <k> tests reached; all run? yes | no (which not)",
         "Not done:  <item> - why",
         "Doubts:    <one line each>",
@@ -372,11 +379,11 @@
       "review": [
         "Review <branch> <base>..<head> against <earlier review file>. Only the answer and what it added.",
         "1. Check the builder's claims ({adsertio_view} tag=<lane> compact=true): any unverified or refuted is a finding.",
-        "2. Changed lines no test holds ({probatio_mutate_diff}, 15-minute budget): each is a finding.",
-        "3. Faults you would seed by hand (sed, a narrow test, a checkout): {probatio_mutate_patch} faults=[{file, line, replacement}] tests=[<narrow tests>], one call: each fault that survives is a finding.",
+        "2. Changed lines no test holds: {probatio_mutate_diff} {worktree_root: <worktree>, since: \"<base>...HEAD\", targetDir: <worktree>/target}, estimate: true first, then maxMinutes: 15: each survivor in its table is a finding.",
+        "3. Faults you would seed by hand (sed, a narrow test, a checkout): {probatio_mutate_patch} {worktree_root: <worktree>, faults: [{file, line, replacement}], tests: [<narrow tests>]}, one call: each fault that survives is a finding.",
         "4. What the change reaches ({stele_impact_radius}, {wikifier_get_dependents} on changed shared types): read those callers, not the whole crate.",
         "5. Then attack: <three to six specific questions for this lane>.",
-        "Write findings to <report file> as you confirm them.",
+        "Write findings to <report file> as you confirm them. Long runs: start the run in the background, start at most one wait, then end your turn; you will be told when it ends. Never a loop of short waits.",
         "Verdict: merge | do not merge, and what must change."
       ],
       "lead": [
@@ -387,9 +394,11 @@
         "Before sending a brief -> harness_lint_brief (what the brief makes the agent read)",
         "A decision made -> {relatum_new} (later briefs cite the id instead of pasting it)",
         "A lane hands back -> {adsertio_view} tag=<lane>; read the Untested line; {hub_get_hand_backs}",
-        "A reviewer will seed faults by hand -> name {probatio_mutate_patch} faults=[...] in its brief (one call; which faults survived)",
+        "Your state changed (an approval, a plan, what comes next) -> {libellus_note} kind=context (the one current state: writing it retires the older)",
+        "A lane goes to review -> give the reviewer the reviewer line of `mem-harness read-only-tools` (it adds the seeded-fault tools) and the review template: {probatio_mutate_diff} {worktree_root, since: \"<base>...HEAD\", targetDir} for the lane, not seeds by hand",
+        "A brief with a long run -> say: start it in the background, at most one wait, then end your turn (you are told when it ends); never a loop of short waits",
         "Before a merge -> {chisel_diff_impact} since the working line; {wikifier_check_changes}",
-        "After a merge -> {stele_index} the changed files; {chisel_update}; {wikifier_record_change}",
+        "After a merge -> {wikifier_record_change} (why the files changed); the Stele, Chisel and Wikifier maps catch up at their next read and say so in the answer",
         "Before a gate or a push -> {trammel_verify_step} on the commit (a clean copy passes, with a receipt)"
       ]
     }

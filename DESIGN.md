@@ -152,6 +152,22 @@ first line of output. Summaries and fixes are clipped to 200 bytes with
 control characters dropped. `harness_status` (each call), `mem-harness
 doctor` and the brief use it.
 
+A map behind HEAD (0.12.0). Chisel 0.27, Wikifier 5.8 and stele-context
+2.7 report it `ready` with `fix: null` and the distance in the summary,
+because their next read catches up first and says so in that answer
+(Chisel `map_refreshed` / `map_age`, Wikifier `map_refreshed`, also on an
+error reply, stele `index_refreshed` / `index_behind`). The brief's
+`start::ready_lines` takes the `; `-part of such a summary that says it
+(`behind`, `changed since`, `changed on disk`, `HEAD is now`, `the next
+lookup`, `the next read`), drops Chisel's `analysed at X, HEAD Y` hashes,
+and shows `- <tool>: ready, <that part>`; nothing the harness writes asks
+for `chisel_update`, `stele_index` or `update_maps` for it. An older tool's
+`stale` (a manual update is still needed there) keeps its line and fix.
+The proxy passes these fields through untouched; none is a `job_id`, so
+none starts a watch (Chisel's `auto_update_job_id` is its own; stele's
+`building` answer for a long refresh is `isError` with a `job_id`, like
+its first index, and the agent is told to call `job_status` itself).
+
 ## Read-only subset (contract C4)
 
 `Catalog::read_only` lists the exposed tools marked
@@ -171,10 +187,30 @@ of `read-only-tools` and a `doctor` warning; `read-only-tools --json`
 gives the whole list. Keeping read-only tools out of the hiding was
 rejected: about half the tools are read-only, so the list would stay long.
 
+The seeded-fault class (0.12.0; field report of 2026-12-11: seeded faults
+are the best review technique and reviewers did them by hand because
+Probatio was not on their list). `catalog::SEEDED_FAULT_TOOLS` names the
+tools a lane reviewer needs that are not read-only, each with what it
+writes: Probatio's `mutate_diff` (its out folder in the worktree and
+mutant trees in Probatio's cache when given `worktree_root` and
+`targetDir`; without them the baseline runs in the package), `mutate_patch`
+(mutant trees in the cache; with `faults` also the worktree's
+`.probatio/faults/`) and `cancel_job` (nothing). `ReadOnly::seeded` holds
+those that are on and listed; `reviewer_line` is `allow_line` plus them.
+`allow_line` stays read-only. `harness_status` and `read-only-tools
+--json` give `reviewer_allow_list` and `seeded_fault_tools`; the text form
+prints the reviewer's line second, with one `#` line per tool saying what
+it writes. A class of its own rather than a wider read-only line: a
+definition built from `allow_list` must keep meaning "writes nothing".
+
 ## Jobs and the inbox (contract C6)
 
 After a backend reply reaches the client, the proxy reads its payload
 (`structuredContent`, else the first text item that is a JSON object).
+Probatio 0.12 answers a finished job with two text items, the table first
+and the JSON second; the reply is passed on unchanged and the payload is
+the JSON item, never the table (a test holds both, through `harness_call`
+too).
 A top-level `job_id` whose `status` is absent, `queued`, `running`,
 `pending` or `started` is watched: a thread calls the backend's own
 `job_status` with `{job_id, waitSeconds: 600}` (`Options::job_wait_s`)
@@ -221,7 +257,12 @@ binary as `NativeTool`s. `harness_ask` scores each route's `question` and
 `phrases` by shared words (lower case, stop words dropped, `-ing`, `-ed`,
 `-es`, `-s` stripped from longer words; a phrase found whole scores more)
 and returns up to three of the matching routes' tools that are in the
-catalog, with their schemas. `harness_template` fills `{tool}` with the
+catalog, with their schemas. A route may name a harness tool: "is the
+index or map up to date" goes to `harness_status` (then `stele_doctor`,
+`chisel_stats`; its `how` names `wikifier_health` too and says the read
+tools refresh a map behind HEAD themselves and say so); such a route is
+left out of the server's instructions, whose first line already names
+`harness_status`. `harness_template` fills `{tool}` with the
 exposed name when it is in the catalog and drops the line otherwise.
 `harness_lint_brief` takes path-like tokens (a `/` or `\`, or `name.ext`),
 with `:12`, `:12-40` or `#L12-L40` ranges, that are files under the project
@@ -272,9 +313,11 @@ user's). `null` or absent is no short list.
   (`Catalog::listing_value`); `doctor` prints the same as lines.
 
 Measured on Windows, debug build, the built-in config with all eleven
-backends installed (profile `lean`): `tools/list` is 135,062 bytes for 157
-tools; with a twelve-tool list, 16,994 bytes for 19 (the 12 and the 7
-harness tools); with `[]`, 3,581 bytes for the 7.
+backends installed (profile `lean`): `tools/list` is 139,655 bytes for 157
+tools; with a twelve-tool list, 16,297 bytes for 19 (the 12 and the 7
+harness tools); with `[]`, 3,547 bytes for the 7. Measured again for
+0.12.0 with this round's tool releases (release build; the size does not
+depend on the build); 0.11.0 measured 135,062, 16,994 and 3,581.
 
 ## Contracts between crates
 
@@ -345,7 +388,7 @@ model knows. Each event does what a hook can do (`mh_hooks::memory`):
 | SubagentStart | `subagent-start` | injects the sub-agent's name, its role card and its brief (saved readiness); records the sub-agent's baseline snapshot and its last-seen time |
 | PreCompact | `pre-compact` | prints instructions for the summary: end with `## Not yet recorded`, one `- <kind>: ...` line per unsaved decision, dead end, question or result |
 | PostCompact | `post-compact` | saves those lines as Libellus notes for `main`, tagged `from-compact` (`brief.save_unrecorded_on_compact`) |
-| Stop, SubagentStop | `stop`, `subagent-stop` | feeds new requests to `libellus spend --stdin`; asks once to save after a turn that changed configuration or rules and saved nothing (or any edit, `nudge_when: edits`); a main-agent turn that only stated a decision leaves a note in the session's state folder, said once by the next UserPromptSubmit; asks a builder for its Claims and Untested lines (unless the hub has a `done` seal of its own made since it started); the main Stop also delivers ended jobs and quiet sub-agents; SubagentStop saves the hand-back and drops the sub-agent's last-seen record, except at a stop to wait on its own background work, which does only the spend feed; `stop_hook_active` lets it stop the second time (`brief.nudge_on_stop`) |
+| Stop, SubagentStop | `stop`, `subagent-stop` | feeds new requests to `libellus spend --stdin`; asks once to save after a turn that changed configuration or rules and saved nothing (or any edit, `nudge_when: edits`); a main-agent turn that only stated a decision leaves a note in the session's state folder, said once by the next UserPromptSubmit; asks a builder for its Claims and Untested lines (unless the hub has a `done` seal of its own made since it started); the main Stop also delivers ended jobs and quiet sub-agents; SubagentStop saves the hand-back and drops the sub-agent's last-seen record, except at a stop to wait on its own background work, which does only the spend feed and restarts its quiet record from the stop with the tasks it waits on; `stop_hook_active` lets it stop the second time (`brief.nudge_on_stop`) |
 
 Hook outside reach goes through `hook::Deps` (commands, readiness, the
 harness folder, the state folder, the spend feed), so tests never touch
@@ -366,6 +409,21 @@ need. A tool's `summary` and `fix` are kept whole up to 1000 characters
 characters, cut at a sentence end naming `harness_status`, and a longer
 `fix` not at all (a call cut short is wrong), naming it.
 
+**Saved readiness states no figure** (0.12.0, field report 2026-12-11
+F3). The briefs that do not run a check (a sub-agent's, `harness_brief`,
+`mem-harness brief`) read `_harness/ready.json` (`start::load_ready_aged`,
+up to `READY_MAX_AGE`, 6 hours) and pass its age in `Extras::ready_age`;
+`start::cached_ready_lines` then puts a map behind HEAD in the `ready:`
+list without its distance, shows an older tool's `stale` with its fix but
+not its summary (it names commits), and ends with "- Readiness as of the
+session start <age> ago: a map behind HEAD is brought up to date by the
+next read call; harness_status asks now." A count or hash from the saved
+check was stale as current after one commit. The live paths keep the
+figures: `harness_status`, `doctor`, and the session start, which has just
+asked. Asking again at a sub-agent's start was not taken: the eleven
+`ready` commands are the larger part of the session start's 230 to 260 ms
+on this PC, against about 160 to 190 ms for a sub-agent's whole start.
+
 **Whole lines or none** (`mh_core::text`, field report of 2026-12-09,
 item 4 of its second entry). Every text the harness puts on one line of a
 brief (an error, a rule's or claim's summary, a log heading, a refused
@@ -374,7 +432,19 @@ shown whole when it fits its room; else cut after the last sentence or
 clause end that fits (`.`, `!`, `?`, `;` before a space), with "(cut;
 <call> gives the rest)"; else left out with "(too long to show; <call>
 gives it)". Nothing ends inside a word. A section that does not fit drops
-whole lines (`assemble`, as before). The tools' own summaries are at most
+whole lines (`assemble`, as before). The brief's heading is never printed
+alone: with no section at all the brief is empty, and when no section fits
+the budget one line under the heading says so. At every budget no `##`
+heading is followed by another heading or by the end, the `#` heading of
+the brief is followed by a `##` section (the first section, Setup, keeps
+its floor when not all can show, so the brief's heading is never followed
+straight by Libellus's own `#` heading), and a "(trimmed; call T for the
+rest)" pointer stands under a heading of T's section: a cut never ends on
+a heading, and a section whose own heading does not fit gets one line that
+names it instead, `- (trimmed: "Claims unverified or refuted" not shown;
+call adsertio_view for it)`. The footer "Verdicts and
+rules above were read just now ..." is printed only when a Relatum rule or
+an Adsertio claim is shown above it (`Section::facts`). The tools' own summaries are at most
 200 characters (Relatum, Libellus, Adsertio), so a cut there is for a
 damaged note.
 
@@ -401,7 +471,14 @@ decision; it cannot see the project's files. The main agent's brief (and
 `DESIGN.md` by default; patterns with `*` are not read), changed more than
 24 hours after the newest state note (`kind: context`) of `main_agent`
 under `.libellus/agents/<main>/notes/**`, newest by `created` then `seq`
-as Libellus orders them. The notes are listed once and read newest-changed
+as Libellus orders them. When that note carries `superseded: true`
+(Libellus 1.9 retired it: a later note replaced it) there is no current
+state and no line; an older state is never taken in its place, as
+Libellus's own brief says "none current". In the brief's trim the
+Libellus section's head, through the first line under `## Current state`
+(`brief::libellus_head`), is kept together: the floor that every section
+gets covers it, and a trim that cannot keep it keeps only the first line
+and the marker, so the state heading never shows without its state. The notes are listed once and read newest-changed
 first, 2 KB each, and the scan stops at the first file older than the best
 note's `created` (a note's file is never older than its creation, with 5 s
 for disagreeing clocks). It runs on its own thread beside the sections.
@@ -438,8 +515,8 @@ own background work stops (SubagentStop fires) and is woken when the work
 reports; Claude Code marks that notification "the result below may be
 interim". Such a stop saves nothing, tells the lead nothing, skips the
 stop check (no builder ask, no save nudge: the agent is not done) and
-keeps the agent's start time; it leaves the quiet watch until its next
-tool call. The agent's own tasks are read from its record's tail (4 MB,
+keeps the agent's start time; its quiet spell starts at the stop and its
+`<agent>.wait` names the tasks it waits on (see the quiet watch). The agent's own tasks are read from its record's tail (4 MB,
 the read the hand-back already made): a `tool_result` whose text opens
 with "Command running in background with ID: X", "Command was moved to the
 background (ID: X)", "Command did not complete within its Ns timeout and
@@ -493,7 +570,17 @@ the hooks use each sub-agent tool call as its heartbeat. SubagentStart and
 every PostToolUse that carries an `agent_id` write
 `<temp>/mem-harness/agents/<session>/<agent>.seen` (`1 TAB <unix seconds>
 TAB <type> TAB <name> TAB <agent id>`, in place, no rename); SubagentStop
-removes it. The main agent's PostToolUse, UserPromptSubmit and Stop run
+removes it. An interim stop (0.12.0) writes it again with the stop's time
+and writes `<agent>.wait`, the task ids it waits on; the agent's next call
+removes `.wait`. A waiting agent past the figure is told only when Vigil
+(`vigil list --session <id> --all --json`, asked only then) does not show
+one of its tasks still running (ended: `gone`, `finished`, `expired`, or
+0.2.0's `..., shell exited <code>`), or when Vigil cannot tell: "no tool
+call since it stopped N minutes ago to wait on its own background work
+(ids); Vigil shows none of it still running, so it may never be woken"
+(or "cannot be seen here"). Before, an interim stop removed the record,
+so an agent never woken after its work ended was never named. The main
+agent's PostToolUse, UserPromptSubmit and Stop run
 the check, at most every 3 minutes (`.check` in the same folder holds the
 last time; the other calls read only that file, or find no folder): each
 record quiet for the figure is told once (`<agent>.told` = `1 <last
@@ -641,7 +728,10 @@ The "Not yet recorded" list is found under that label as a heading of any
 level, a numbered (`8. Not yet recorded:`) or a bold line, any case; fenced
 code is skipped. Inside it, a line that starts with a note kind and a
 colon (bulleted, numbered or bare) is always an item, even when it ends in
-a colon; other bulleted or numbered lines are `context` items. A list
+a colon; other bulleted or numbered lines are `finding` items, and so is
+a `context:` line (0.12.0): from Libellus 1.9 a `context` note is the
+agent's one current state and writing one retires the older, and an
+unsaved line is not a state. A list
 under a heading ends at a heading of the same or a higher level or at a
 numbered label; one under a numbered label ends at any heading or numbered
 label (bold lines inside either are sub-headings); one under a bold label
@@ -800,9 +890,25 @@ has locked; `main` is gated like everyone else (it lifts an area with
 `relatum_append`, the proxy walks the reply's payload (as for jobs:
 `structuredContent`, else the first JSON text item) and collects every
 object with a string `ref` and a string `stamp`, at any depth, in order, a
-ref once. It sends them in one `seal_put {agent_id, items:[{ref, stamp}]}`
-to the hub backend, on a thread of its own after the reply is made: the
-reply is never changed, delayed or failed. Nothing is fed when the hub's
+ref once. It sends them in one `seal_put {agent_id, items:[...]}` to the
+hub backend, on a thread of its own after the reply is made: the reply is
+never changed, delayed or failed. Each item carries the state the note
+has (0.12.0, field report 2026-12-11 F2; before, every item was `{ref,
+stamp}`, so the hub held answered questions, findings and retired states
+as open): `status: open`, or no status (Relatum), is `open`; another
+status is `done` with `delivers: ["<ref>@<stamp>"]`; `superseded: true`
+is `superseded` with `replaced_by`, the note its body's `SUPERSEDED: by
+<id>` names (else done). `seals::plan` also reads Libellus's `retired`
+ids and the `ids` of a resolve by `lane` or `keep`, and a batch's items
+(no status), each with the backend's own `get` before sealing, and seals
+Relatum's `supersede` (`old`, `new`; its server's `structuredContent`
+wraps the reply in `result`) as the old note `superseded` by the new.
+Feeds take a ticket when their write returns and reach the hub in that
+order (`FeedTurn`), so a note's open seal never lands after its resolve.
+`hub::done_seal` (the builder's hand-back) ignores `libellus:` seals: a
+closed note is not a delivery. Adsertio's verdicts are not fed (they are
+computed at each view) and board tasks (`libellus_plan`, `closed`) never
+had seals. Nothing is fed when the hub's
 `seals` group or `seal_put` is switched off. A hub that listed its tools
 without `seal_put` (before 1.5.0) is not called. Every refusal (another
 agent's seal, a bad stamp), call failure or old hub is counted in
@@ -840,12 +946,23 @@ delivers [...]" when `hub_seal_put` is on.
 **Open work in the brief** (0.9.0). The built-in section `hub_open_work`
 (`parse: hub-open-work`, `coordinationhub seals --json --state open
 --limit 6` plus the store flag, `only_if_store: hub`, tool `hub_seal_ls`,
-weight 5) gives `## Open work (CoordinationHub)` and one line, "- Open
+weight 5; `--limit 12` since 0.12.0) gives `## Open work (CoordinationHub)` and one line, "- Open
 work: N open (ref (owner), ...)" with each ref in back-quotes, naming the
 first five (the reply is
-newest first); `N+` and `...` when the hub says `more`. Nothing when none
+newest first); `...` only when more than five are open, and when the hub
+says `more` (older seals than the 12 asked for) the line ends "; older
+ones not checked: hub_seal_ls state=open" once, with no `+` and no count
+implied. Nothing when none
 is open or the hub is older than `seals`; a failure is one line. Refs and
-owners go through `brief::neutralise`. A user config written before 0.9.0
+owners go through `brief::neutralise`. Since 0.12.0 a seal is shown only
+when its note is still open where it lives (`brief::still_open`): a
+`libellus:<agent>/<id>` seal is asked with `libellus get` (all of them at
+once, about 20 ms each on Windows), a `relatum:<id>` seal is read from the
+store (superseded is closed); other refs, and notes that cannot be read,
+are shown as the hub has them. The count is of the seals checked and still
+open; when every listed seal is closed and the hub has more, the line says
+so and names `hub_seal_ls state=open` the same way. This
+covers hubs written before 0.12.0 and notes closed outside the harness. A user config written before 0.9.0
 lacks the entry; add it from `print-config`.
 
 `harness_brief` still runs the sections as commands; the hooks never hold

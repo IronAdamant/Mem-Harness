@@ -21,6 +21,13 @@ pub struct Section {
     /// The tool named in the `(trimmed; ...)` marker.
     pub tool: String,
     pub lines: Vec<String>,
+    /// Leading lines shown together or not at all (at least the first):
+    /// for Libellus's brief, through its state line, so a trim never shows
+    /// the "Current state" heading without the state under it.
+    pub head: usize,
+    /// Rules or verdicts (Relatum rules, Adsertio claims): the footer that
+    /// says to re-read them is printed only when one of these is shown.
+    pub facts: bool,
 }
 
 impl Section {
@@ -29,7 +36,21 @@ impl Section {
             weight,
             tool: tool.to_string(),
             lines,
+            head: 1,
+            facts: false,
         }
+    }
+
+    /// The same section, marked as holding rules or verdicts.
+    pub fn with_facts(mut self, facts: bool) -> Section {
+        self.facts = facts;
+        self
+    }
+
+    /// The same section, its first `head` lines kept together.
+    pub fn with_head(mut self, head: usize) -> Section {
+        self.head = head.max(1);
+        self
     }
 
     fn chars(&self) -> usize {
@@ -43,10 +64,15 @@ impl Section {
 }
 
 impl Section {
-    /// The least room that still shows the section: its first line and the
+    /// The least room that still shows the section: its head lines and the
     /// trim marker (what [`trim`] needs to keep both).
     fn floor(&self) -> usize {
-        let first = self.lines.first().map_or(0, |l| l.chars().count() + 1);
+        let first: usize = self
+            .lines
+            .iter()
+            .take(self.head)
+            .map(|l| l.chars().count() + 1)
+            .sum();
         first + marker(&self.tool).chars().count() + 3
     }
 }
@@ -55,27 +81,81 @@ fn marker(tool: &str) -> String {
     format!("- (trimmed; call {tool} for the rest)")
 }
 
+/// A heading line (`#` or `##` and a space).
+fn is_heading(line: &str) -> bool {
+    line.starts_with("# ") || line.starts_with("## ")
+}
+
+/// The marker for a section whose own heading did not fit: it names the
+/// section in the line itself, since no heading stands above it.
+fn named_marker(sec: &Section) -> String {
+    let name = match sec.lines.first() {
+        Some(l) if is_heading(l) => {
+            let t = l.trim_start_matches('#').trim();
+            let cut: String = t.chars().take(40).collect();
+            format!("\"{cut}\"")
+        }
+        _ => format!("the {} output", sec.tool),
+    };
+    format!("- (trimmed: {name} not shown; call {} for it)", sec.tool)
+}
+
 /// Cut a section at a line boundary to fit `alloc` chars, ending in a
-/// marker. `None` when not even the marker fits.
+/// marker. Its head lines stay together: when they do not all fit, only
+/// the first line is kept before the marker. A cut never leaves a heading
+/// as the last line before the marker, so the marker stands under the last
+/// thing shown. When the first line does not fit with the marker, the
+/// marker alone names the section (a bare marker would read as a line of
+/// the section above it). `None` when not even that fits.
 fn trim(sec: &Section, alloc: usize) -> Option<Vec<String>> {
     if sec.chars() <= alloc {
         return Some(sec.lines.clone());
     }
     let m = marker(&sec.tool);
     // "\n\n" before, "\n" before the marker.
-    let room = alloc.checked_sub(m.chars().count() + 3)?;
-    let mut used = 0;
-    let mut kept = Vec::new();
-    for l in &sec.lines {
-        let c = l.chars().count() + 1;
-        if used + c > room + 1 {
-            break;
+    if let Some(room) = alloc.checked_sub(m.chars().count() + 3) {
+        let mut used = 0;
+        let mut kept = Vec::new();
+        for l in &sec.lines {
+            let c = l.chars().count() + 1;
+            if used + c > room + 1 {
+                break;
+            }
+            used += c;
+            kept.push(l.clone());
         }
-        used += c;
-        kept.push(l.clone());
+        if kept.len() < sec.head.min(sec.lines.len()) {
+            kept.truncate(1);
+        }
+        let floor = sec.head.min(kept.len());
+        while kept.len() > floor.max(1)
+            && kept
+                .last()
+                .is_some_and(|l| l.trim().is_empty() || is_heading(l))
+        {
+            kept.pop();
+        }
+        if !kept.is_empty() {
+            kept.push(m);
+            return Some(kept);
+        }
     }
-    kept.push(m);
-    Some(kept)
+    let named = named_marker(sec);
+    (alloc >= named.chars().count() + 2).then(|| vec![named])
+}
+
+/// The head of a Libellus brief: its lines through the first item under
+/// `## Current state` (the state line, or Libellus 1.9's `- none current`
+/// and `- none shown` lines), which a trim never separates from the
+/// heading. 1 when there is no such section (an error line).
+pub fn libellus_head(lines: &[String]) -> usize {
+    let Some(h) = lines.iter().position(|l| l.trim() == "## Current state") else {
+        return 1;
+    };
+    lines[h + 1..]
+        .iter()
+        .position(|l| l.starts_with("- "))
+        .map_or(1, |i| h + 2 + i)
 }
 
 /// Split `avail` among sections: first each gets its `floors` entry (room
@@ -88,6 +168,15 @@ fn allocate(needs: &[usize], weights: &[usize], floors: &[usize], avail: usize) 
         .map(|(n, f)| (*n).min(*f))
         .collect();
     let total: usize = floors.iter().sum();
+    if total > avail && floors.len() > 1 && floors[0] > 0 && floors[0] <= avail {
+        // Not every section can show: the first one (Setup, which the
+        // heading of the brief opens on) keeps its floor, so the brief's
+        // heading is never followed straight by another section's own
+        // `#` heading; the others share the rest by weight.
+        let mut alloc = vec![floors[0]];
+        alloc.extend(by_weight(&needs[1..], &weights[1..], avail - floors[0]));
+        return alloc;
+    }
     if total == 0 || total > avail {
         return by_weight(needs, weights, avail);
     }
@@ -132,28 +221,52 @@ fn by_weight(needs: &[usize], weights: &[usize], avail: usize) -> Vec<usize> {
 }
 
 /// Pure assembly: header, the non-empty sections trimmed to `budget`
-/// characters in total, footer. Never longer than `budget` unless the
-/// budget cannot hold the header and footer.
+/// characters in total, and the footer when a rule or verdict is shown.
+/// Never longer than `budget` unless the budget cannot hold the header and
+/// one line. Nothing at all when there is no section; the header is never
+/// printed alone (field report 2026-12-11, F7): when no section fits, one
+/// line under it says so.
 pub fn assemble(agent: &str, sections: &[Section], budget: usize) -> String {
     let header = format!("# Mem-Harness brief for {agent}");
     let sections: Vec<&Section> = sections
         .iter()
         .filter(|s| s.lines.iter().any(|l| !l.trim().is_empty()))
         .collect();
-    let fixed = header.chars().count() + 2 + FOOTER.chars().count();
+    if sections.is_empty() {
+        return String::new();
+    }
+    let footer = sections.iter().any(|s| s.facts);
+    let fixed = header.chars().count()
+        + if footer {
+            2 + FOOTER.chars().count()
+        } else {
+            0
+        };
     let needs: Vec<usize> = sections.iter().map(|s| s.chars()).collect();
     let weights: Vec<usize> = sections.iter().map(|s| s.weight).collect();
     let floors: Vec<usize> = sections.iter().map(|s| s.floor()).collect();
     let alloc = allocate(&needs, &weights, &floors, budget.saturating_sub(fixed));
     let mut out = header;
+    let mut shown = 0;
+    let mut facts_shown = false;
     for (s, a) in sections.iter().zip(alloc) {
         if let Some(lines) = trim(s, a) {
+            let m = marker(&s.tool);
+            facts_shown |= s.facts && lines.iter().skip(1).any(|l| l.starts_with("- ") && *l != m);
+            shown += 1;
             out.push_str("\n\n");
             out.push_str(&lines.join("\n"));
         }
     }
-    out.push_str("\n\n");
-    out.push_str(FOOTER);
+    if shown == 0 {
+        out.push_str(&format!(
+            "\n- (trimmed: {budget} characters hold none of this brief's sections; raise brief.budget_chars, or call harness_status and libellus_brief)"
+        ));
+    }
+    if facts_shown {
+        out.push_str("\n\n");
+        out.push_str(FOOTER);
+    }
     out
 }
 
@@ -493,10 +606,74 @@ fn run_section(
         "adsertio-claims" => claims_lines(&label(spec), res),
         "chisel-issues" => text_section_lines(&label(spec), &spec.tool, CHISEL_HEADING, res),
         "hub-plan" => crate::hub::plan_lines(&label(spec), res, agent != cfg.main_agent),
-        "hub-open-work" => crate::hub::open_work_lines(&label(spec), res),
+        "hub-open-work" => {
+            let check = |refs: &[String]| still_open(cfg, project, timeout, run, refs);
+            crate::hub::open_work_lines(&label(spec), res, &check)
+        }
         "text" => text_section_lines(&spec.name, &spec.tool, &spec.heading, res),
         other => Some(vec![format!("- {}: unknown parse {other:?}", spec.name)]),
     }
+}
+
+/// Whether each open seal's note is still open where it lives, for the
+/// "Open work" section: a `libellus:<agent>/<id>` note is asked with
+/// `libellus get` (all at once, about 20 ms each), a `relatum:<id>` note is
+/// read from its store (superseded is closed); anything else, or a note
+/// that cannot be read, is shown as the hub has it.
+fn still_open(
+    cfg: &Config,
+    project: &Path,
+    timeout: Duration,
+    run: &Runner,
+    refs: &[String],
+) -> Vec<bool> {
+    let relatum = || match cfg_store(&cfg.stores, "relatum") {
+        Some(st) => crate::stores::locate(project, st).ok().flatten(),
+        None => mh_adapters::relatum::store_dir(project),
+    };
+    std::thread::scope(|s| {
+        let handles: Vec<_> = refs
+            .iter()
+            .map(|r| {
+                s.spawn(move || {
+                    if let Some(rest) = r.strip_prefix("libellus:") {
+                        let Some((agent, id)) = rest.split_once('/') else {
+                            return true;
+                        };
+                        let args = ["get", "--agent", agent, "--id", id];
+                        let Ok(o) = run("libellus", &args, project, timeout) else {
+                            return true;
+                        };
+                        let Ok(v) = mh_json::parse(o.stdout.trim()) else {
+                            return true;
+                        };
+                        if o.code != Some(0) {
+                            return true;
+                        }
+                        let closed = v.get("superseded").and_then(Value::as_bool) == Some(true)
+                            || v.get("status")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| s != "open");
+                        return !closed;
+                    }
+                    if let Some(id) = r.strip_prefix("relatum:") {
+                        let Some(store) = relatum() else {
+                            return true;
+                        };
+                        return match mh_adapters::relatum::read_note(&store, id) {
+                            Ok(Some(n)) => n.status != "superseded" && n.superseded_by.is_none(),
+                            _ => true,
+                        };
+                    }
+                    true
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or(true))
+            .collect()
+    })
 }
 
 /// The Setup section: readiness (when known), stores `harness_init` would
@@ -506,6 +683,7 @@ fn setup_section(
     cfg: &Config,
     project: &Path,
     ready: Option<&[crate::ready::Readiness]>,
+    ready_age: Option<u64>,
     more: &[String],
 ) -> Option<Section> {
     let mut absent = Vec::new();
@@ -526,7 +704,10 @@ fn setup_section(
         }
     }
     if let Some(list) = ready {
-        lines.extend(crate::start::ready_lines(cfg, list));
+        lines.extend(match ready_age {
+            Some(age) => crate::start::cached_ready_lines(cfg, list, age),
+            None => crate::start::ready_lines(cfg, list),
+        });
     }
     if !absent.is_empty() {
         lines.push(match ready {
@@ -573,6 +754,9 @@ pub struct Extras<'a> {
     /// Readiness, run concurrently with the sections (a fresh check at
     /// session start, the saved one for other briefs).
     pub ready: Option<&'a ReadyFn<'a>>,
+    /// How old `ready`'s answer is, in seconds, when it is the saved check
+    /// rather than a fresh one: its lines then state no distance or commit.
+    pub ready_age: Option<u64>,
     /// Lines under `## Since last session`: jobs that ended while nobody
     /// asked, last session's calls.
     pub news: Vec<String>,
@@ -624,7 +808,18 @@ pub fn compose_brief_extras(
                 let lines = h
                     .join()
                     .unwrap_or_else(|_| Some(vec![format!("- {}: section panicked", spec.name)]))?;
-                Some(Section::new(spec.weight, &spec.tool, lines))
+                let head = match spec.parse.as_str() {
+                    "libellus" => libellus_head(&lines),
+                    _ => 1,
+                };
+                // Rules or verdicts under their heading (not an error line).
+                let facts = matches!(spec.parse.as_str(), "relatum-rules" | "adsertio-claims")
+                    && lines.first().is_some_and(|l| l.starts_with("## "));
+                Some(
+                    Section::new(spec.weight, &spec.tool, lines)
+                        .with_head(head)
+                        .with_facts(facts),
+                )
             })
             .collect();
         ready = check.and_then(|h| h.join().ok());
@@ -634,7 +829,13 @@ pub fn compose_brief_extras(
     });
     more.extend(drift);
     let mut sections: Vec<Section> = Vec::new();
-    sections.extend(setup_section(cfg, project, ready.as_deref(), &more));
+    sections.extend(setup_section(
+        cfg,
+        project,
+        ready.as_deref(),
+        extras.ready_age,
+        &more,
+    ));
     if !extras.news.is_empty() {
         let mut lines = vec![NEWS_HEADING.to_string()];
         lines.extend(extras.news.iter().cloned());
@@ -651,10 +852,11 @@ pub fn compose_brief_extras(
 /// readiness the last session start saved (when it is recent).
 pub fn compose_brief(cfg: &Config, project: &Path, agent: &str) -> String {
     let saved = mh_core::inbox::harness_dir(project)
-        .and_then(|h| crate::start::load_ready(&h, crate::start::READY_MAX_AGE));
-    let f = || saved.clone().unwrap_or_default();
+        .and_then(|h| crate::start::load_ready_aged(&h, crate::start::READY_MAX_AGE));
+    let f = || saved.clone().map(|(l, _)| l).unwrap_or_default();
     let extras = Extras {
         ready: saved.as_ref().map(|_| &f as &ReadyFn),
+        ready_age: saved.as_ref().map(|(_, age)| *age),
         ..Extras::default()
     };
     compose_brief_extras(cfg, project, agent, &run_command, &extras)
@@ -673,8 +875,8 @@ mod tests {
     fn all(n: [usize; 4]) -> Vec<Section> {
         vec![
             sec(50, "libellus_brief", n[0]),
-            sec(20, "relatum_ls", n[1]),
-            sec(20, "adsertio_view", n[2]),
+            sec(20, "relatum_ls", n[1]).with_facts(n[1] > 0),
+            sec(20, "adsertio_view", n[2]).with_facts(n[2] > 0),
             sec(10, "issues", n[3]),
         ]
     }
@@ -742,6 +944,54 @@ mod tests {
         assert!(out.contains("call libellus_brief"));
     }
 
+    /// Libellus 1.9's brief (state line as its 1.9.0 build writes it, then
+    /// project lines and old questions): at any budget the brief shows the
+    /// state line whole under its heading or shows neither, and once the
+    /// floors fit it shows the state line first.
+    #[test]
+    fn the_state_line_is_never_cut_from_its_heading() {
+        let state = "- none current: the last state note, state-two, was retired by a later note (2h old). Read it with libellus_get --id state-two; write a fresh state with libellus_note --kind context.";
+        let mut lines: Vec<String> = [
+            "# Libellus brief for main",
+            "",
+            "## Current state",
+            state,
+            "",
+            "## Board",
+            "- project order-1211: the order of 2026-12-11, 4 open (2h)",
+            "- project order-1204: the order of 2026-12-04, 11 open (7d, possibly stale: no change for 3d or more, not shown as work)",
+            "",
+            "## Open questions (2 fresh, 40 over 3d)",
+        ]
+        .iter()
+        .map(|l| l.to_string())
+        .collect();
+        lines.extend((0..60).map(|i| {
+            format!("- q{i}: an open question with enough words to take room (5d) [lane l{i}]")
+        }));
+        assert_eq!(libellus_head(&lines), 4);
+        let lib = Section::new(50, "libellus_brief", lines).with_head(4);
+        let mut secs = vec![lib];
+        secs.extend(all([0, 100, 100, 100]).into_iter().skip(1));
+        let mut shown = 0;
+        for budget in (300..4000).step_by(7) {
+            let out = assemble("main", &secs, budget);
+            assert!(out.chars().count() <= budget.max(200), "{budget}");
+            if out.contains("## Current state") {
+                assert!(
+                    out.contains(&format!("## Current state\n{state}\n")),
+                    "budget {budget}: the heading without its state line:\n{out}"
+                );
+                shown += 1;
+            }
+        }
+        assert!(shown > 400, "{shown}");
+        // Floors fit: the state line is there.
+        assert!(assemble("main", &secs, 1500).contains(state));
+        // No Current state section: the head is the first line.
+        assert_eq!(libellus_head(&["- libellus: failed".to_string()]), 1);
+    }
+
     #[test]
     fn empty_sections_are_skipped() {
         let s = vec![
@@ -750,7 +1000,7 @@ mod tests {
             sec(10, "issues", 1),
         ];
         let out = assemble("a", &s, 1000);
-        assert_eq!(out.matches("\n\n").count(), 2, "{out}");
+        assert_eq!(out.matches("\n\n").count(), 1, "{out}");
         assert!(out.contains("## issues"));
     }
 
@@ -758,7 +1008,168 @@ mod tests {
     fn tiny_budget_drops_sections() {
         let out = assemble("main", &all([5, 5, 5, 5]), 10);
         assert!(!out.contains("##"));
-        assert!(out.ends_with(FOOTER));
+        assert!(out.contains("hold none of this brief's sections"), "{out}");
+        assert!(!out.contains(FOOTER), "no rule or verdict is shown");
+    }
+
+    /// Field report 2026-12-11 (F7): the footer about verdicts and rules
+    /// was printed with none above it, and a small budget left the brief's
+    /// heading with nothing under it.
+    #[test]
+    fn the_footer_needs_a_rule_or_verdict_and_the_heading_is_never_alone() {
+        let plain = vec![sec(50, "libellus_brief", 3), sec(5, "harness_status", 2)];
+        let out = assemble("main", &plain, 8000);
+        assert!(!out.contains(FOOTER), "{out}");
+        assert!(
+            out.ends_with("- harness_status line 1 with some padding text"),
+            "{out}"
+        );
+        let mut with = plain.clone();
+        with.push(sec(20, "relatum_ls", 2).with_facts(true));
+        assert!(assemble("main", &with, 8000).ends_with(FOOTER));
+        // A rule section trimmed to its heading and marker shows no rule.
+        let out = assemble("main", &with, 330);
+        if !out.contains("- relatum_ls line") {
+            assert!(!out.contains(FOOTER), "{out}");
+        }
+        // No section at all: nothing, not a heading.
+        assert_eq!(assemble("main", &[], 600), "");
+        assert_eq!(
+            assemble("main", &[Section::new(5, "x", vec![" ".into()])], 600),
+            ""
+        );
+        // Every budget: the heading always has a line under it.
+        for budget in (0..1200).step_by(3) {
+            let out = assemble("main", &all([30, 3, 3, 3]), budget);
+            let mut lines = out.lines();
+            assert_eq!(lines.next(), Some("# Mem-Harness brief for main"));
+            assert!(
+                lines.any(|l| !l.trim().is_empty()),
+                "budget {budget}: heading alone:\n{out}"
+            );
+        }
+    }
+
+    /// A store as a session sees it: setup lines, a Libellus brief (state,
+    /// board, questions), Relatum rules, Adsertio claims, Chisel issues.
+    fn full_store() -> Vec<Section> {
+        let lines = |head: &str, n: usize, what: &str| -> Vec<String> {
+            let mut v = vec![head.to_string()];
+            v.extend(
+                (0..n).map(|i| format!("- {what} {i}: a line with enough words to take room")),
+            );
+            v
+        };
+        let mut lib: Vec<String> = [
+            "# Libellus brief for main",
+            "",
+            "## Current state",
+            "- state/main-two: the state note, written 1h ago, says what is half done and what is next",
+            "",
+            "## Board",
+        ]
+        .iter()
+        .map(|l| l.to_string())
+        .collect();
+        lib.extend(
+            (0..4).map(|i| format!("- project order-{i}: the order of the day, {i} open (2h)")),
+        );
+        lib.push(String::new());
+        lib.push("## Open questions (9 fresh)".to_string());
+        lib.extend(
+            (0..9).map(|i| format!("- q{i}: an open question with enough words (5d) [lane l{i}]")),
+        );
+        vec![
+            Section::new(5, "harness_status", lines("## Setup", 4, "setup")),
+            Section::new(50, "libellus_brief", lib).with_head(4),
+            Section::new(20, "relatum_get", lines("## Rules (Relatum)", 8, "rule"))
+                .with_facts(true),
+            Section::new(
+                20,
+                "adsertio_view",
+                lines("## Claims unverified or refuted", 5, "claim"),
+            )
+            .with_facts(true),
+            Section::new(
+                10,
+                "chisel_issues",
+                lines("## Open test issues", 3, "issue"),
+            ),
+        ]
+    }
+
+    /// The shape rule, read off the text alone: no heading is followed by
+    /// the end or by another heading (only the brief's own `#` title may
+    /// stand over a `##` section), and a `(trimmed; call T ...)` pointer
+    /// has a heading of T's section above it, unless the line names its
+    /// section itself (`(trimmed: "Claims ..." not shown; ...)`).
+    fn shape_faults(out: &str, secs: &[Section]) -> Vec<String> {
+        let lines: Vec<&str> = out.lines().collect();
+        let mut faults = Vec::new();
+        let mut above: Option<&str> = None;
+        for (i, l) in lines.iter().enumerate() {
+            if is_heading(l) {
+                let next = lines[i + 1..].iter().find(|n| !n.trim().is_empty());
+                match next {
+                    None => faults.push(format!("{l:?} ends the brief")),
+                    Some(n) if is_heading(n) && !(l.starts_with("# ") && n.starts_with("## ")) => {
+                        faults.push(format!("{l:?} is followed by the heading {n:?}"))
+                    }
+                    _ => {}
+                }
+                above = Some(l);
+            }
+            if let Some(tool) = l
+                .strip_prefix("- (trimmed; call ")
+                .and_then(|r| r.strip_suffix(" for the rest)"))
+            {
+                let owns = |h: &str| {
+                    secs.iter()
+                        .any(|s| s.tool == tool && s.lines.iter().any(|x| x == h))
+                };
+                if !above.is_some_and(owns) {
+                    faults.push(format!("{l:?} stands under {above:?}"));
+                }
+            }
+        }
+        faults
+    }
+
+    /// Re-run of the combined test (N1): at budgets of 500 and 600 the
+    /// brief's heading had nothing under it (Setup dropped, the Libellus
+    /// section's own `#` heading next), and a bare "(trimmed; ...)" sat
+    /// under the rules without the "## Claims" heading it belonged to.
+    #[test]
+    fn no_budget_leaves_a_heading_alone_or_a_pointer_under_the_wrong_one() {
+        let secs = full_store();
+        let mut cut = 0;
+        for budget in (200..=2000).step_by(50).chain((150..2600).step_by(7)) {
+            let out = assemble("main", &secs, budget);
+            let faults = shape_faults(&out, &secs);
+            assert!(faults.is_empty(), "budget {budget}: {faults:?}\n{out}");
+            cut += out.contains("(trimmed") as usize;
+        }
+        assert!(cut > 100, "the sweep must cut: {cut}");
+        // The two reported budgets, by name.
+        for budget in [500, 600] {
+            let out = assemble("main", &secs, budget);
+            assert!(
+                out.starts_with("# Mem-Harness brief for main\n\n## Setup\n"),
+                "{budget}: {out}"
+            );
+        }
+        let out = assemble("main", &secs, 500);
+        assert!(
+            !out.contains("\n- (trimmed; call adsertio_view")
+                || out.contains("## Claims unverified or refuted\n- (trimmed; call adsertio_view"),
+            "{out}"
+        );
+        // Budgets 0 to 200 keep the brief's shape too.
+        for budget in 0..200 {
+            let out = assemble("main", &secs, budget);
+            let faults = shape_faults(&out, &secs);
+            assert!(faults.is_empty(), "budget {budget}: {faults:?}\n{out}");
+        }
     }
 
     fn ok(stdout: &str) -> Result<CmdOut, String> {
@@ -1047,10 +1458,8 @@ mod tests {
         let out = compose_brief_with(&cfg, &dir, "main", &runner);
         assert_eq!(
             out,
-            format!(
-                "# Mem-Harness brief for main\n\n## todo heading\n- one\n- two\n\n\
-- broken: broken-cli not found on PATH\n\n{FOOTER}"
-            )
+            "# Mem-Harness brief for main\n\n## todo heading\n- one\n- two\n\n\
+- broken: broken-cli not found on PATH"
         );
         let r = text_section_lines("x", "x_tool", "## X", fail("error: bad flag"));
         assert_eq!(r.unwrap(), ["- x: bad flag"]);

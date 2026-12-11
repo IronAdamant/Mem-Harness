@@ -28,6 +28,26 @@ pub enum Target {
 /// [`ReadOnly::not_listed_line`] names.
 const NOT_LISTED_SHOWN: usize = 8;
 
+/// The tools a reviewer needs that are not read-only: Probatio's seeded
+/// faults, for a lane reviewer (field report of 2026-12-11: "seeded faults
+/// are the most valuable review technique ... and reviewers do them by
+/// hand"). Each is (backend, its own tool name, what it writes). They are
+/// kept out of [`ReadOnly::allow_line`], which stays read-only, and added
+/// by [`ReadOnly::reviewer_line`].
+pub const SEEDED_FAULT_TOOLS: &[(&str, &str, &str)] = &[
+    (
+        "probatio",
+        "mutate_diff",
+        "with worktree_root and targetDir: its out folder in the worktree (.probatio/diff/) and mutant trees in Probatio's cache; targetDir is only read. Without them the baseline runs in the package and writes its target/",
+    ),
+    (
+        "probatio",
+        "mutate_patch",
+        "mutant trees in Probatio's cache; with faults also the worktree's .probatio/faults/",
+    ),
+    ("probatio", "cancel_job", "nothing: it stops a Probatio job"),
+];
+
 /// The read-only subset of the catalog (see [`Catalog::read_only`]).
 pub struct ReadOnly {
     /// `harness` first, then each backend, with its read-only exposed names.
@@ -40,6 +60,9 @@ pub struct ReadOnly {
     /// agent definition cannot name them, so they are not in
     /// [`ReadOnly::allow_line`].
     pub not_listed: Vec<String>,
+    /// The [`SEEDED_FAULT_TOOLS`] that are on and listed: (exposed name,
+    /// what it writes).
+    pub seeded: Vec<(String, String)>,
 }
 
 impl ReadOnly {
@@ -54,6 +77,26 @@ impl ReadOnly {
             }
         }
         format!("tools: {}", parts.join(", "))
+    }
+
+    /// The line for a reviewer that seeds faults: [`ReadOnly::allow_line`]
+    /// plus the seeded-fault tools, which are not read-only (each writes
+    /// only Probatio's cache and its own out folder in the worktree).
+    pub fn reviewer_line(&self) -> String {
+        let mut line = self.allow_line();
+        for (n, _) in &self.seeded {
+            line.push_str(&format!(", mcp__{}__{n}", self.server));
+        }
+        line
+    }
+
+    /// `{<exposed name>: <what it writes>}` of the seeded-fault tools.
+    pub fn seeded_value(&self) -> Value {
+        let mut v = Value::obj(vec![]);
+        for (n, w) in &self.seeded {
+            v.set(n, Value::str(w.clone()));
+        }
+        v
     }
 
     /// The line that says which read-only tools the short list hides,
@@ -208,6 +251,7 @@ impl Catalog {
             .collect();
         let mut annotated = vec![false; backends.len()];
         let mut not_listed = Vec::new();
+        let mut seeded = Vec::new();
         for def in &self.tools {
             let Some(name) = def.get("name").and_then(Value::as_str) else {
                 continue;
@@ -217,6 +261,14 @@ impl Catalog {
                 Some(_) => 0,
                 None => continue,
             };
+            if let Some(Target::Backend(i, own)) = self.targets.get(name) {
+                let writes = SEEDED_FAULT_TOOLS
+                    .iter()
+                    .find(|(b, t, _)| backends.get(*i) == Some(b) && own == t);
+                if let (Some((_, _, w)), true) = (writes, self.listed_names.contains(name)) {
+                    seeded.push((name.to_string(), w.to_string()));
+                }
+            }
             let hint = def.get("annotations").and_then(|a| a.get("readOnlyHint"));
             if slot > 0 && hint.is_some() {
                 annotated[slot - 1] = true;
@@ -253,6 +305,7 @@ impl Catalog {
             unknown,
             server: cfg.server_name.clone(),
             not_listed,
+            seeded,
         }
     }
 
@@ -362,6 +415,7 @@ mod tests {
             unknown: Vec::new(),
             server: "mem-harness".into(),
             not_listed: (0..n).map(|i| format!("t_{i}")).collect(),
+            seeded: Vec::new(),
         };
         assert_eq!(ro(0).not_listed_line(), None);
         assert_eq!(

@@ -235,43 +235,86 @@ pub fn seen(record: &str) -> Seen {
     s
 }
 
-/// The ids Vigil shows ended (`gone`, `finished`, `expired`) for the
-/// session, from `vigil list --session <id> --all --json`. Empty when Vigil
-/// is not configured, not installed or does not answer.
-fn vigil_ended(cfg: &Config, project: &Path, session: &str, run: &Runner) -> Vec<String> {
-    let Some(b) = cfg.backend("vigil") else {
-        return Vec::new();
-    };
+/// Vigil's groups of the session as (id, state), from `vigil list
+/// --session <id> --all --json`. None when Vigil is not configured, not
+/// installed or does not answer.
+fn vigil_groups(
+    cfg: &Config,
+    project: &Path,
+    session: &str,
+    run: &Runner,
+) -> Option<Vec<(String, String)>> {
+    let b = cfg.backend("vigil")?;
     let program = b
         .ready
         .as_ref()
         .and_then(|r| r.command.first().cloned())
         .unwrap_or_else(|| b.command.clone());
     if program.is_empty() || session.is_empty() {
-        return Vec::new();
+        return None;
     }
     let args = ["list", "--session", session, "--all", "--json"];
-    let Ok(out) = run(&program, &args, project, VIGIL_TIMEOUT) else {
-        return Vec::new();
-    };
+    let out = run(&program, &args, project, VIGIL_TIMEOUT).ok()?;
     if out.code != Some(0) {
-        return Vec::new();
+        return None;
     }
-    let Ok(v) = mh_json::parse(out.stdout.trim()) else {
-        return Vec::new();
-    };
-    v.get("groups")
-        .and_then(Value::as_array)
+    let v = mh_json::parse(out.stdout.trim()).ok()?;
+    Some(
+        v.get("groups")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|g| {
+                let id = g.get("id").and_then(Value::as_str)?;
+                let state = g.get("state").and_then(Value::as_str).unwrap_or("");
+                Some((id.to_string(), state.to_string()))
+            })
+            .collect(),
+    )
+}
+
+/// A Vigil state that means the task has ended: `gone`, `finished`,
+/// `expired`, or Vigil 0.2.0's `..., shell exited <code>` (its shell has
+/// exited, so the host has told its agent; what it started may still run,
+/// but nobody waits on that).
+fn ended_state(state: &str) -> bool {
+    ["gone", "finished", "expired"]
+        .iter()
+        .any(|p| state.starts_with(p))
+        || state.contains("shell exited")
+}
+
+/// The ids Vigil shows ended (`gone`, `finished`, `expired`) for the
+/// session. Empty when Vigil is not configured, not installed or does not
+/// answer.
+fn vigil_ended(cfg: &Config, project: &Path, session: &str, run: &Runner) -> Vec<String> {
+    vigil_groups(cfg, project, session, run)
+        .unwrap_or_default()
         .into_iter()
-        .flatten()
-        .filter(|g| {
-            let state = g.get("state").and_then(Value::as_str).unwrap_or("");
-            ["gone", "finished", "expired"]
-                .iter()
-                .any(|p| state.starts_with(p))
-        })
-        .filter_map(|g| g.get("id").and_then(Value::as_str).map(str::to_string))
+        .filter(|(_, state)| ended_state(state))
+        .map(|(id, _)| id)
         .collect()
+}
+
+/// Whether any of `ids` (tasks a sub-agent stopped to wait on) still runs,
+/// by Vigil's list of the session: `Some(true)` when Vigil lists one in a
+/// state that has not ended (any of 0.2.0's states, `polling` among its
+/// findings, counts as not ended), `Some(false)` when it answered and
+/// lists none of them so, `None` when Vigil cannot tell (not configured,
+/// not installed, no answer).
+pub fn vigil_runs(
+    cfg: &Config,
+    project: &Path,
+    session: &str,
+    ids: &[String],
+    run: &Runner,
+) -> Option<bool> {
+    let groups = vigil_groups(cfg, project, session, run)?;
+    Some(
+        groups
+            .iter()
+            .any(|(id, state)| ids.contains(id) && !ended_state(state)),
+    )
 }
 
 /// The agent's own background tasks still running at this stop (see the
@@ -452,6 +495,33 @@ pub(crate) mod tests {
         assert_eq!(
             live(&cfg, Path::new("."), &v, &rec, T0, &no_vigil),
             ["bwhbz6krd", "bycnorbqm"]
+        );
+        // Vigil 0.2.0's states: a task whose shell exited has ended; a wait
+        // held busy beside its owner's task, a remote watcher and the
+        // `polling` finding's agents are still running.
+        let v020 = |_: &str, _: &[&str], _: &Path, _: Duration| {
+            Ok(crate::CmdOut {
+                code: Some(0),
+                stdout: r#"{"groups":[{"id":"bwhbz6krd","state":"idle, shell exited 0"},{"id":"bycnorbqm","state":"busy, beside bwhbz6krd"}],"findings":[{"kind":"polling","id":"a1"}]}"#.into(),
+                stderr: String::new(),
+            })
+        };
+        assert_eq!(
+            live(&cfg, Path::new("."), &v, &rec, T0, &v020),
+            ["bycnorbqm"]
+        );
+        let ids = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            vigil_runs(&cfg, Path::new("."), "s1", &ids(&["bwhbz6krd"]), &v020),
+            Some(false)
+        );
+        assert_eq!(
+            vigil_runs(&cfg, Path::new("."), "s1", &ids(&["bycnorbqm"]), &v020),
+            Some(true)
+        );
+        assert_eq!(
+            vigil_runs(&cfg, Path::new("."), "s1", &ids(&["b1"]), &no_vigil),
+            None
         );
         let mut off = cfg.clone();
         off.backends.retain(|b| b.name != "vigil");

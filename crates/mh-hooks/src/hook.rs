@@ -223,12 +223,15 @@ fn note_path(v: &Value, deps: &Deps) -> Option<PathBuf> {
 
 /// What the main agent hears unasked: jobs that ended, then sub-agents of
 /// its session that have gone quiet (checked at most every few minutes).
-fn main_news(cfg: &Config, v: &Value, deps: &Deps) -> Option<String> {
+fn main_news(cfg: &Config, project: &Path, v: &Value, deps: &Deps) -> Option<String> {
+    let session = session_of(v);
+    let runs = |ids: &[String]| crate::background::vigil_runs(cfg, project, session, ids, deps.run);
     let quiet = crate::quiet::check(
         &deps.state,
-        session_of(v),
+        session,
         cfg.brief.quiet_minutes,
         deps.now,
+        &runs,
     );
     let parts: Vec<String> = jobs_text(deps).into_iter().chain(quiet).collect();
     (!parts.is_empty()).then(|| parts.join("\n\n"))
@@ -252,12 +255,12 @@ fn lead_news(v: &Value, deps: &Deps) -> Option<String> {
 /// going once to hear them (the owner's rule: news reaches the agent
 /// unasked), added to the save nudge when there is one. Each piece of news
 /// is taken or marked told as it is said, so it blocks one stop only.
-fn with_news(cfg: &Config, out: String, stdin: &str, deps: &Deps) -> String {
+fn with_news(cfg: &Config, project: &Path, out: String, stdin: &str, deps: &Deps) -> String {
     let v = mh_json::parse(stdin.trim()).unwrap_or(Value::Null);
     if v.get("stop_hook_active").and_then(Value::as_bool) == Some(true) {
         return out;
     }
-    let Some(jobs) = main_news(cfg, &v, deps) else {
+    let Some(jobs) = main_news(cfg, project, &v, deps) else {
         return out;
     };
     let mut o = mh_json::parse(&out).unwrap_or_else(|_| Value::obj(vec![]));
@@ -284,7 +287,7 @@ fn post_tool(cfg: &Config, project: &Path, stdin: &str, deps: &Deps) -> String {
     let agent = field("agent_id");
     let mut parts = Vec::new();
     if agent.is_empty() {
-        parts.extend(main_news(cfg, &v, deps));
+        parts.extend(main_news(cfg, project, &v, deps));
         parts.extend(lead_news(&v, deps));
     } else if cfg.brief.quiet_minutes > 0 {
         let (session, kind) = (field("session_id"), field("agent_type"));
@@ -388,6 +391,7 @@ fn session_start(cfg: &Config, project: &Path, stdin: &str, deps: &Deps) -> Stri
     };
     let extras = Extras {
         ready: Some(&check),
+        ready_age: None,
         news,
         setup: Some(&register),
         max_chars: Some(BRIEF_ROOM),
@@ -431,7 +435,7 @@ fn hook_reply(
             record_baseline(cfg, project, stdin, false);
             let v = mh_json::parse(stdin.trim()).unwrap_or(Value::Null);
             let note = note_path(&v, deps).and_then(|p| crate::memory::take_note(&p));
-            let parts: Vec<String> = main_news(cfg, &v, deps)
+            let parts: Vec<String> = main_news(cfg, project, &v, deps)
                 .into_iter()
                 .chain(lead_news(&v, deps))
                 .chain(note)
@@ -458,10 +462,11 @@ fn hook_reply(
             let saved = deps
                 .harness
                 .as_ref()
-                .and_then(|h| crate::start::load_ready(h, crate::start::READY_MAX_AGE));
-            let f = || saved.clone().unwrap_or_default();
+                .and_then(|h| crate::start::load_ready_aged(h, crate::start::READY_MAX_AGE));
+            let f = || saved.clone().map(|(l, _)| l).unwrap_or_default();
             let extras = Extras {
                 ready: saved.as_ref().map(|_| &f as &crate::brief::ReadyFn),
+                ready_age: saved.as_ref().map(|(_, age)| *age),
                 ..Extras::default()
             };
             let v = mh_json::parse(stdin.trim()).unwrap_or(Value::Null);
@@ -519,7 +524,7 @@ fn hook_reply(
                 note.as_deref(),
                 None,
             )?;
-            Ok(with_news(cfg, out, stdin, deps))
+            Ok(with_news(cfg, project, out, stdin, deps))
         }
         "subagent-stop" => {
             let v = mh_json::parse(stdin.trim()).unwrap_or(Value::Null);
@@ -533,8 +538,18 @@ fn hook_reply(
             // for the stop after that work reports.
             let report =
                 match crate::handback::at_stop(cfg, project, &deps.state, &v, deps.now, deps.run) {
-                    crate::handback::AtStop::Interim(_) => {
-                        crate::quiet::waiting(&deps.state, session_of(&v), id);
+                    crate::handback::AtStop::Interim(tasks) => {
+                        if cfg.brief.quiet_minutes > 0 {
+                            let kind = v.get("agent_type").and_then(Value::as_str).unwrap_or("");
+                            crate::quiet::waiting(
+                                &deps.state,
+                                session_of(&v),
+                                id,
+                                kind,
+                                &tasks,
+                                deps.now,
+                            );
+                        }
                         feed_spend(cfg, project, stdin, true, deps);
                         return Ok("{}".to_string());
                     }
@@ -660,6 +675,15 @@ mod tests {
             vec![
                 rd("stele", Some(false), "empty", "0 documents indexed"),
                 rd("hub", Some(true), "ready", "1 agent"),
+                Readiness {
+                    fix: None,
+                    ..rd(
+                        "chisel",
+                        Some(true),
+                        "ready",
+                        "3 commits; analysed at 25311c8a66, HEAD a38708367b, 2 commits behind, the next read call brings it up to date",
+                    )
+                },
                 rd(
                     "libellus",
                     Some(true),
@@ -734,6 +758,19 @@ mod tests {
         );
         assert!(sub.contains("- stele: builds on first use"), "{sub}");
         assert!(!sub.contains("Since last session"), "{sub}");
+        // F3 (2026-12-11): the session start, which has just asked, gives
+        // the distance; the saved check behind a sub-agent's brief does not,
+        // and says how old it is.
+        assert!(
+            t.contains("- chisel: ready, 2 commits behind, the next read call"),
+            "{t}"
+        );
+        assert!(!sub.contains("commits behind"), "{sub}");
+        assert!(sub.contains("- ready: hub, chisel;"), "{sub}");
+        assert!(
+            sub.contains("- Readiness as of the session start under a minute ago: a map behind HEAD is brought up to date by the next read call; harness_status asks now."),
+            "{sub}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1175,8 +1212,9 @@ mod tests {
                 t.contains("- (trimmed; call big_tool for the rest)"),
                 "{event}"
             );
+            // No rule or verdict above: no footer about them (F7).
             assert!(
-                t.ends_with("instead of repeating them from memory."),
+                t.ends_with("- (trimmed; call big_tool for the rest)"),
                 "{event}"
             );
             assert!(!t.contains("more lines left out"), "{event}");

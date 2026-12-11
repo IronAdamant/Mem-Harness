@@ -43,6 +43,15 @@ struct Fake {
     job_end: Mutex<Option<String>>,
     /// Fixed answers: (tool, text, isError).
     canned: Mutex<Vec<(String, String, bool)>>,
+    /// Fixed answers by the call's `id` argument: (tool, id, text).
+    by_id: Mutex<Vec<(String, String, String)>>,
+    /// Milliseconds a `by_id` answer waits before it is given.
+    by_id_delay: AtomicU32,
+    /// Fixed whole results: (tool, result JSON).
+    raw: Mutex<Vec<(String, String)>>,
+    /// When set, an ended `job_status` answers with this result JSON
+    /// (`{id}` and `{end}` filled in) instead of one JSON text block.
+    job_raw: Mutex<Option<String>>,
 }
 
 fn tool(name: &str) -> Value {
@@ -136,6 +145,19 @@ impl Backend for Fake {
                 ])]),
             )]))
         };
+        let id = arguments.get("id").and_then(Value::as_str).unwrap_or("");
+        let keyed = self
+            .by_id
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(t, i, _)| t == tool && i == id)
+            .map(|(_, _, x)| x.clone());
+        if let Some(x) = keyed {
+            let ms = self.by_id_delay.load(Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(u64::from(ms)));
+            return text(x);
+        }
         let canned = self
             .canned
             .lock()
@@ -143,6 +165,16 @@ impl Backend for Fake {
             .iter()
             .find(|(t, _, _)| t == tool)
             .cloned();
+        let raw = self
+            .raw
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(t, _)| t == tool)
+            .map(|(_, r)| r.clone());
+        if let Some(r) = raw {
+            return Ok(parse(&r).unwrap());
+        }
         if let Some((_, t, err)) = canned {
             return Ok(Value::obj(vec![
                 (
@@ -198,6 +230,10 @@ impl Backend for Fake {
                 let peek = arguments.get("waitSeconds").and_then(Value::as_i64) == Some(0);
                 loop {
                     if let Some(end) = self.job_end.lock().unwrap().clone() {
+                        if let Some(r) = self.job_raw.lock().unwrap().clone() {
+                            let r = r.replace("{id}", &id).replace("{end}", &end);
+                            return Ok(parse(&r).unwrap());
+                        }
                         return text(format!(
                             r#"{{"job_id":"{id}","status":"{end}","summary":"5 survivors"}}"#
                         ));
@@ -1915,6 +1951,106 @@ fn a_job_answered_early_reaches_the_inbox_when_it_ends() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Probatio 0.12's finished answer: the table first, then the envelope
+/// JSON without it, as two text blocks; `structuredContent` keeps the
+/// table (from a real `probatio mcp` reply of the 0.12.0 build).
+const TABLE_REPLY: &str = r#"{"content":[{"type":"text","text":"| file:line | change | outcome |\n|---|---|---|\n| src/lib.rs:1 | fn body -> `{ Default::default() }` | survived |\nTotals: 1 mutant: 1 survived."},{"type":"text","text":"{\"schemaVersion\":2,\"ok\":true,\"command\":\"mutate.diff\",\"summary\":\"1 changed line: 1 survived\",\"job_id\":\"{id}\",\"status\":\"{end}\"}"}]}"#;
+
+/// A reply of two content blocks (Probatio 0.12: table first, JSON
+/// second) reaches the agent unchanged, directly and through
+/// harness_call; the job watch reads the status and summary from the JSON
+/// block, never from the table, with or without `structuredContent`.
+#[test]
+fn a_table_first_reply_passes_through_and_its_job_is_read_from_the_json_block() {
+    let dir = scratch("job-table");
+    let a = job_backend();
+    let done = TABLE_REPLY
+        .replace("{id}", "j0")
+        .replace("{end}", "completed");
+    a.raw.lock().unwrap().push(("echo".into(), done.clone()));
+    // A short list that leaves alpha_echo out: harness_call reaches it.
+    let h = start_opts(
+        short(r#"["alpha_start_long", "alpha_job_status"]"#),
+        vec![],
+        vec![a.clone()],
+        data_opts(&dir),
+    );
+    h.init();
+    h.tool_names(1);
+    for (id, name, args) in [
+        (2, "alpha_echo", "{}".to_string()),
+        (
+            3,
+            "harness_call",
+            r#"{"tool":"alpha_echo","arguments":{}}"#.to_string(),
+        ),
+    ] {
+        let v = call(&h, id, name, &args);
+        let result = v.get("result").unwrap();
+        assert_eq!(result.to_json(), parse(&done).unwrap().to_json(), "{name}");
+    }
+    // A finished answer naming its job is not watched.
+    assert_eq!(jobs_waiting(&h, 4), 0);
+    // A job answered early whose end comes back table first.
+    *a.job_raw.lock().unwrap() = Some(TABLE_REPLY.to_string());
+    call(&h, 5, "alpha_start_long", "{}");
+    wait_for("the watcher's job_status", || {
+        a.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(t, _, _)| t == "job_status")
+    });
+    *a.job_end.lock().unwrap() = Some("completed".into());
+    wait_for("the inbox record", || !inbox_of(&dir).is_empty());
+    let rec = &inbox_of(&dir)[0];
+    assert_eq!(
+        (rec.job_id.as_str(), rec.status.as_str()),
+        ("j1", "completed")
+    );
+    assert_eq!(rec.summary, "1 changed line: 1 survived");
+    assert!(!rec.failed);
+    h.finish();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// stele-context 2.7: a lookup whose index refresh takes longer than its
+/// wait answers isError `building` with a job (origin "refresh"), as its
+/// first index always did; a read tool's answer can carry `index_refreshed`,
+/// Chisel's `map_refreshed` or `map_age` (a list reply wrapped as
+/// `{"items": [...]}`), and Wikifier's `map_refreshed` can come on an error
+/// reply. Each reaches the agent unchanged and none starts a job watch:
+/// the building answer tells the agent to call job_status itself.
+#[test]
+fn refresh_notes_and_a_building_answer_pass_through_unwatched() {
+    let dir = scratch("refresh-notes");
+    let a = job_backend();
+    let replies = [
+        r#"{"content":[{"type":"text","text":"{\"error\":\"The index is being built (job j9: refreshing 40 files), so stele_find_references cannot answer yet\",\"status\":\"building\",\"job_id\":\"j9\",\"next\":\"stele_job_status job_id=\\\"j9\\\" waits until it ends\",\"index_behind\":{\"warning\":\"behind\"},\"refreshed_so_far\":3}"}],"isError":true}"#,
+        r#"{"content":[{"type":"text","text":"{\"items\":[],\"map_refreshed\":\"the map was analysed at 25311c8a66, HEAD a38708367b, 2 commits behind; brought up to date in 146 ms\"}"}]}"#,
+        r#"{"content":[{"type":"text","text":"{\"items\":[],\"map_age\":\"analysed at 25311c8a66, HEAD a38708367b, 2 commits behind; update job u1 is catching up\",\"auto_update_job_id\":\"u1\"}"}]}"#,
+        r#"{"content":[{"type":"text","text":"{\"success\":false,\"error\":\"no such file\",\"map_refreshed\":\"1 file (1 edited) changed on disk since the map was made; refreshed it in 9 ms (1 files parsed).\"}"}],"isError":true}"#,
+        r#"{"content":[{"type":"text","text":"{\"references\":[],\"index_refreshed\":\"The index was behind HEAD (built at 11111111, HEAD is 22222222); refreshed it in 40 ms (2 files indexed, 1 removed).\"}"}]}"#,
+    ];
+    for (i, r) in replies.iter().enumerate() {
+        a.raw.lock().unwrap().retain(|_| false);
+        a.raw.lock().unwrap().push(("echo".into(), r.to_string()));
+        let h = start_opts(cfg(), vec![], vec![a.clone()], data_opts(&dir));
+        h.init();
+        h.tool_names(1);
+        let v = call(&h, 2, "alpha_echo", "{}");
+        assert_eq!(
+            v.get("result").unwrap().to_json(),
+            parse(r).unwrap().to_json(),
+            "reply {i}"
+        );
+        assert_eq!(jobs_waiting(&h, 3), 0, "reply {i}");
+        h.finish();
+    }
+    assert!(inbox_of(&dir).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A job the agent collected itself (its own job_status saw the end) is
 /// never announced.
 #[test]
@@ -2197,12 +2333,13 @@ fn writes_feed_their_seals_to_the_hub() {
         "libellus",
         &["libellus_note", "libellus_resolve", "libellus_get"],
     ));
-    let note_reply = r#"{"id":"q1","ref":"libellus:explore-1/q1","stamp":"sha256-c1:aa"}"#;
+    let note_reply =
+        r#"{"id":"q1","ref":"libellus:explore-1/q1","status":"open","stamp":"sha256-c1:aa"}"#;
     l.canned.lock().unwrap().extend([
         ("libellus_note".to_string(), note_reply.to_string(), false),
         (
             "libellus_resolve".to_string(),
-            r#"{"resolved":[{"ref":"libellus:main/a","stamp":"sha256-c1:b1"},{"ref":"libellus:main/b","stamp":"sha256-c1:b2"}]}"#.to_string(),
+            r#"{"resolved":[{"ref":"libellus:main/a","status":"resolved","stamp":"sha256-c1:b1"},{"ref":"libellus:main/b","status":"resolved","stamp":"sha256-c1:b2"}]}"#.to_string(),
             false,
         ),
         (
@@ -2249,11 +2386,11 @@ fn writes_feed_their_seals_to_the_hub() {
     call(&h, 3, "libellus_resolve", r#"{"ids":["a","b"]}"#);
     hub.wait_until("the resolve rows", || seal_calls(&hub).len() == 2);
     let second = seal_calls(&hub)[1].to_json();
-    assert!(
-        second.starts_with(r#"{"agent_id":"main","items":[{"ref":"libellus:main/a""#),
-        "{second}"
+    assert_eq!(
+        second,
+        r#"{"agent_id":"main","items":[{"ref":"libellus:main/a","stamp":"sha256-c1:b1","state":"done","delivers":["libellus:main/a@sha256-c1:b1"]},{"ref":"libellus:main/b","stamp":"sha256-c1:b2","state":"done","delivers":["libellus:main/b@sha256-c1:b2"]}]}"#,
+        "a resolved note is closed in the hub"
     );
-    assert!(second.contains("libellus:main/b"));
     call(
         &h,
         4,
@@ -2277,13 +2414,142 @@ fn writes_feed_their_seals_to_the_hub() {
     h.finish();
 }
 
+/// Field report 2026-12-11 (F2): notes a reply names without their state
+/// (a new state's `retired` ids, a lane's or a keep's `ids`, a batch's
+/// items) are read with `libellus_get` and sealed as they now stand, so
+/// the hub's "Open work" never keeps a retired state or an answered
+/// question open.
+#[test]
+fn retired_and_lane_resolved_notes_are_read_and_sealed_closed() {
+    let c = Config::from_json(SEAL_CONFIG, "t").unwrap();
+    let l = Arc::new(Fake::new(
+        "libellus",
+        &["libellus_note", "libellus_resolve", "libellus_get"],
+    ));
+    l.canned.lock().unwrap().extend([
+        (
+            "libellus_note".to_string(),
+            r#"{"ref":"libellus:main/state-two","id":"state-two","kind":"context","status":"resolved","stamp":"sha256-c1:b2","retired":["state-one"]}"#.to_string(),
+            false,
+        ),
+        (
+            "libellus_resolve".to_string(),
+            r#"{"lane":"cut","resolved":1,"ids":["q/one"],"outcome":"done"}"#.to_string(),
+            false,
+        ),
+    ]);
+    l.by_id.lock().unwrap().extend([
+        (
+            "libellus_get".to_string(),
+            "state-one".to_string(),
+            r#"{"id":"state-one","ref":"libellus:main/state-one","kind":"context","status":"resolved","body":"Outcome: SUPERSEDED: by state-two","superseded":true,"stamp":"sha256-c1:c3"}"#.to_string(),
+        ),
+        (
+            "libellus_get".to_string(),
+            "q/one".to_string(),
+            r#"{"id":"q/one","ref":"libellus:main/q/one","kind":"question","status":"resolved","body":"Outcome: done","lane":"cut","stamp":"sha256-c1:d4"}"#.to_string(),
+        ),
+    ]);
+    let r = Arc::new(Fake::new("relatum", &["relatum_new"]));
+    let hub = Arc::new(Fake::new("hub", &["seal_put"]));
+    let h = start_opts(c, vec![], vec![l.clone(), r, hub.clone()], no_timer());
+    h.init();
+    h.tool_names(1);
+    call(
+        &h,
+        2,
+        "libellus_note",
+        r#"{"agent":"main","kind":"context","summary":"s"}"#,
+    );
+    hub.wait_until("the state's seals", || seal_calls(&hub).len() == 1);
+    assert_eq!(
+        seal_calls(&hub)[0].to_json(),
+        r#"{"agent_id":"main","items":[{"ref":"libellus:main/state-two","stamp":"sha256-c1:b2","state":"done","delivers":["libellus:main/state-two@sha256-c1:b2"]},{"ref":"libellus:main/state-one","stamp":"sha256-c1:c3","state":"superseded","replaced_by":"libellus:main/state-two"}]}"#
+    );
+    call(
+        &h,
+        3,
+        "libellus_resolve",
+        r#"{"agent":"main","lane":"cut"}"#,
+    );
+    hub.wait_until("the lane's seals", || seal_calls(&hub).len() == 2);
+    assert_eq!(
+        seal_calls(&hub)[1].to_json(),
+        r#"{"agent_id":"main","items":[{"ref":"libellus:main/q/one","stamp":"sha256-c1:d4","state":"done","delivers":["libellus:main/q/one@sha256-c1:d4"]}]}"#
+    );
+    let gets: Vec<String> = l
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(t, _, _)| t == "libellus_get")
+        .map(|(_, a, _)| a.to_json())
+        .collect();
+    assert_eq!(
+        gets,
+        [
+            r#"{"agent":"main","id":"state-one"}"#,
+            r#"{"agent":"main","id":"q/one"}"#
+        ]
+    );
+    h.finish();
+}
+
+/// Seals reach the hub in the order of the writes they follow: a note
+/// whose seal needs a read first (a batch item) is not overtaken by its
+/// resolve, which would leave the answered question open in the hub.
+#[test]
+fn seals_reach_the_hub_in_the_order_of_their_writes() {
+    let c = Config::from_json(SEAL_CONFIG, "t").unwrap();
+    let l = Arc::new(Fake::new(
+        "libellus",
+        &["libellus_note", "libellus_resolve", "libellus_get"],
+    ));
+    l.canned.lock().unwrap().extend([
+        (
+            "libellus_note".to_string(),
+            r#"{"written":1,"ids":["q1"],"notes":[{"id":"q1","ref":"libellus:main/q1","stamp":"sha256-c1:a1"}]}"#.to_string(),
+            false,
+        ),
+        (
+            "libellus_resolve".to_string(),
+            r#"{"id":"q1","ref":"libellus:main/q1","kind":"question","status":"resolved","stamp":"sha256-c1:a2"}"#.to_string(),
+            false,
+        ),
+    ]);
+    l.by_id.lock().unwrap().push((
+        "libellus_get".to_string(),
+        "q1".to_string(),
+        r#"{"id":"q1","ref":"libellus:main/q1","kind":"question","status":"open","stamp":"sha256-c1:a1"}"#.to_string(),
+    ));
+    l.by_id_delay.store(300, Ordering::SeqCst);
+    let r = Arc::new(Fake::new("relatum", &["relatum_new"]));
+    let hub = Arc::new(Fake::new("hub", &["seal_put"]));
+    let h = start_opts(c, vec![], vec![l, r, hub.clone()], no_timer());
+    h.init();
+    h.tool_names(1);
+    call(&h, 2, "libellus_note", r#"{"agent":"main","notes":[]}"#);
+    call(&h, 3, "libellus_resolve", r#"{"agent":"main","id":"q1"}"#);
+    hub.wait_until("both seals", || seal_calls(&hub).len() == 2);
+    let states: Vec<String> = seal_calls(&hub).iter().map(|a| a.to_json()).collect();
+    assert!(
+        !states[0].contains(r#""state""#),
+        "the note's open seal first: {states:?}"
+    );
+    assert!(
+        states[1].contains(r#""state":"done""#),
+        "then the resolve: {states:?}"
+    );
+    h.finish();
+}
+
 /// The hub refusing a seal (or being too old to take one) never touches
 /// the write's reply; it is counted in harness_status's seal_feed.
 #[test]
 fn a_refused_seal_is_reported_in_status_not_in_the_reply() {
     let c = Config::from_json(SEAL_CONFIG, "t").unwrap();
     let l = Arc::new(Fake::new("libellus", &["libellus_note"]));
-    let note_reply = r#"{"ref":"libellus:main/q1","stamp":"sha256-c1:aa"}"#;
+    let note_reply = r#"{"ref":"libellus:main/q1","status":"open","stamp":"sha256-c1:aa"}"#;
     l.canned
         .lock()
         .unwrap()
@@ -2354,7 +2620,7 @@ fn seals_switched_off_feed_nothing() {
     let l = Arc::new(Fake::new("libellus", &["libellus_note"]));
     l.canned.lock().unwrap().push((
         "libellus_note".into(),
-        r#"{"ref":"libellus:main/q1","stamp":"sha256-c1:aa"}"#.into(),
+        r#"{"ref":"libellus:main/q1","status":"open","stamp":"sha256-c1:aa"}"#.into(),
         false,
     ));
     let r = Arc::new(Fake::new("relatum", &["relatum_new"]));
@@ -2629,7 +2895,8 @@ fn harness_call_gets_the_job_watch_and_the_usage_counts() {
 fn harness_call_feeds_seals_and_names_harness_init() {
     let c = Config::from_json(&short_json(SEAL_CONFIG, r#"["hub_*"]"#), "t").unwrap();
     let l = Arc::new(Fake::new("libellus", &["libellus_note"]));
-    let note_reply = r#"{"id":"q1","ref":"libellus:explore-1/q1","stamp":"sha256-c1:aa"}"#;
+    let note_reply =
+        r#"{"id":"q1","ref":"libellus:explore-1/q1","status":"open","stamp":"sha256-c1:aa"}"#;
     l.canned
         .lock()
         .unwrap()

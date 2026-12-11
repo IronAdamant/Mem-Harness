@@ -49,14 +49,21 @@ pub fn save_ready(harness: &Path, list: &[Readiness]) {
 
 /// The saved readiness check, when it is younger than `max_age`.
 pub fn load_ready(harness: &Path, max_age: Duration) -> Option<Vec<Readiness>> {
+    load_ready_aged(harness, max_age).map(|(list, _)| list)
+}
+
+/// [`load_ready`] and how old the check is, in seconds.
+pub fn load_ready_aged(harness: &Path, max_age: Duration) -> Option<(Vec<Readiness>, u64)> {
     let text = std::fs::read_to_string(ready_file(harness)).ok()?;
     let v = mh_json::parse(text.trim()).ok()?;
     let at = v.get("at").and_then(Value::as_i64)? as u64;
-    if now_secs().saturating_sub(at) > max_age.as_secs() {
+    let age = now_secs().saturating_sub(at);
+    if age > max_age.as_secs() {
         return None;
     }
     let s = |x: &Value, k: &str| x.get(k).and_then(Value::as_str).map(str::to_string);
-    v.get("backends")?
+    let list = v
+        .get("backends")?
         .as_array()?
         .iter()
         .map(|x| {
@@ -70,7 +77,20 @@ pub fn load_ready(harness: &Path, max_age: Duration) -> Option<Vec<Readiness>> {
                 version: s(x, "version"),
             })
         })
-        .collect()
+        .collect::<Option<Vec<_>>>()?;
+    Some((list, age))
+}
+
+/// `age` seconds as the brief says it: "under a minute", "12 min",
+/// "3 h 5 min".
+fn age_words(age: u64) -> String {
+    let m = age / 60;
+    match (m / 60, m % 60) {
+        (0, 0) => "under a minute".to_string(),
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) => format!("{h} h {m} min"),
+    }
 }
 
 /// Longest readiness summary or fix the brief shows; a longer one is cut
@@ -92,17 +112,101 @@ fn for_brief(r: &Readiness) -> Readiness {
     r
 }
 
+/// How far a ready map is behind, from a readiness summary that says so:
+/// the `; `-part that says it, without Chisel's commit hashes. Chisel
+/// 0.27, Wikifier 5.8 and stele-context 2.7 call a map behind HEAD (or
+/// behind edits on disk) `ready`, because their next read brings it up to
+/// date, and say how far behind in the summary: `...; analysed at X, HEAD
+/// Y, 2 commits behind, the next read call brings it up to date` gives `2
+/// commits behind, the next read call brings it up to date`. None when the
+/// summary says nothing of the kind.
+pub fn catching_up(summary: &str) -> Option<String> {
+    // Chisel: "2 commits behind"; Wikifier: "behind the last commit",
+    // "3 files (...) changed since the map"; stele-context: "HEAD is now
+    // c52b0047: the next lookup refreshes it".
+    const SAYS: &[&str] = &[
+        "behind",
+        "changed since",
+        "changed on disk",
+        "HEAD is now",
+        "the next lookup",
+        "the next read",
+    ];
+    let part = summary
+        .split("; ")
+        .find(|p| SAYS.iter().any(|w| p.contains(w)))?;
+    // Chisel's commits come first ("analysed at X, HEAD Y, 2 commits
+    // behind, ..."): the brief keeps the distance, not the hashes.
+    let mut tail = part.trim();
+    loop {
+        let piece = tail.split(", ").next().unwrap_or("");
+        let hashes = piece.starts_with("analysed at ")
+            || (piece.starts_with("HEAD ") && !piece.starts_with("HEAD is"));
+        match tail.split_once(", ") {
+            Some((_, rest)) if hashes => tail = rest,
+            _ => break,
+        }
+    }
+    Some(mh_core::text::shown(
+        tail.trim(),
+        BRIEF_TEXT,
+        "harness_status",
+    ))
+}
+
 /// Readiness as brief lines: a compact `ready:` list, one line per backend
-/// that is not ready or has something to say, and one line for the tools
-/// too old to answer (with the version to upgrade to).
+/// that is not ready or has something to say (a ready map that is behind
+/// says how far, in the tool's words; never a call to update it, since the
+/// next read does), and one line for the tools too old to answer (with the
+/// version to upgrade to). An older tool's `stale` state is shown with its
+/// fix, as it gives them: its next read does not catch up.
 pub fn ready_lines(cfg: &Config, list: &[Readiness]) -> Vec<String> {
+    lines_of(cfg, list, None)
+}
+
+/// [`ready_lines`] for a check saved `age` seconds ago (a sub-agent's
+/// brief, `harness_brief`, `mem-harness brief`). Field report 2026-12-11
+/// (F3): those briefs said "chisel: ready, 2 commits behind" and "stele:
+/// ready, HEAD is now e70b47a8" from the session start's check while a
+/// commit had moved both. A count or a hash from a saved check is stale
+/// as current, so these lines state neither: a map behind HEAD is in the
+/// plain `ready:` list, an older tool's `stale` line keeps its fix but not
+/// its summary, and one line says how old the check is, that the next read
+/// call brings a map behind HEAD up to date, and that `harness_status`
+/// asks now. The exact figures stay on the live paths (`harness_status`,
+/// `doctor`, the session start that has just asked).
+pub fn cached_ready_lines(cfg: &Config, list: &[Readiness], age: u64) -> Vec<String> {
+    lines_of(cfg, list, Some(age))
+}
+
+fn lines_of(cfg: &Config, list: &[Readiness], cached: Option<u64>) -> Vec<String> {
     let mut ready = Vec::new();
     let mut first_write = Vec::new();
     let mut old = Vec::new();
     let mut said = Vec::new();
-    for r in list.iter().map(for_brief) {
+    for (whole, r) in list.iter().zip(list.iter().map(for_brief)) {
         let r = &r;
+        let behind = (r.ready == Some(true) && r.state == "ready" && r.fix.is_none())
+            .then(|| catching_up(&whole.summary))
+            .flatten();
         match r.ready {
+            Some(true) if behind.is_some() && cached.is_some() => ready.push(r.backend.clone()),
+            // An older tool's `stale`: its summary names commits.
+            Some(true) if cached.is_some() && r.state != "ready" && r.state != "missing" => said
+                .push(format!(
+                    "- {}: ready ({}){}",
+                    r.backend,
+                    r.state,
+                    r.fix
+                        .as_ref()
+                        .map(|f| format!("; fix: {f}"))
+                        .unwrap_or_default()
+                )),
+            Some(true) if behind.is_some() => said.push(format!(
+                "- {}: ready, {}",
+                r.backend,
+                behind.unwrap_or_default()
+            )),
             Some(true) if r.state == "ready" => ready.push(r.backend.clone()),
             // C1 ruling: the first write makes the store; nothing to do.
             Some(true) if r.state == "missing" => first_write.push(r.backend.clone()),
@@ -157,6 +261,12 @@ pub fn ready_lines(cfg: &Config, list: &[Readiness]) -> Vec<String> {
         lines.push(format!(
             "- Too old to report readiness (upgrade to): {}. Their answers may be empty because nothing is built; harness_status shows more.",
             old.join(", ")
+        ));
+    }
+    if let (Some(age), false) = (cached, lines.is_empty()) {
+        lines.push(format!(
+            "- Readiness as of the session start {} ago: a map behind HEAD is brought up to date by the next read call; harness_status asks now.",
+            age_words(age)
         ));
     }
     lines
@@ -296,6 +406,154 @@ mod tests {
         }
     }
 
+    /// Chisel 0.27, Wikifier 5.9 and stele-context 2.7 call a map behind
+    /// HEAD `ready` with no fix (their next read catches up) and say how
+    /// far behind in the summary (Chisel's and Wikifier's texts from their
+    /// release builds, stele-context's from its builder's hand-back). The brief keeps that
+    /// short true tail and names no update call; an older Chisel's `stale`
+    /// keeps its fix, since its next read does not catch up.
+    #[test]
+    fn a_map_behind_head_is_ready_with_its_distance_and_no_update_call() {
+        let cfg = Config::builtin();
+        let mut chisel = r(
+            "chisel",
+            Some(true),
+            "ready",
+            "1 code files, 1 code units, 0 test units, 0 test edges, 1 commits; analysed at 25311c8a66, HEAD a38708367b, 2 commits behind, the next read call brings it up to date",
+        );
+        chisel.fix = None;
+        let mut job = r(
+            "chisel",
+            Some(true),
+            "ready",
+            "4 code files, 9 code units; update job j-1 is bringing it up to HEAD, answers until then say how far behind they are",
+        );
+        job.fix = None;
+        let mut wiki = r(
+            "wikifier",
+            Some(true),
+            "ready",
+            "1 files mapped, 0 edges; behind the last commit, the next lookup refreshes it; documents written; scope: whole tree",
+        );
+        wiki.fix = None;
+        let mut disk = r(
+            "wikifier",
+            Some(true),
+            "ready",
+            "40 files mapped, 9 edges; 3 files (2 edited, 1 new) changed since the map, the next lookup refreshes it",
+        );
+        disk.fix = None;
+        let mut current = r(
+            "chisel",
+            Some(true),
+            "ready",
+            "1 code files, 3 code units, 0 test units, 0 test edges, 3 commits",
+        );
+        current.fix = None;
+        let mut old = r(
+            "chisel",
+            Some(true),
+            "stale",
+            "analysed at 59b79140e6, HEAD is 1a2b3c4d5e",
+        );
+        old.fix = Some("chisel_update".into());
+        let mut stele = r(
+            "stele",
+            Some(true),
+            "ready",
+            "1200 documents, 9000 symbols, indexed 3 h ago at commit 4885a5da; HEAD is now c52b0047: the next lookup refreshes it.",
+        );
+        stele.fix = None;
+        let mut lane = r(
+            "stele",
+            Some(true),
+            "ready",
+            "Worktree: lookups answer from the main checkout's index (1200 documents, 9000 symbols) plus the files that differ here, re-checked on every call.",
+        );
+        lane.fix = None;
+        let lines = ready_lines(&cfg, &[chisel, job, wiki, disk, current, old, stele, lane]);
+        assert_eq!(
+            lines,
+            [
+                "- ready: chisel, stele",
+                "- chisel: ready, 2 commits behind, the next read call brings it up to date",
+                "- chisel: ready, update job j-1 is bringing it up to HEAD, answers until then say how far behind they are",
+                "- wikifier: ready, behind the last commit, the next lookup refreshes it",
+                "- wikifier: ready, 3 files (2 edited, 1 new) changed since the map, the next lookup refreshes it",
+                "- chisel: ready (stale): analysed at 59b79140e6, HEAD is 1a2b3c4d5e; fix: chisel_update",
+                "- stele: ready, HEAD is now c52b0047: the next lookup refreshes it.",
+            ]
+        );
+        for l in lines[1..5].iter().chain(&lines[6..]) {
+            assert!(
+                !l.contains("update_") && !l.contains("_update") && !l.contains("fix"),
+                "{l}"
+            );
+        }
+    }
+
+    /// Field report 2026-12-11 (F3): a brief built from the saved check
+    /// states no distance and no commit, and says how old the check is.
+    #[test]
+    fn a_saved_check_states_no_distance_or_commit_and_says_its_age() {
+        let cfg = Config::builtin();
+        let mut chisel = r(
+            "chisel",
+            Some(true),
+            "ready",
+            "1 code files; analysed at 25311c8a66, HEAD a38708367b, 2 commits behind, the next read call brings it up to date",
+        );
+        chisel.fix = None;
+        let mut stele = r(
+            "stele",
+            Some(true),
+            "ready",
+            "12 documents; HEAD is now e70b47a8: the next lookup refreshes it.",
+        );
+        stele.fix = None;
+        let mut old = r(
+            "chisel",
+            Some(true),
+            "stale",
+            "analysed at 59b79140e6, HEAD is 1a2b3c4d5e",
+        );
+        old.fix = Some("chisel_update".into());
+        let list = [
+            chisel,
+            stele,
+            old,
+            r("trammel", Some(false), "missing", "no plans"),
+        ];
+        let live = ready_lines(&cfg, &list).join("\n");
+        assert!(
+            live.contains("2 commits behind") && live.contains("e70b47a8"),
+            "{live}"
+        );
+        let lines = cached_ready_lines(&cfg, &list, 750);
+        assert_eq!(
+            lines,
+            [
+                "- ready: chisel, stele",
+                "- chisel: ready (stale); fix: chisel_update",
+                "- trammel: builds on first use (no plans); to build it now: trammel_index",
+                "- Readiness as of the session start 12 min ago: a map behind HEAD is brought up to date by the next read call; harness_status asks now.",
+            ]
+        );
+        let all = lines.join("\n");
+        for figure in [
+            "commits behind",
+            "e70b47a8",
+            "a38708367b",
+            "59b79140e6",
+            "HEAD is now",
+        ] {
+            assert!(!all.contains(figure), "{figure}: {all}");
+        }
+        assert_eq!(age_words(30), "under a minute");
+        assert_eq!(age_words(3 * 3600 + 300), "3 h 5 min");
+        assert!(cached_ready_lines(&cfg, &[], 60).is_empty());
+    }
+
     #[test]
     fn ready_ones_are_one_line_and_the_rest_say_why() {
         let cfg = Config::builtin();
@@ -364,6 +622,7 @@ mod tests {
         ];
         save_ready(&dir, &list);
         assert_eq!(load_ready(&dir, READY_MAX_AGE).unwrap(), list);
+        assert!(load_ready_aged(&dir, READY_MAX_AGE).unwrap().1 < 60);
         let text = std::fs::read_to_string(ready_file(&dir)).unwrap();
         let old = text.replacen(&format!("\"at\":{}", now_secs()), "\"at\":1000", 1);
         std::fs::write(ready_file(&dir), old).unwrap();
@@ -416,7 +675,10 @@ mod tests {
             card.contains("When the harness tells you to hand back"),
             "{card}"
         );
-        assert!(card.contains("probatio_mutate_patch faults=["), "{card}");
+        assert!(
+            card.contains("probatio_mutate_patch {worktree_root: <worktree>, faults: ["),
+            "{card}"
+        );
         cfg.brief.save_handbacks = false;
         assert!(!role_card(&cfg, None, "mesh-builder")
             .unwrap()

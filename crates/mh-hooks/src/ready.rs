@@ -329,6 +329,14 @@ mod version_tests {
                 "{\n  \"name\": \"probatio\",\n  \"schemaVersion\": 2,\n  \"schema\": \"1.2.0\",\n  \"version\": \"0.10.0\"\n}\n",
                 (0, 10, 0),
             ),
+            // Probatio 0.12: the version is the envelope's summary.
+            (
+                "{\n  \"schemaVersion\": 2,\n  \"ok\": true,\n  \"command\": \"version\",\n  \"summary\": \"0.12.0\",\n  \"next\": \"This is the Probatio binary.\",\n  \"nextCall\": null\n}\n",
+                (0, 12, 0),
+            ),
+            ("chisel 0.27.0", (0, 27, 0)),
+            ("wikifier 5.9.0", (5, 9, 0)),
+            (r#"{"name":"libellus","version":"1.9.0"}"#, (1, 9, 0)),
         ] {
             assert_eq!(version_of(&out(text)), Some(want), "{text}");
         }

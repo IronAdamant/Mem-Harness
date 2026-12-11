@@ -35,31 +35,29 @@ pub fn fed(backend: &str, bare: &str) -> bool {
     FED.iter().any(|(b, t)| *b == backend && *t == bare)
 }
 
-/// Every object in `v` (at any depth, in document order) with both a
-/// string `ref` and a string `stamp`, as `{ref, stamp}`; a ref seen twice
-/// is kept once (the hub refuses a ref twice in one call), first wins.
-pub fn items(v: &Value) -> Vec<Value> {
-    let mut out: Vec<(String, String)> = Vec::new();
-    walk(v, &mut out);
-    out.into_iter()
-        .map(|(r, s)| Value::obj(vec![("ref", Value::str(r)), ("stamp", Value::str(s))]))
-        .collect()
+/// The trimmed, non-empty string field `k` of `v`.
+fn field<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
+    v.get(k)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
-fn walk(v: &Value, out: &mut Vec<(String, String)>) {
+/// Every object in `v` (at any depth, in document order) with both a
+/// string `ref` and a string `stamp`; a ref seen twice is kept once (the
+/// hub refuses a ref twice in one call), first wins.
+fn objects(v: &Value) -> Vec<&Value> {
+    let mut out: Vec<&Value> = Vec::new();
+    walk(v, &mut out);
+    out
+}
+
+fn walk<'a>(v: &'a Value, out: &mut Vec<&'a Value>) {
     match v {
         Value::Object(pairs) => {
-            let field = |k: &str| {
-                pairs
-                    .iter()
-                    .find(|(pk, _)| pk == k)
-                    .and_then(|(_, pv)| pv.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            };
-            if let (Some(r), Some(s)) = (field("ref"), field("stamp")) {
-                if !out.iter().any(|(seen, _)| seen == r) {
-                    out.push((r.to_string(), s.to_string()));
+            if let (Some(r), Some(_)) = (field(v, "ref"), field(v, "stamp")) {
+                if !out.iter().any(|seen| field(seen, "ref") == Some(r)) {
+                    out.push(v);
                 }
             }
             for (_, child) in pairs {
@@ -73,6 +71,207 @@ fn walk(v: &Value, out: &mut Vec<(String, String)>) {
         }
         _ => {}
     }
+}
+
+/// Every `{ref, stamp}` in `v` as the hub's seal item, in the state the
+/// object itself states (see [`seal_of`]).
+#[cfg(test)]
+pub fn items(v: &Value) -> Vec<Value> {
+    objects(v)
+        .into_iter()
+        .filter_map(|o| seal_of(o, None))
+        .collect()
+}
+
+/// `<tool>:<agent>/<id>` split into its agent and id (a Libellus ref).
+fn agent_and_id(r: &str) -> Option<(&str, &str)> {
+    let (_, rest) = r.split_once(':')?;
+    rest.split_once('/')
+        .filter(|(a, i)| !a.is_empty() && !i.is_empty())
+}
+
+/// The id a retired Libellus note was retired by: its body's
+/// `SUPERSEDED: by <id>` (what Libellus 1.9 writes).
+fn retired_by(note: &Value) -> Option<String> {
+    let body = field(note, "body")?;
+    let at = body.find("SUPERSEDED: by ")? + "SUPERSEDED: by ".len();
+    let id: String = body[at..]
+        .chars()
+        .take_while(|c| !c.is_whitespace() && *c != ',' && *c != ';' && *c != ')')
+        .collect();
+    let id = id.trim_end_matches('.');
+    (!id.is_empty()).then(|| id.to_string())
+}
+
+/// The hub's seal item for one note object with a `ref` and `stamp`:
+/// - `superseded: true` with the note that replaced it known (its body's
+///   `SUPERSEDED: by <id>`, else `by`): state `superseded`, `replaced_by`;
+/// - any other closed note (`status` other than `open`, or superseded with
+///   no successor known): state `done`, delivering the note at its stamp;
+/// - `status: open`, or no status at all (Relatum's `written[]`): open, as
+///   `{ref, stamp}`.
+///
+/// Before 0.12.0 every item went as `{ref, stamp}`, so the hub took a
+/// resolved question, a finding or a retired state as open work.
+pub fn seal_of(note: &Value, by: Option<&str>) -> Option<Value> {
+    let r = field(note, "ref")?;
+    let stamp = field(note, "stamp")?;
+    let base = vec![("ref", Value::str(r)), ("stamp", Value::str(stamp))];
+    let superseded = note.get("superseded").and_then(Value::as_bool) == Some(true);
+    let status = field(note, "status");
+    let successor = superseded
+        .then(|| {
+            retired_by(note)
+                .and_then(|id| {
+                    let (agent, _) = agent_and_id(r)?;
+                    let tool = r.split_once(':')?.0;
+                    Some(format!("{tool}:{agent}/{id}"))
+                })
+                .or_else(|| by.map(str::to_string))
+        })
+        .flatten()
+        .filter(|s| s != r);
+    let mut pairs = base;
+    if let Some(s) = successor {
+        pairs.push(("state", Value::str("superseded")));
+        pairs.push(("replaced_by", Value::str(s)));
+    } else if superseded || status.is_some_and(|s| s != "open") {
+        pairs.push(("state", Value::str("done")));
+        pairs.push((
+            "delivers",
+            Value::Array(vec![Value::str(format!("{r}@{stamp}"))]),
+        ));
+    }
+    Some(Value::obj(pairs))
+}
+
+/// A Libellus note the reply names without its state: read it with the
+/// backend's `get` before sealing it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fetch {
+    pub agent: String,
+    pub id: String,
+    /// The note that retired it, when the reply says (a `retired` list).
+    pub by: Option<String>,
+}
+
+/// What one fed reply seals: the items sealed as they stand and the notes
+/// to read first.
+#[derive(Debug, Default, PartialEq)]
+pub struct Feed {
+    pub items: Vec<Value>,
+    pub fetch: Vec<Fetch>,
+}
+
+impl Feed {
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty() && self.fetch.is_empty()
+    }
+}
+
+/// The seals one successful write's reply gives (`backend`, its bare tool
+/// name, the reply's payload; `agent` is the calling agent):
+/// - every object with `ref` and `stamp`, in the state it states
+///   ([`seal_of`]); a Libellus note with no `status` (a batch's `notes[]`)
+///   is read first;
+/// - Libellus's `retired: [ids]` (1.9: a new state retires the old, or
+///   `supersedes`): each read and sealed `superseded` by the note that
+///   retired it;
+/// - `libellus_resolve` by `lane` or `keep` (`ids`, no rows): each read and
+///   sealed as it now stands (closed, or open with its new stamp);
+/// - Relatum's `supersede` (`old`, `new`, `written[]`): the old note sealed
+///   `superseded` by the new.
+pub fn plan(backend: &str, bare: &str, reply: &Value, agent: &str) -> Feed {
+    let mut feed = Feed::default();
+    // A Python-made server's `structuredContent` wraps the reply in
+    // `{"result": {...}}` (Relatum 1.7's MCP server does).
+    let reply = match reply.get("result") {
+        Some(r) if r.as_object().is_some() && reply.as_object().is_some_and(|o| o.len() == 1) => r,
+        _ => reply,
+    };
+    let objs = objects(reply);
+    let libellus = backend == "libellus";
+    // The agent whose notes these are: the reply's own refs say, else the
+    // call's.
+    let owner = objs
+        .iter()
+        .filter_map(|o| field(o, "ref").and_then(agent_and_id))
+        .map(|(a, _)| a.to_string())
+        .next()
+        .unwrap_or_else(|| agent.to_string());
+    let relatum_by = (backend == "relatum" && bare == "supersede")
+        .then(|| (field(reply, "old"), field(reply, "new")))
+        .and_then(|(o, n)| Some((o?, n?)));
+    for o in &objs {
+        let r = field(o, "ref").unwrap_or("");
+        if libellus && field(o, "status").is_none() && o.get("superseded").is_none() {
+            if let Some((a, id)) = agent_and_id(r) {
+                feed.fetch.push(Fetch {
+                    agent: a.to_string(),
+                    id: id.to_string(),
+                    by: None,
+                });
+                continue;
+            }
+        }
+        if let Some((old, new)) = relatum_by {
+            if let Some(head) = r.strip_suffix(old).filter(|h| h.ends_with(':')) {
+                let by = format!("{head}{new}");
+                let mut pairs = vec![
+                    ("ref", Value::str(r)),
+                    ("stamp", Value::str(field(o, "stamp").unwrap_or(""))),
+                ];
+                pairs.push(("state", Value::str("superseded")));
+                pairs.push(("replaced_by", Value::str(by)));
+                feed.items.push(Value::obj(pairs));
+                continue;
+            }
+        }
+        feed.items.extend(seal_of(o, None));
+    }
+    if libellus {
+        // The note that did the retiring: the single reply's own ref.
+        let by = field(reply, "ref").map(str::to_string);
+        let named = |k: &str| -> Vec<String> {
+            reply
+                .get(k)
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let mut add = |id: String, by: Option<String>| {
+            let seen = feed.fetch.iter().any(|f| f.agent == owner && f.id == id)
+                || feed.items.iter().any(|i| {
+                    field(i, "ref")
+                        .and_then(agent_and_id)
+                        .is_some_and(|(a, x)| a == owner && x == id)
+                });
+            if !seen {
+                feed.fetch.push(Fetch {
+                    agent: owner.clone(),
+                    id,
+                    by,
+                });
+            }
+        };
+        for id in named("retired") {
+            add(id, by.clone());
+        }
+        // resolve by lane or keep: ids, no rows.
+        if bare == "resolve" {
+            for id in named("ids") {
+                add(id, None);
+            }
+        }
+    }
+    feed
 }
 
 /// The agent a call was made for: its `agent`, `agent_id` or `author`
@@ -116,7 +315,7 @@ impl Stats {
             ),
             (
                 "note",
-                Value::str("each Libellus and Relatum write's ref and stamp, sealed in the hub (seal_put) for the calling agent"),
+                Value::str("each Libellus and Relatum write's ref and stamp, sealed in the hub (seal_put) for the calling agent: open, done or superseded as the note now stands"),
             ),
         ])
     }
@@ -146,6 +345,114 @@ mod tests {
             ]
         );
         assert!(items(&p(r#"{"ok":true}"#)).is_empty());
+    }
+
+    fn json(items: &[Value]) -> Vec<String> {
+        items.iter().map(Value::to_json).collect()
+    }
+
+    /// Field report 2026-12-11 (F2): a resolved question, a finding, a
+    /// retired state and a superseded rule were sealed open, so the brief's
+    /// "Open work" listed finished things. Shapes from Libellus 1.9.0 and
+    /// Relatum 1.7.1 as they answer.
+    #[test]
+    fn closed_and_retired_notes_are_sealed_closed() {
+        // Single writes carry their status: a question stays open, a
+        // finding or a state is done, delivering the note at its stamp.
+        let q = p(
+            r#"{"ref":"libellus:main/q/one","id":"q/one","kind":"question","status":"open","stamp":"sha256-c1:a1"}"#,
+        );
+        let f = plan("libellus", "note", &q, "main");
+        assert_eq!(
+            json(&f.items),
+            [r#"{"ref":"libellus:main/q/one","stamp":"sha256-c1:a1"}"#]
+        );
+        assert!(f.fetch.is_empty());
+        // A new state retires the old one: the new note is done, the old is
+        // read and sealed superseded by it.
+        let state = p(
+            r#"{"ref":"libellus:main/state-two","id":"state-two","kind":"context","status":"resolved","stamp":"sha256-c1:b2","retired":["state-one"]}"#,
+        );
+        let f = plan("libellus", "note", &state, "main");
+        assert_eq!(
+            json(&f.items),
+            [
+                r#"{"ref":"libellus:main/state-two","stamp":"sha256-c1:b2","state":"done","delivers":["libellus:main/state-two@sha256-c1:b2"]}"#
+            ]
+        );
+        assert_eq!(
+            f.fetch,
+            [Fetch {
+                agent: "main".into(),
+                id: "state-one".into(),
+                by: Some("libellus:main/state-two".into())
+            }]
+        );
+        // What the read gives (libellus get), sealed: superseded, by the
+        // note its body names.
+        let old = p(
+            r#"{"id":"state-one","ref":"libellus:main/state-one","kind":"context","status":"resolved","body":"Outcome: SUPERSEDED: by state-two","superseded":true,"stamp":"sha256-c1:c3"}"#,
+        );
+        assert_eq!(
+            seal_of(&old, None).unwrap().to_json(),
+            r#"{"ref":"libellus:main/state-one","stamp":"sha256-c1:c3","state":"superseded","replaced_by":"libellus:main/state-two"}"#
+        );
+        // Resolved with supersede and no successor named: done.
+        let gone = p(
+            r#"{"ref":"libellus:main/q/six","status":"resolved","body":"Outcome: replaced","superseded":true,"stamp":"sha256-c1:d4"}"#,
+        );
+        assert!(seal_of(&gone, None)
+            .unwrap()
+            .to_json()
+            .contains(r#""state":"done""#));
+        // Resolve by id and by items: rows with status resolved are done.
+        let rows = p(
+            r#"{"resolved":1,"notes":[{"id":"q/five","ref":"libellus:main/q/five","status":"resolved","stamp":"sha256-c1:e5"}]}"#,
+        );
+        let f = plan("libellus", "resolve", &rows, "main");
+        assert!(f.items[0].to_json().contains(r#""state":"done""#));
+        // By lane and keep: ids only, each read.
+        let lane = p(r#"{"lane":"cut","resolved":2,"ids":["q/one","q/two"],"outcome":"done"}"#);
+        let f = plan("libellus", "resolve", &lane, "builder-1");
+        assert!(f.items.is_empty());
+        let ids: Vec<(&str, &str)> = f
+            .fetch
+            .iter()
+            .map(|x| (x.agent.as_str(), x.id.as_str()))
+            .collect();
+        assert_eq!(ids, [("builder-1", "q/one"), ("builder-1", "q/two")]);
+        let keep = p(r#"{"kept":1,"ids":["q/six"],"renewed":"2026-12-11T06:06:03Z"}"#);
+        assert_eq!(plan("libellus", "resolve", &keep, "main").fetch.len(), 1);
+        // A batch's items carry no status: read, as is the state it retired.
+        let batch = p(
+            r#"{"written":2,"ids":["batch-state","bf"],"notes":[{"id":"batch-state","ref":"libellus:main/batch-state","stamp":"sha256-c1:f6"},{"id":"bf","ref":"libellus:main/bf","stamp":"sha256-c1:f7"}],"retired":["state-two"]}"#,
+        );
+        let f = plan("libellus", "note", &batch, "main");
+        assert!(f.items.is_empty());
+        let ids: Vec<&str> = f.fetch.iter().map(|x| x.id.as_str()).collect();
+        assert_eq!(ids, ["batch-state", "bf", "state-two"]);
+        // Relatum supersede: the old note superseded by the new.
+        let sup = p(
+            r#"{"old":"r-one","new":"r-two","written":[{"ref":"relatum:r-one","stamp":"sha256-c1:99"}]}"#,
+        );
+        assert_eq!(
+            json(&plan("relatum", "supersede", &sup, "main").items),
+            [
+                r#"{"ref":"relatum:r-one","stamp":"sha256-c1:99","state":"superseded","replaced_by":"relatum:r-two"}"#
+            ]
+        );
+        // As Relatum 1.7's server gives it (structuredContent wraps it).
+        let wrapped = p(&format!(r#"{{"result":{}}}"#, sup.to_json()));
+        assert_eq!(
+            plan("relatum", "supersede", &wrapped, "main").items,
+            plan("relatum", "supersede", &sup, "main").items
+        );
+        // Other Relatum writes: open, as before.
+        let new = p(r#"{"id":"r-two","written":[{"ref":"relatum:r-two","stamp":"sha256-c1:98"}]}"#);
+        assert_eq!(
+            json(&plan("relatum", "new", &new, "main").items),
+            [r#"{"ref":"relatum:r-two","stamp":"sha256-c1:98"}"#]
+        );
     }
 
     #[test]

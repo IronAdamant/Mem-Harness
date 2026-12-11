@@ -590,6 +590,24 @@ fn short_list_lines(
     out
 }
 
+/// The text form of `read-only-tools`: the read-only line, then the
+/// reviewer's line with the seeded-fault tools, which are not read-only,
+/// and what each writes.
+fn read_only_text(ro: &mh_proxy::ReadOnly) -> Vec<String> {
+    let mut out = vec![
+        ro.allow_line(),
+        "# Read-only: paste the line above into an agent definition (.claude/agents/<name>.md) for a reviewer that seeds no faults.".to_string(),
+    ];
+    if !ro.seeded.is_empty() {
+        out.push(ro.reviewer_line());
+        out.push("# A lane reviewer that seeds faults (Probatio): the line above, which adds these tools. They are not read-only; each writes only Probatio's cache and its own out folder in the worktree:".to_string());
+        for (n, w) in &ro.seeded {
+            out.push(format!("#   {n}: {w}"));
+        }
+    }
+    out
+}
+
 fn cmd_read_only(rest: &[String]) -> Result<(), String> {
     let json = match rest {
         [] => false,
@@ -604,6 +622,8 @@ fn cmd_read_only(rest: &[String]) -> Result<(), String> {
         let mut v = Value::obj(vec![
             ("read_only_tools", ro.to_value()),
             ("allow_list", Value::str(ro.allow_line())),
+            ("reviewer_allow_list", Value::str(ro.reviewer_line())),
+            ("seeded_fault_tools", ro.seeded_value()),
         ]);
         if !ro.not_listed.is_empty() {
             let names = ro.not_listed.iter().cloned().map(Value::str).collect();
@@ -619,8 +639,9 @@ fn cmd_read_only(rest: &[String]) -> Result<(), String> {
         println!("{}", v.to_json());
         return Ok(());
     }
-    println!("{}", ro.allow_line());
-    println!("# Paste the line above into an agent definition (.claude/agents/<name>.md) for a reviewer.");
+    for line in read_only_text(&ro) {
+        println!("{line}");
+    }
     if let Some(line) = ro.not_listed_line() {
         println!("# {line}");
     }
@@ -1039,6 +1060,66 @@ mod tests {
             "{}",
             ro.allow_line()
         );
+    }
+
+    /// A lane reviewer seeds faults with Probatio (field report of
+    /// 2026-12-11: "it is not on the reviewers' allowed list"). Its tools
+    /// are not read-only, so they stay out of the read-only line and get
+    /// a line and a class of their own, each with what it writes. The
+    /// annotations are those of the Probatio 0.12.0 build's tools/list.
+    #[test]
+    fn a_reviewer_line_adds_the_seeded_fault_tools_and_the_read_only_line_stays_honest() {
+        let tool = |n: &str, ro: Option<bool>| {
+            let ann = ro.map_or(String::new(), |r| {
+                format!(r#","annotations":{{"readOnlyHint":{r}}}"#)
+            });
+            mh_json::parse(&format!(
+                r#"{{"name":"{n}","inputSchema":{{"type":"object"}}{ann}}}"#
+            ))
+            .unwrap()
+        };
+        let lists = vec![(
+            "probatio".to_string(),
+            Ok(vec![
+                tool("mutate_diff", None),
+                tool("mutate_patch", None),
+                tool("mutate_run", None),
+                tool("mutate_tally", Some(true)),
+                tool("job_status", Some(true)),
+                tool("cancel_job", None),
+                tool("schema", Some(true)),
+            ]),
+        )];
+        let root = Path::new("proj");
+        let cfg = Config::builtin();
+        let ro = read_only_of(&cfg, root, &lists);
+        let read_only = ro.allow_line();
+        assert!(read_only.contains("mcp__mem-harness__probatio_job_status"));
+        assert!(!read_only.contains("probatio_mutate_diff"), "{read_only}");
+        let reviewer = ro.reviewer_line();
+        assert!(reviewer.starts_with(&read_only), "{reviewer}");
+        for n in ["mutate_diff", "mutate_patch", "cancel_job"] {
+            assert!(
+                reviewer.contains(&format!("mcp__mem-harness__probatio_{n}")),
+                "{reviewer}"
+            );
+        }
+        assert!(!reviewer.contains("probatio_mutate_run"), "{reviewer}");
+        let text = read_only_text(&ro).join("\n");
+        assert!(text.contains(&reviewer), "{text}");
+        assert!(
+            text.contains("#   probatio_mutate_diff: with worktree_root and targetDir: its out folder in the worktree"),
+            "{text}"
+        );
+        let seeded = ro.seeded_value();
+        assert!(seeded
+            .get("probatio_mutate_patch")
+            .and_then(Value::as_str)
+            .is_some_and(|w| w.contains("Probatio's cache")));
+        // Probatio off: no reviewer line beyond the read-only one.
+        let none = read_only_of(&cfg, root, &[]);
+        assert_eq!(none.reviewer_line(), none.allow_line());
+        assert_eq!(read_only_text(&none).len(), 2);
     }
 
     #[test]

@@ -236,6 +236,10 @@ pub struct Route {
     /// Other ways agents put the question; `harness_ask` matches them too.
     /// Not shown in the instructions, which must stay short.
     pub phrases: Vec<String>,
+    /// How to call `tool` for this question (the arguments that matter,
+    /// such as a lane's worktree form); `harness_ask` gives it with the
+    /// tool. Empty: nothing to add. Not shown in the instructions.
+    pub how: String,
 }
 
 /// The `templates` setting: texts `harness_template` returns, with
@@ -1800,12 +1804,16 @@ fn parse_config(v: &Value, _source: &str) -> Result<Config, String> {
             .enumerate()
         {
             let ctx = format!("routes[{i}]");
-            known_keys(r, &["question", "tool", "also", "phrases"], &ctx)?;
+            known_keys(r, &["question", "tool", "also", "phrases", "how"], &ctx)?;
             routes.push(Route {
                 question: str_field(r, "question", &ctx)?,
                 tool: str_field(r, "tool", &ctx)?,
                 also: str_list(r.get("also"), &format!("{ctx}.also"))?,
                 phrases: str_list(r.get("phrases"), &format!("{ctx}.phrases"))?,
+                how: match r.get("how") {
+                    None => String::new(),
+                    Some(_) => str_field(r, "how", &ctx)?,
+                },
             });
         }
     }
@@ -2179,6 +2187,59 @@ mod review_tests {
         assert_eq!(c.backend("stele").unwrap().handshake_s, 90);
     }
 
+    /// The cards and templates tell a sub-agent one thing about long runs,
+    /// in the words the Specula lead found missing ("end your turn"), and a
+    /// lane's seeded faults go through Probatio's worktree form; no text
+    /// asks for a map update the next read does by itself (field report of
+    /// 2026-12-11).
+    #[test]
+    fn cards_say_end_your_turn_and_seed_faults_in_the_lanes_worktree() {
+        let c = Config::builtin();
+        let text = |k: &str| c.templates.texts[k].join("\n");
+        for kind in ["builder", "reviewer", "finisher", "review"] {
+            let t = text(kind);
+            assert!(
+                t.contains("in the background")
+                    && t.contains("at most one wait")
+                    && t.contains("end your turn")
+                    && t.contains("you will be told when it ends")
+                    && t.contains("Never a loop of short waits"),
+                "{kind}: {t}"
+            );
+        }
+        for (kind, t) in &c.templates.texts {
+            let t = t.join("\n");
+            assert!(
+                !t.contains("never poll") && !t.contains("start it once and wait"),
+                "{kind}"
+            );
+            assert!(
+                !t.contains("{chisel_update}") && !t.contains("{stele_index}"),
+                "{kind}: {t}"
+            );
+            assert!(
+                !t.contains("faults=[") && !t.contains("seed faults by hand ->"),
+                "{kind}"
+            );
+        }
+        for kind in ["builder", "reviewer", "review", "handback"] {
+            let t = text(kind);
+            assert!(
+                t.contains("{probatio_mutate_diff} {worktree_root: <worktree>, since: \"<base>...HEAD\", targetDir: <worktree>/target"),
+                "{kind}: {t}"
+            );
+        }
+        for kind in ["builder", "reviewer", "review"] {
+            assert!(
+                text(kind).contains("{probatio_mutate_patch} {worktree_root: <worktree>,"),
+                "{kind}"
+            );
+        }
+        let lead = text("lead");
+        assert!(lead.contains("mem-harness read-only-tools"), "{lead}");
+        assert!(lead.contains("{libellus_note} kind=context"), "{lead}");
+    }
+
     #[test]
     fn brief_sections_and_stores_are_in_config() {
         let c = Config::builtin();
@@ -2202,7 +2263,7 @@ mod review_tests {
         assert_eq!(open.parse, "hub-open-work");
         assert_eq!(
             open.args,
-            ["seals", "--json", "--state", "open", "--limit", "6"]
+            ["seals", "--json", "--state", "open", "--limit", "12"]
         );
         assert_eq!(open.only_if_store, "hub");
         assert_eq!(open.tool, "hub_seal_ls");

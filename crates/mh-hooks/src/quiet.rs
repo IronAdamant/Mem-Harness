@@ -11,9 +11,14 @@
 //! `[A-Za-z0-9_-]`, written in place, never renamed):
 //! - `<agent>.seen`: `1\t<last seen, Unix seconds>\t<type>\t<name>\t<agent id>`,
 //!   written at SubagentStart and at each of the agent's tool calls,
-//!   removed at SubagentStop (at a stop to wait on its own background
-//!   work too, [`waiting`], which keeps `<agent>.start`). A call from an
-//!   agent with no record (one resumed after it stopped) makes one.
+//!   removed at SubagentStop; at a stop to wait on its own background
+//!   work ([`waiting`]) it is written again with the stop's time, so the
+//!   quiet spell counts from the stop. A call from an agent with no record
+//!   (one resumed after it stopped) makes one.
+//! - `<agent>.wait`: the ids of the background tasks it stopped to wait
+//!   on, space-separated; removed at its next call. An agent waiting on
+//!   work that Vigil shows still running is not quiet; one waiting on work
+//!   that has ended, or that nothing can see, is told like any other.
 //! - `<agent>.told`: `<level> <last seen>`: what the main agent was told
 //!   about this quiet spell (1 at the figure, 2 at three times it). A told
 //!   file whose last-seen time is not the record's belongs to an older
@@ -68,6 +73,8 @@ pub fn seen(state: &Path, session: &str, id: &str, kind: &str, now: u64) {
     }
     let dir = session_dir(state, session);
     let file = dir.join(format!("{}.seen", clean(id)));
+    // A call ends a wait: the agent was woken.
+    let _ = std::fs::remove_file(dir.join(format!("{}.wait", clean(id))));
     let text = format!(
         "1\t{now}\t{}\t{}\t{}\n",
         plain(kind),
@@ -106,17 +113,30 @@ pub fn start_of(state: &Path, session: &str, id: &str) -> Option<u64> {
     std::fs::read_to_string(file).ok()?.trim().parse().ok()
 }
 
-/// A sub-agent stopped to wait on its own background work: out of the
-/// quiet watch until its next tool call (a wait is not quiet), its start
-/// time kept for its final stop.
-pub fn waiting(state: &Path, session: &str, id: &str) {
-    if session.trim().is_empty() || id.trim().is_empty() {
+/// A sub-agent of `kind` stopped at `now` to wait on its own background
+/// `tasks`: its quiet spell starts at the stop, and [`check`] tells of it
+/// only when that work is not seen running (the field's case: an agent
+/// that ended its turn to wait and was never woken). Its start time is
+/// kept for its final stop.
+pub fn waiting(state: &Path, session: &str, id: &str, kind: &str, tasks: &[String], now: u64) {
+    let (session, id) = (session.trim(), id.trim());
+    if session.is_empty() || id.is_empty() {
         return;
     }
-    let dir = session_dir(state, session.trim());
-    for ext in ["seen", "told"] {
-        let _ = std::fs::remove_file(dir.join(format!("{}.{ext}", clean(id.trim()))));
-    }
+    let dir = session_dir(state, session);
+    // The stop's input may not name the type: keep the one its calls gave.
+    let kept = std::fs::read_to_string(dir.join(format!("{}.seen", clean(id))))
+        .ok()
+        .and_then(|t| parse_seen(&t))
+        .map(|r| r.kind);
+    let kind = match kept {
+        Some(k) if kind.trim().is_empty() => k,
+        _ => kind.to_string(),
+    };
+    seen(state, session, id, &kind, now);
+    let _ = std::fs::remove_file(dir.join(format!("{}.told", clean(id))));
+    let ids: Vec<String> = tasks.iter().map(|t| clean(t)).collect();
+    let _ = std::fs::write(dir.join(format!("{}.wait", clean(id))), ids.join(" "));
 }
 
 /// Sub-agent `id` stopped: forget it.
@@ -125,9 +145,16 @@ pub fn gone(state: &Path, session: &str, id: &str) {
         return;
     }
     let dir = session_dir(state, session.trim());
-    for ext in ["seen", "told", "start"] {
+    for ext in ["seen", "told", "start", "wait"] {
         let _ = std::fs::remove_file(dir.join(format!("{}.{ext}", clean(id.trim()))));
     }
+}
+
+/// What a waiting agent waits on, and whether it still runs.
+#[derive(Clone, Debug, PartialEq)]
+struct Wait {
+    tasks: Vec<String>,
+    runs: Option<bool>,
 }
 
 /// One sub-agent's record.
@@ -178,11 +205,23 @@ fn minutes(secs: u64) -> String {
     }
 }
 
+/// Whether any of a waiting agent's tasks still runs (`None`: cannot
+/// tell); asked only of agents past the figure.
+pub type Runs<'a> = dyn Fn(&[String]) -> Option<bool> + 'a;
+
 /// The main agent's check: the sub-agents of `session` quiet for at least
 /// `quiet_minutes`, each told once per quiet spell and once more at three
-/// times the figure, most quiet first. `None` when there is nothing new,
-/// the watch is off (0), or the last check was under [`CHECK_EVERY`] ago.
-pub fn check(state: &Path, session: &str, quiet_minutes: u64, now: u64) -> Option<String> {
+/// times the figure, most quiet first. An agent that stopped to wait on
+/// its own background work is left out while `runs` says that work still
+/// runs. `None` when there is nothing new, the watch is off (0), or the
+/// last check was under [`CHECK_EVERY`] ago.
+pub fn check(
+    state: &Path,
+    session: &str,
+    quiet_minutes: u64,
+    now: u64,
+    runs: &Runs,
+) -> Option<String> {
     let session = session.trim();
     if quiet_minutes == 0 || session.is_empty() {
         return None;
@@ -202,7 +241,7 @@ pub fn check(state: &Path, session: &str, quiet_minutes: u64, now: u64) -> Optio
     }
     let _ = std::fs::write(&stamp, now.to_string());
     let figure = quiet_minutes * 60;
-    let mut found: Vec<(u64, u8, Seen)> = Vec::new();
+    let mut found: Vec<(u64, u8, Seen, Option<Wait>)> = Vec::new();
     for e in std::fs::read_dir(&dir).ok()?.flatten() {
         let path = e.path();
         if path.extension().and_then(|x| x.to_str()) != Some("seen") {
@@ -225,8 +264,20 @@ pub fn check(state: &Path, session: &str, quiet_minutes: u64, now: u64) -> Optio
         } else {
             continue;
         };
+        let wait = std::fs::read_to_string(path.with_extension("wait"))
+            .ok()
+            .map(|t| {
+                let tasks: Vec<String> = t.split_whitespace().map(str::to_string).collect();
+                let runs = if tasks.is_empty() { None } else { runs(&tasks) };
+                Wait { tasks, runs }
+            });
+        // Waiting on work that still runs: not quiet (Vigil watches that
+        // work); asked again at the next check.
+        if wait.as_ref().is_some_and(|w| w.runs == Some(true)) {
+            continue;
+        }
         let _ = std::fs::write(&told_file, format!("{level} {}", rec.last));
-        found.push((quiet, level, rec));
+        found.push((quiet, level, rec, wait));
     }
     if found.is_empty() {
         return None;
@@ -234,8 +285,24 @@ pub fn check(state: &Path, session: &str, quiet_minutes: u64, now: u64) -> Optio
     found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.name.cmp(&b.2.name)));
     let lines: Vec<String> = found
         .iter()
-        .map(|(quiet, level, r)| {
+        .map(|(quiet, level, r, wait)| {
             let who = format!("- `{}` ({}, agent id {})", r.name, r.kind, r.id);
+            if let Some(w) = wait {
+                let still = if *level == 2 { "STILL " } else { "" };
+                let tasks = if w.tasks.is_empty() {
+                    "its own background work".to_string()
+                } else {
+                    format!("its own background work ({})", w.tasks.join(", "))
+                };
+                let seen = match w.runs {
+                    Some(_) => "Vigil shows none of it still running, so it may never be woken",
+                    _ => "whether that work still runs cannot be seen here (vigil_list shows it)",
+                };
+                return format!(
+                    "{who}: {still}no tool call since it stopped {} ago to wait on {tasks}; {seen}. Look at its output, then message it or stop it.",
+                    minutes(*quiet)
+                );
+            }
             if *level == 2 {
                 format!(
                     "{who}: STILL no tool call, {} now; it is probably stuck on a wait that will not end. Look at its output, then stop it or message it.",
@@ -302,13 +369,86 @@ mod tests {
 
     const M: u64 = 60;
 
+    /// No Vigil: whether a waited-on task runs cannot be told.
+    fn none(_: &[String]) -> Option<bool> {
+        None
+    }
+    const NONE: fn(&[String]) -> Option<bool> = none;
+
+    /// The field's case (slice A made a stop to wait silent): a sub-agent
+    /// that ended its turn to wait on its own build is out of sight while
+    /// the build runs, and is told when that work has ended (or nothing
+    /// can see it) and it was never woken. Before, a waiting agent's
+    /// record was removed and the watch never saw it again.
+    #[test]
+    fn an_agent_that_stopped_to_wait_and_was_never_woken_is_told() {
+        let st = state("waiting");
+        let t0 = 1_000_000;
+        seen(&st, "s1", "a1b2c3d4e5", "lane-builder", t0);
+        // The stop's input names no type: the one its calls gave is kept.
+        waiting(
+            &st,
+            "s1",
+            "a1b2c3d4e5",
+            "",
+            &["bwhbz6krd".to_string()],
+            t0 + 5 * M,
+        );
+        let running = std::cell::Cell::new(Some(true));
+        let asked = std::cell::RefCell::new(Vec::new());
+        let runs = |ids: &[String]| {
+            asked.borrow_mut().push(ids.to_vec());
+            running.get()
+        };
+        // Its build still runs: not quiet, however long.
+        assert!(check(&st, "s1", 30, t0 + 40 * M, &runs).is_none());
+        assert_eq!(asked.borrow()[0], ["bwhbz6krd"]);
+        // The build ended and nothing woke it.
+        running.set(Some(false));
+        let t = check(&st, "s1", 30, t0 + 45 * M, &runs).unwrap();
+        assert!(
+            t.contains("- `lane-builder-b2c3d4e5` (lane-builder, agent id a1b2c3d4e5): no tool call since it stopped 40 minutes ago to wait on its own background work (bwhbz6krd); Vigil shows none of it still running, so it may never be woken."),
+            "{t}"
+        );
+        assert!(
+            check(&st, "s1", 30, t0 + 50 * M, &runs).is_none(),
+            "told once"
+        );
+        let t = check(&st, "s1", 30, t0 + 100 * M, &runs).unwrap();
+        assert!(
+            t.contains("STILL no tool call since it stopped 95 minutes ago"),
+            "{t}"
+        );
+        // A call (woken) ends the wait: an ordinary record again.
+        seen(&st, "s1", "a1b2c3d4e5", "lane-builder", t0 + 101 * M);
+        assert!(!session_dir(&st, "s1").join("a1b2c3d4e5.wait").exists());
+        // Without Vigil the wait is told at the figure, saying it cannot see.
+        waiting(
+            &st,
+            "s1",
+            "a1b2c3d4e5",
+            "lane-builder",
+            &["b2".to_string()],
+            t0 + 102 * M,
+        );
+        let t = check(&st, "s1", 30, t0 + 140 * M, &NONE).unwrap();
+        assert!(
+            t.contains("cannot be seen here (vigil_list shows it)"),
+            "{t}"
+        );
+        // The final stop forgets it.
+        gone(&st, "s1", "a1b2c3d4e5");
+        assert!(!session_dir(&st, "s1").join("a1b2c3d4e5.wait").exists());
+        let _ = std::fs::remove_dir_all(&st);
+    }
+
     #[test]
     fn a_quiet_agent_is_told_once_then_once_more_plainly_at_three_times() {
         let st = state("once");
         let t0 = 1_000_000;
         seen(&st, "s1", "a1b2c3d4e5", "Explore", t0);
-        assert!(check(&st, "s1", 30, t0 + 29 * M).is_none());
-        let t = check(&st, "s1", 30, t0 + 40 * M).unwrap();
+        assert!(check(&st, "s1", 30, t0 + 29 * M, &NONE).is_none());
+        let t = check(&st, "s1", 30, t0 + 40 * M, &NONE).unwrap();
         assert!(
             t.contains(
                 "- `explore-b2c3d4e5` (Explore, agent id a1b2c3d4e5): no tool call for 40 minutes"
@@ -317,11 +457,11 @@ mod tests {
         );
         assert!(t.contains("25-minute build"), "{t}");
         // Told once per spell, past the throttle too.
-        assert!(check(&st, "s1", 30, t0 + 50 * M).is_none());
-        assert!(check(&st, "s1", 30, t0 + 80 * M).is_none());
-        let t = check(&st, "s1", 30, t0 + 95 * M).unwrap();
+        assert!(check(&st, "s1", 30, t0 + 50 * M, &NONE).is_none());
+        assert!(check(&st, "s1", 30, t0 + 80 * M, &NONE).is_none());
+        let t = check(&st, "s1", 30, t0 + 95 * M, &NONE).unwrap();
         assert!(t.contains("STILL no tool call, 95 minutes now"), "{t}");
-        assert!(check(&st, "s1", 30, t0 + 200 * M).is_none());
+        assert!(check(&st, "s1", 30, t0 + 200 * M, &NONE).is_none());
         let _ = std::fs::remove_dir_all(&st);
     }
 
@@ -349,10 +489,10 @@ mod tests {
         let st = state("throttle");
         let t0 = 1_000_000;
         seen(&st, "s1", "a1", "Explore", t0);
-        assert!(check(&st, "s1", 30, t0 + 29 * M).is_none());
+        assert!(check(&st, "s1", 30, t0 + 29 * M, &NONE).is_none());
         // 30 minutes passed, but the last check was a minute ago.
-        assert!(check(&st, "s1", 30, t0 + 30 * M).is_none());
-        assert!(check(&st, "s1", 30, t0 + 29 * M + CHECK_EVERY).is_some());
+        assert!(check(&st, "s1", 30, t0 + 30 * M, &NONE).is_none());
+        assert!(check(&st, "s1", 30, t0 + 29 * M + CHECK_EVERY, &NONE).is_some());
         let _ = std::fs::remove_dir_all(&st);
     }
 
@@ -361,10 +501,10 @@ mod tests {
         let st = state("spell");
         let t0 = 1_000_000;
         seen(&st, "s1", "a1", "builder", t0);
-        assert!(check(&st, "s1", 30, t0 + 31 * M).is_some());
+        assert!(check(&st, "s1", 30, t0 + 31 * M, &NONE).is_some());
         seen(&st, "s1", "a1", "builder", t0 + 35 * M);
-        assert!(check(&st, "s1", 30, t0 + 60 * M).is_none());
-        let t = check(&st, "s1", 30, t0 + 70 * M).unwrap();
+        assert!(check(&st, "s1", 30, t0 + 60 * M, &NONE).is_none());
+        let t = check(&st, "s1", 30, t0 + 70 * M, &NONE).unwrap();
         assert!(t.contains("no tool call for 35 minutes"), "{t}");
         let _ = std::fs::remove_dir_all(&st);
     }
@@ -378,12 +518,12 @@ mod tests {
         seen(&st, "s1", "cccc3333", "Explore", t0);
         gone(&st, "s1", "cccc3333");
         seen(&st, "s2", "dddd4444", "Explore", t0);
-        let t = check(&st, "s1", 30, t0 + 50 * M).unwrap();
+        let t = check(&st, "s1", 30, t0 + 50 * M, &NONE).unwrap();
         let (b, a) = (t.find("bbbb2222").unwrap(), t.find("aaaa1111").unwrap());
         assert!(b < a, "{t}");
         assert!(!t.contains("cccc3333") && !t.contains("dddd4444"), "{t}");
         // Off.
-        assert!(check(&st, "s2", 0, t0 + 500 * M).is_none());
+        assert!(check(&st, "s2", 0, t0 + 500 * M, &NONE).is_none());
         let _ = std::fs::remove_dir_all(&st);
     }
 
@@ -393,10 +533,10 @@ mod tests {
         let t0 = 1_000_000;
         seen(&st, "s1", "a1", "Explore", t0);
         sweep(&st, "s1", "compact");
-        assert!(check(&st, "s1", 30, t0 + 40 * M).is_some());
+        assert!(check(&st, "s1", 30, t0 + 40 * M, &NONE).is_some());
         seen(&st, "s1", "a2", "Explore", t0);
         sweep(&st, "s1", "resume");
-        assert!(check(&st, "s1", 30, t0 + 500 * M).is_none());
+        assert!(check(&st, "s1", 30, t0 + 500 * M, &NONE).is_none());
         let _ = std::fs::remove_dir_all(&st);
     }
 

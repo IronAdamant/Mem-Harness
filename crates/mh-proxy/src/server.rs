@@ -195,6 +195,44 @@ pub struct Shared {
     retry_timer: bool,
     /// The registry feed's tally (leaf lock).
     seal_stats: Mutex<seals::Stats>,
+    /// The seal feed's turns. Feeds reach the hub in the order of the
+    /// writes they follow, so a note's open seal never lands after its
+    /// resolve's closed one (they run on threads of their own).
+    feed_turn: Arc<(Mutex<FeedQueue>, Condvar)>,
+}
+
+/// Tickets of the seal feed: the next to give, the one whose turn it is,
+/// and later ones already ended (a thread that could not start).
+#[derive(Default)]
+struct FeedQueue {
+    next: u64,
+    turn: u64,
+    ended: std::collections::BTreeSet<u64>,
+}
+
+/// One feed's ticket: ends its turn however its thread ends (or when the
+/// thread never starts), so the next one runs.
+struct FeedTurn(Arc<(Mutex<FeedQueue>, Condvar)>, u64);
+
+impl FeedTurn {
+    fn wait(&self) {
+        let mut q = lock(&self.0 .0);
+        while q.turn != self.1 {
+            q = self.0 .1.wait(q).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+impl Drop for FeedTurn {
+    fn drop(&mut self) {
+        let mut guard = lock(&self.0 .0);
+        let q = &mut *guard;
+        q.ended.insert(self.1);
+        while q.ended.remove(&q.turn) {
+            q.turn += 1;
+        }
+        self.0 .1.notify_all();
+    }
 }
 
 /// Decrements the active-thread count when a tracked thread ends.
@@ -278,6 +316,7 @@ pub fn run<R: BufRead, W: Write + Send + 'static>(
         log_min: AtomicUsize::new(0),
         retry_timer: opts.retry_timer,
         seal_stats: Mutex::new(seals::Stats::default()),
+        feed_turn: Arc::new((Mutex::new(FeedQueue::default()), Condvar::new())),
     });
 
     let weak = Arc::downgrade(&shared);
@@ -1307,7 +1346,7 @@ impl Shared {
                         self.after_reply(i, bare, name, job_args.as_ref(), &v);
                     }
                     if let (Some(agent), false) = (feed_for, result_failed(&v)) {
-                        self.feed_seals(name, agent, &v);
+                        self.feed_seals(name, i, tool, bare, agent, &v);
                     }
                     if result_failed(&v) {
                         self.add_init_hint(b.name(), name, &mut v);
@@ -1369,17 +1408,31 @@ impl Shared {
     }
 
     /// After a successful write of `tool` (exposed name) for `agent`: send
-    /// every `{ref, stamp}` in its reply to the hub's `seal_put`, on a
-    /// thread of its own. The reply itself is already made and is never
-    /// changed.
-    fn feed_seals(self: &Arc<Self>, tool: &str, agent: String, reply: &Value) {
+    /// every `{ref, stamp}` in its reply to the hub's `seal_put`, each in
+    /// the state the reply gives it (open, done, superseded; see
+    /// [`seals::plan`]), on a thread of its own. Notes the reply names
+    /// without their state (a batch's items, `retired` ids, a lane's or a
+    /// keep's `ids`) are read first with the backend's own `get` (`own` is
+    /// the backend's name of the tool called, `bare` without its prefix).
+    /// The reply itself is already made and is never changed.
+    fn feed_seals(
+        self: &Arc<Self>,
+        tool: &str,
+        backend: usize,
+        own: &str,
+        bare: &str,
+        agent: String,
+        reply: &Value,
+    ) {
         if self.closing.load(Ordering::SeqCst) {
             return;
         }
-        let Some(items) = jobs::payload(reply).map(|p| seals::items(&p)) else {
+        let Some(feed) = jobs::payload(reply)
+            .map(|p| seals::plan(self.backends()[backend].name(), bare, &p, &agent))
+        else {
             return;
         };
-        let Some(h) = self.index_of(seals::HUB).filter(|_| !items.is_empty()) else {
+        let Some(h) = self.index_of(seals::HUB).filter(|_| !feed.is_empty()) else {
             return;
         };
         // A hub that listed its tools without seal_put is older than 1.5.0.
@@ -1399,14 +1452,60 @@ impl Shared {
                 "the hub has no seal_put; upgrade CoordinationHub to 1.5.0 or later".into(),
             );
         }
-        let n = items.len() as u64;
-        let args = Value::obj(vec![
-            ("agent_id", Value::str(agent)),
-            ("items", Value::Array(items)),
-        ]);
+        let get = format!("{}get", own.strip_suffix(bare).unwrap_or(""));
         let s = self.clone();
         let tool = tool.to_string();
+        let turn = {
+            let mut q = lock(&self.feed_turn.0);
+            q.next += 1;
+            FeedTurn(self.feed_turn.clone(), q.next - 1)
+        };
         self.spawn_tracked("seal-feed", None, move || {
+            // After the feeds of earlier writes; the turn passes on when
+            // `turn` drops, whatever happens here.
+            turn.wait();
+            let mut items = feed.items;
+            if !feed.fetch.is_empty() {
+                let lib = s.backends()[backend].clone();
+                for f in &feed.fetch {
+                    if s.closing.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let args = Value::obj(vec![
+                        ("agent", Value::str(f.agent.clone())),
+                        ("id", Value::str(f.id.clone())),
+                    ]);
+                    let got = catch_unwind(AssertUnwindSafe(|| {
+                        lib.call_tool(&get, args, None, &CancelToken::new())
+                    }));
+                    match got {
+                        Ok(Ok(v)) if !result_failed(&v) => {
+                            let seal =
+                                jobs::payload(&v).and_then(|n| seals::seal_of(&n, f.by.as_deref()));
+                            let fresh = seal
+                                .filter(|i| !items.iter().any(|x| x.get("ref") == i.get("ref")));
+                            items.extend(fresh);
+                        }
+                        Ok(Ok(v)) => s.feed_failed(
+                            &tool,
+                            format!("{get} {}: {}", f.id, first_text(&v).trim()),
+                        ),
+                        Ok(Err(e)) => s.feed_failed(&tool, format!("{get} {}: {e}", f.id)),
+                        Err(p) => s.feed_failed(
+                            &tool,
+                            format!("{get} {} panicked: {}", f.id, panic_text(p.as_ref())),
+                        ),
+                    }
+                }
+            }
+            if items.is_empty() {
+                return;
+            }
+            let n = items.len() as u64;
+            let args = Value::obj(vec![
+                ("agent_id", Value::str(agent)),
+                ("items", Value::Array(items)),
+            ]);
             let hub = s.backends()[h].clone();
             let res = catch_unwind(AssertUnwindSafe(|| {
                 hub.call_tool(seals::SEAL_PUT, args, None, &CancelToken::new())
@@ -1997,6 +2096,8 @@ impl Shared {
             ("backends", Value::Array(backends)),
             ("read_only_tools", read_only.to_value()),
             ("allow_list", Value::str(read_only.allow_line())),
+            ("reviewer_allow_list", Value::str(read_only.reviewer_line())),
+            ("seeded_fault_tools", read_only.seeded_value()),
             (
                 "jobs",
                 Value::obj(vec![

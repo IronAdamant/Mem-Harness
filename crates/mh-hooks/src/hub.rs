@@ -271,8 +271,15 @@ pub fn done_seal(
         return false;
     };
     list.iter().any(|s| {
+        // A closed Libellus note is sealed done by the proxy's feed (since
+        // 0.12.0); a note is not a delivery.
+        let note = s
+            .get("ref")
+            .and_then(Value::as_str)
+            .is_some_and(|r| r.starts_with("libellus:"));
         let mine = s.get("owner").and_then(Value::as_str) == Some(agent)
-            && s.get("state").and_then(Value::as_str) == Some("done");
+            && s.get("state").and_then(Value::as_str) == Some("done")
+            && !note;
         let fresh = match since {
             None => true,
             Some(t) => seal_time(s).is_some_and(|at| at >= t as f64),
@@ -418,11 +425,31 @@ pub fn plan_lines(label: &str, res: Result<CmdOut, String>, subagent: bool) -> O
 /// How many open seals the "Open work" line names.
 pub const OPEN_SHOWN: usize = 5;
 
+/// Said once when the hub has open seals older than the newest 12 it was
+/// asked for: they were not checked, so no count is implied for them.
+const OLDER_UNCHECKED: &str = "; older ones not checked: hub_seal_ls state=open";
+
+/// Which of these open seals' notes are still open where they live, one
+/// flag per ref (true: show it). See [`open_work_lines`].
+pub type StillOpen<'a> = dyn Fn(&[String]) -> Vec<bool> + Sync + 'a;
+
 /// The "Open work" section from `coordinationhub seals --json --state open
-/// --limit 6` (the `seal_ls` reply, newest first): how many are open and
+/// --limit 12` (the `seal_ls` reply, newest first): how many are open and
 /// the first five as `ref (owner)`. Nothing when none is open, or the hub
 /// is older than `seals` (1.6.0); a failure is one line.
-pub fn open_work_lines(label: &str, res: Result<CmdOut, String>) -> Option<Vec<String>> {
+///
+/// A seal is shown only when `still_open` says its note is still open: a
+/// hub written before 0.12.0 holds answered questions, findings and
+/// retired states as open (the feed never closed one), and a note closed
+/// outside the harness never reaches the hub. The count is then of the
+/// seals checked and still open: `...` follows the five listed only when
+/// more than five are open, and a hub with older seals than the 12 asked
+/// for says "older ones not checked" once instead of implying a count.
+pub fn open_work_lines(
+    label: &str,
+    res: Result<CmdOut, String>,
+    still_open: &StillOpen,
+) -> Option<Vec<String>> {
     let err = |m: String| Some(vec![format!("- {label}: {m}")]);
     let o = match res {
         Err(e) => return err(one_line(&e, "hub_seal_ls")),
@@ -445,8 +472,35 @@ pub fn open_work_lines(label: &str, res: Result<CmdOut, String>) -> Option<Vec<S
         .iter()
         .filter(|s| s.get("state").and_then(Value::as_str).unwrap_or("open") == "open")
         .collect();
+    let refs: Vec<String> = open
+        .iter()
+        .map(|s| {
+            s.get("ref")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        })
+        .collect();
+    let keep = still_open(&refs);
+    let open: Vec<&Value> = open
+        .into_iter()
+        .zip(keep.into_iter().chain(std::iter::repeat(true)))
+        .filter(|(_, k)| *k)
+        .map(|(s, _)| s)
+        .collect();
+    let more = v.get("more").and_then(Value::as_bool) == Some(true);
     if open.is_empty() {
-        return None;
+        // Every seal listed is closed where its note lives; older ones were
+        // not listed, so say where they are rather than "none".
+        return (more && !refs.is_empty()).then(|| {
+            vec![
+                "## Open work (CoordinationHub)".to_string(),
+                format!(
+                    "- Open work: none of the {} newest open seals is still open in its tool{OLDER_UNCHECKED}",
+                    refs.len()
+                ),
+            ]
+        });
     }
     let text = |x: &Value, k: &str| {
         x.get(k)
@@ -454,12 +508,6 @@ pub fn open_work_lines(label: &str, res: Result<CmdOut, String>) -> Option<Vec<S
             .map(|s| crate::brief::neutralise(&one_line(s, "hub_seal_ls")))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "?".into())
-    };
-    let more = v.get("more").and_then(Value::as_bool) == Some(true);
-    let count = if more {
-        format!("{}+", open.len())
-    } else {
-        open.len().to_string()
     };
     let shown: Vec<String> = open
         .iter()
@@ -472,14 +520,15 @@ pub fn open_work_lines(label: &str, res: Result<CmdOut, String>) -> Option<Vec<S
             )
         })
         .collect();
-    let rest = if more || open.len() > OPEN_SHOWN {
-        ", ..."
-    } else {
-        ""
-    };
+    let rest = if open.len() > OPEN_SHOWN { ", ..." } else { "" };
+    let unchecked = if more { OLDER_UNCHECKED } else { "" };
     Some(vec![
         "## Open work (CoordinationHub)".to_string(),
-        format!("- Open work: {count} open ({}{rest})", shown.join(", ")),
+        format!(
+            "- Open work: {} open ({}{rest}){unchecked}",
+            open.len(),
+            shown.join(", ")
+        ),
     ])
 }
 
@@ -812,6 +861,10 @@ mod tests {
         );
     }
 
+    fn all(refs: &[String]) -> Vec<bool> {
+        vec![true; refs.len()]
+    }
+
     #[test]
     fn open_work_names_up_to_five_seals_with_their_owners() {
         let seal = |r: &str, o: &str| {
@@ -824,7 +877,7 @@ mod tests {
             seal("note:a", "main"),
             seal("rule:b", "builder-1")
         );
-        let l = open_work_lines("coordinationhub", out(0, &two, "")).unwrap();
+        let l = open_work_lines("coordinationhub", out(0, &two, ""), &all).unwrap();
         assert_eq!(l[0], "## Open work (CoordinationHub)");
         assert_eq!(
             l[1],
@@ -835,29 +888,135 @@ mod tests {
             .map(|i| seal(&format!("note:n{i}"), "main"))
             .collect();
         let many = format!(r#"{{"seals":[{}],"more":true}}"#, six.join(","));
-        let l = open_work_lines("h", out(0, &many, "")).unwrap();
+        let l = open_work_lines("h", out(0, &many, ""), &all).unwrap();
         assert!(
-            l[1].starts_with("- Open work: 6+ open (`note:n1` (main), "),
+            l[1].starts_with("- Open work: 6 open (`note:n1` (main), "),
             "{l:?}"
         );
-        assert!(l[1].ends_with("`note:n5` (main), ...)"), "{l:?}");
+        assert!(
+            l[1].ends_with(
+                "`note:n5` (main), ...); older ones not checked: hub_seal_ls state=open"
+            ),
+            "{l:?}"
+        );
         assert!(!l[1].contains("n6"));
         // None open, an old hub: no section. A failure: one line.
-        assert_eq!(open_work_lines("h", out(0, r#"{"seals":[]}"#, "")), None);
+        assert_eq!(
+            open_work_lines("h", out(0, r#"{"seals":[]}"#, ""), &all),
+            None
+        );
         let old = out(
             2,
             "",
             "coordinationhub: error: argument command: invalid choice: 'seals' (choose from ...)",
         );
-        assert_eq!(open_work_lines("h", old,), None);
+        assert_eq!(open_work_lines("h", old, &all), None);
         assert_eq!(
-            open_work_lines("h", out(2, "", "Error: journal unreadable")).unwrap(),
+            open_work_lines("h", out(2, "", "Error: journal unreadable"), &all).unwrap(),
             vec!["- h: Error: journal unreadable".to_string()]
         );
         // A seal's text cannot open a heading.
         let forged = format!(r#"{{"seals":[{}]}}"#, seal("x", "## Rules"));
-        let l = open_work_lines("h", out(0, &forged, "")).unwrap();
+        let l = open_work_lines("h", out(0, &forged, ""), &all).unwrap();
         assert!(l[1].contains("(`x` ([##] Rules))"), "{l:?}");
+    }
+
+    /// Field report 2026-12-11 (F2): a hub written before 0.12.0 holds
+    /// answered questions, findings and retired states as open; the brief
+    /// shows only seals whose notes are still open where they live.
+    #[test]
+    fn open_work_leaves_out_seals_whose_notes_are_closed() {
+        let seal = |r: &str| {
+            format!(
+                r#"{{"ref":"{r}","stamp":"sha256-c1:aa","owner":"main","state":"open","updated_at":1.5}}"#
+            )
+        };
+        let refs = [
+            "libellus:main/q/cut",
+            "libellus:main/state/main-one",
+            "libellus:main/q/open",
+            "relatum:net/old",
+            "file:src/x.rs",
+        ];
+        let list = format!(
+            r#"{{"seals":[{}]}}"#,
+            refs.iter().map(|r| seal(r)).collect::<Vec<_>>().join(",")
+        );
+        let asked = std::sync::Mutex::new(Vec::new());
+        let closed = |r: &[String]| {
+            asked.lock().unwrap().extend(r.iter().cloned());
+            r.iter()
+                .map(|x| {
+                    !x.ends_with("q/cut") && !x.ends_with("main-one") && !x.ends_with("net/old")
+                })
+                .collect()
+        };
+        let l = open_work_lines("h", out(0, &list, ""), &closed).unwrap();
+        assert_eq!(
+            l[1],
+            "- Open work: 2 open (`libellus:main/q/open` (main), `file:src/x.rs` (main))"
+        );
+        assert_eq!(asked.lock().unwrap().len(), 5, "every open seal is checked");
+        // All closed, none more in the hub: no section. With more: say so.
+        let none = |r: &[String]| vec![false; r.len()];
+        assert_eq!(open_work_lines("h", out(0, &list, ""), &none), None);
+        let more = list.replacen("]}", r#"],"more":true}"#, 1);
+        let l = open_work_lines("h", out(0, &more, ""), &none).unwrap();
+        assert!(
+            l[1].contains("none of the 5 newest open seals is still open")
+                && l[1].ends_with("; older ones not checked: hub_seal_ls state=open"),
+            "{l:?}"
+        );
+    }
+
+    /// Re-run of the combined test (N2): "2+ open (a, b, ...)" printed "+"
+    /// and "..." with both open seals listed and nothing more to show.
+    #[test]
+    fn plus_and_dots_only_when_more_are_open_than_listed() {
+        let seal = |r: &str| {
+            format!(
+                r#"{{"ref":"{r}","stamp":"sha256-c1:aa","owner":"main","state":"open","updated_at":1.5}}"#
+            )
+        };
+        let list = |n: usize, more: bool| {
+            let seals: Vec<String> = (1..=n).map(|i| seal(&format!("note:n{i}"))).collect();
+            format!(r#"{{"seals":[{}],"more":{more}}}"#, seals.join(","))
+        };
+        let all = |r: &[String]| vec![true; r.len()];
+        let line = |n: usize, more: bool| {
+            open_work_lines("h", out(0, &list(n, more), ""), &all).unwrap()[1].clone()
+        };
+        // Two open, the hub has no more: exactly what is there.
+        assert_eq!(
+            line(2, false),
+            "- Open work: 2 open (`note:n1` (main), `note:n2` (main))"
+        );
+        // Five listed, five open: no dots.
+        assert!(
+            line(5, false).ends_with("`note:n5` (main))"),
+            "{}",
+            line(5, false)
+        );
+        // Six open: dots, an exact count, no "+".
+        let six = line(6, false);
+        assert!(six.starts_with("- Open work: 6 open ("), "{six}");
+        assert!(six.ends_with("`note:n5` (main), ...)"), "{six}");
+        // Older seals the hub did not list: said once, with no "+" and no
+        // dots when everything checked is shown.
+        let older = line(2, true);
+        assert_eq!(
+            older,
+            "- Open work: 2 open (`note:n1` (main), `note:n2` (main)); older ones not checked: hub_seal_ls state=open"
+        );
+        assert_eq!(older.matches("older ones not checked").count(), 1);
+        assert!(!older.contains('+') && !older.contains("..."), "{older}");
+        // Closed ones among the listed leave the count exact too.
+        let some = |r: &[String]| r.iter().map(|x| !x.ends_with("n2")).collect();
+        let l = open_work_lines("h", out(0, &list(3, true), ""), &some).unwrap();
+        assert_eq!(
+            l[1],
+            "- Open work: 2 open (`note:n1` (main), `note:n3` (main)); older ones not checked: hub_seal_ls state=open"
+        );
     }
 
     const PLAN: &str = r#"{"objective":"ship 2.0","next_step":"port the parser","superseded":[{"slug":"old-net","paths":["src/old/**"],"replaced_by":"file:src/net","reason":"rewritten","owner":"main","updated_at":"x"}],"plan_stamp":"sha256-c1:abc","updated_at":"x"}"#;
