@@ -108,14 +108,18 @@ Two hooks cover what was not saved:
   did). A save is a save tool, an edit to a file in `brief.save_paths`
   (Claude Code's memory folder, `HANDOFF.md`, `DESIGN.md`, `ROADMAP.md`,
   `docs/design/`, ...), or a shell command that names the memory folder; a
-  `git commit` in the turn counts as recorded. Files outside the project
-  are never rules changes.
+  `git commit` in the turn counts as recorded (under `"edits"` too).
+  Files outside the project are never rules changes.
 - **When the main agent's last message states a decision and the turn saved
   and committed nothing**, it is not stopped: its next prompt carries a
   one-line note saying where each kind of thing belongs, which costs no
-  request. A sentence that denies, asks about, quotes or reports a kept
-  decision does not count, nor does a message that quotes one of
-  `brief.decision_words`. In a git
+  request. A word never blocks a stop. Only a decision the agent makes in
+  that message counts ("My decision: ...", "I decided to ...", "We chose
+  ...", "Do not use X"): not one that is yours or another's ("as you
+  decided", "your decision", "you ruled out"), a past one ("what I had
+  decided", "the meshing decision"), a phrase ("the scripts do not use"),
+  or a sentence that denies, asks about, quotes or reports a kept
+  decision; nor a message that quotes one of `brief.decision_words`. In a git
   repository, edits made with shell commands count too: the hook compares
   the working tree (as `git status` sees it) with where it stood when the
   turn began, and counts the change only when the turn ran an edit or shell
@@ -147,12 +151,28 @@ neither wrote down nor put in the summary.
   its plan line. The main session is told at the hand-back figure to save
   and tell you, again without numbers.
 - **Every sub-agent's hand-back is saved to disk**, in the project's
-  `.swarmwork/handbacks/<time>-<agent>.md`: its `SubagentHandback` report,
-  else its final message, else the last text of its record, with a header
-  (agent, type, id, time, where the text came from). The lead's next tool
-  call or prompt says one line per hand-back: who, where the file is, and,
-  with an Adsertio store, how many claims that agent wrote and how many
-  carry evidence. Role cards say the final message is saved there.
+  `.swarmwork/handbacks/<time>-<description>.md` (the task description its
+  lead gave it as a slug, `20261210T191500Z-skin-widths-build-item-2.md`;
+  the agent's name when there is none): its `SubagentHandback` report,
+  else its final message, else the last text of its record. The file is
+  the report alone, ready to file in a lane's folder; `index.tsv` beside
+  it has one line per file (file, time, agent, type, agent id,
+  description, where the text came from). The lead's next tool call or
+  prompt says one line per hand-back: who, its type and description,
+  where the file is, and, with an Adsertio store, how many claims that
+  agent wrote and how many carry evidence. Role cards say the final
+  message is saved there.
+- **A stop to wait is not a hand-back.** A sub-agent that starts a build in
+  the background and ends its turn to wait for its notification has not
+  reported: that stop saves no file, tells the lead nothing and asks the
+  agent nothing; the stop after its work reports saves the one file. Which
+  tasks are its own comes from its session record (a tool result opening
+  with "Command running in background with ID: ...", "... moved to the
+  background (ID: ...)" or "Monitor started (task ..."); whether one still
+  runs, from the stop's `background_tasks` list when Claude Code sends it,
+  else from the record (no notification with a status, no `TaskStop`, a
+  Monitor not past its expiry) and, when Vigil is configured, `vigil list`.
+  A `SubagentHandback` call always ends the run.
   Settings under `brief`: `save_handbacks` (on), `handbacks_keep` (200
   files) and `handbacks_days` (30).
 - **When a record file is ahead of Libellus**: the main agent's brief
@@ -376,7 +396,7 @@ Brief settings added in 0.6.0 (a project's `.mem-harness/harness.json` may set t
 |---|---|---|
 | `nudge_when` | `"rules"` | `rules`: the stop check asks only after a turn that edited a file in `nudge_paths` (a stated decision only leaves a note for the next prompt, since 0.7.1); `edits`: after any turn that changed files (0.5) |
 | `nudge_paths` | `.claude/*`, `AGENTS.md`, `CLAUDE.md`, `.mem-harness/*`, `.swarmnotes/*`, `.github/workflows/*`, ... | Path patterns of configuration, rules and agent definitions; `*` matches anything, `/` included |
-| `decision_words` | `decided`, `decision`, `we chose`, `from now on`, `ruled out`, `dead end`, `do not use`, ... | Whole words or phrases, any case, that make a final message "state a decision" (not in a negation, question, quote or report of a kept decision) |
+| `decision_words` | `decided`, `decision`, `we chose`, `from now on`, `ruled out`, `dead end`, `do not use`, ... | Whole words or phrases, any case, that make a final message "state a decision" (not in a negation, question, quote or report of a kept decision, nor someone else's; the built-in `decision`, `decided` and `do not use` forms only as a decision made here) |
 | `save_paths` | `*/.claude/projects/*/memory/*`, `HANDOFF.md`, `ROADMAP.md`, `DESIGN.md`, `docs/design/*`, `docs/decisions/*`, `docs/adr/*` (and `*/` forms) | Files that keep decisions: an edit to one counts as a save and is never a rules change (0.7.1) |
 | `protected` | `[]` | Files a lead must never brief an edit to (guards, allow-lists, a gate's tables), as path patterns; listed in the brief |
 | `context_check` | `true` | Tell each agent once at `templates.plan_tokens` and once at `handback_tokens` |
@@ -394,7 +414,7 @@ Brief settings added in 0.11.0 (a project file may set these too):
 
 | Key under `brief` | Default | Does |
 |---|---|---|
-| `save_handbacks` | `true` | Save every sub-agent's hand-back to `.swarmwork/handbacks/` and tell the lead where |
+| `save_handbacks` | `true` | Save every sub-agent's final hand-back to `.swarmwork/handbacks/` (the report alone; `index.tsv` beside it says whose) and tell the lead where; a stop to wait on its own background work is not one |
 | `handbacks_keep` | `200` | The most hand-back files kept; older ones are removed past it |
 | `handbacks_days` | `30` | Hand-back files older than this many days are removed |
 

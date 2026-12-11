@@ -11,8 +11,9 @@
 //! `[A-Za-z0-9_-]`, written in place, never renamed):
 //! - `<agent>.seen`: `1\t<last seen, Unix seconds>\t<type>\t<name>\t<agent id>`,
 //!   written at SubagentStart and at each of the agent's tool calls,
-//!   removed at SubagentStop. A call from an agent with no record (one
-//!   resumed after it stopped) makes one.
+//!   removed at SubagentStop (at a stop to wait on its own background
+//!   work too, [`waiting`], which keeps `<agent>.start`). A call from an
+//!   agent with no record (one resumed after it stopped) makes one.
 //! - `<agent>.told`: `<level> <last seen>`: what the main agent was told
 //!   about this quiet spell (1 at the figure, 2 at three times it). A told
 //!   file whose last-seen time is not the record's belongs to an older
@@ -103,6 +104,19 @@ pub fn start_of(state: &Path, session: &str, id: &str) -> Option<u64> {
     }
     let file = session_dir(state, session).join(format!("{}.start", clean(id)));
     std::fs::read_to_string(file).ok()?.trim().parse().ok()
+}
+
+/// A sub-agent stopped to wait on its own background work: out of the
+/// quiet watch until its next tool call (a wait is not quiet), its start
+/// time kept for its final stop.
+pub fn waiting(state: &Path, session: &str, id: &str) {
+    if session.trim().is_empty() || id.trim().is_empty() {
+        return;
+    }
+    let dir = session_dir(state, session.trim());
+    for ext in ["seen", "told"] {
+        let _ = std::fs::remove_file(dir.join(format!("{}.{ext}", clean(id.trim()))));
+    }
 }
 
 /// Sub-agent `id` stopped: forget it.

@@ -1,5 +1,6 @@
 //! The merged compaction brief and Claude Code hook handling.
 
+pub mod background;
 pub mod brief;
 pub mod context;
 pub mod drift;

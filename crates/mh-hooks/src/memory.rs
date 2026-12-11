@@ -953,7 +953,10 @@ const NOT_DECIDING: &[&str] = &[
     "not", "no", "nothing", "never", "nor", "none", "neither", "cannot", "without", "if", "unless",
     "whether", "until", "opposite", "instead",
 ];
-/// Words that make a sentence a report of a decision already kept.
+/// How many words either side of a decision word are searched for
+/// [`ALREADY_KEPT`].
+const KEPT_REACH: usize = 6;
+/// Words that, near a decision word, make it a report of one already kept.
 const ALREADY_KEPT: &[&str] = &[
     "already",
     "saved",
@@ -964,6 +967,20 @@ const ALREADY_KEPT: &[&str] = &[
 ];
 /// How many words before a decision word are searched for [`NOT_DECIDING`].
 const NEGATION_REACH: usize = 6;
+/// Words that, among the three before a decision word, make it someone
+/// else's: the person's ("as you decided", "your decision"), another
+/// agent's or the owner's. The nudge is for what this agent decided.
+const SOMEONE_ELSE: &[&str] = &[
+    "you", "your", "you've", "you'd", "yours", "they", "their", "they've", "he", "she", "his",
+    "her", "owner", "owner's", "user", "user's", "person", "person's", "reviewer", "lead",
+];
+/// The subjects that make "decided" this agent's own.
+const FIRST_PERSON: &[&str] = &["i", "we", "i've", "we've"];
+/// Words between a first-person subject and "decided" that make it a
+/// report of the past or a guess ("what I had decided", "we would decide").
+const NOT_NOW: &[&str] = &[
+    "had", "i'd", "we'd", "would", "could", "might", "should", "will", "may", "must",
+];
 
 /// The first of `words` (lower case words or phrases) found in `text` as
 /// whole words, ignoring case, in a sentence that makes the decision: how
@@ -1036,7 +1053,6 @@ fn states(lower: &str, i: usize, len: usize) -> bool {
     if matches!(end, Some((_, '?'))) {
         return false;
     }
-    let sentence = &lower[start..end.map_or(lower.len(), |(k, _)| k)];
     let word_list = |s: &str| -> Vec<String> {
         s.split(|c: char| !(c.is_alphanumeric() || c == '\'' || c == '\u{2019}'))
             .filter(|w| !w.is_empty())
@@ -1051,9 +1067,61 @@ fn states(lower: &str, i: usize, len: usize) -> bool {
     {
         return false;
     }
-    !word_list(sentence)
+    let after = &lower[i + len..end.map_or(lower.len(), |(k, _)| k)];
+    // A report of it kept says so near the word ("the decision is already
+    // saved"), not anywhere in a long sentence ("as the code already does").
+    let reach = &before[before.len().saturating_sub(KEPT_REACH)..];
+    if reach
         .iter()
+        .chain(word_list(after).iter().take(KEPT_REACH))
         .any(|w| ALREADY_KEPT.contains(&w.as_str()))
+    {
+        return false;
+    }
+    made_here(&lower[i..i + len], &before, after)
+}
+
+/// Whether the decision word `w` (one of the built-in ones; any other word
+/// passes) is a decision this agent makes in this message, read from the
+/// words before it in its sentence and the text after it (report of
+/// 2026-12-11, item 7: the note still fired on "as you decided", "your
+/// decision", "the meshing decision", "what I had decided", "you ruled
+/// out" and "the scripts do not use"):
+/// - none of [`SOMEONE_ELSE`] among the three words before;
+/// - "decision" after "my" or "our" (two words back), at the start of its
+///   sentence, or followed by `:` ("The decision: ...");
+/// - "decided" after a first-person subject (three words back) with none
+///   of [`NOT_NOW`] between, or at the start of its sentence ("Decided: ...");
+/// - "do not use", "never use", "always use" as a rule: at the start of
+///   the sentence or after "we" or "i".
+fn made_here(w: &str, before: &[String], after: &str) -> bool {
+    let near = &before[before.len().saturating_sub(3)..];
+    if near.iter().any(|b| SOMEONE_ELSE.contains(&b.as_str())) {
+        return false;
+    }
+    let colon = after
+        .trim_start_matches(|c: char| c == '*' || c == '_' || c.is_whitespace())
+        .starts_with(':');
+    match w {
+        "decision" => {
+            before.is_empty()
+                || colon
+                || before[before.len().saturating_sub(2)..]
+                    .iter()
+                    .any(|b| b == "my" || b == "our")
+        }
+        "decided" => {
+            before.is_empty()
+                || near
+                    .iter()
+                    .rposition(|b| FIRST_PERSON.contains(&b.as_str()))
+                    .is_some_and(|k| !near[k + 1..].iter().any(|b| NOT_NOW.contains(&b.as_str())))
+        }
+        "do not use" | "never use" | "always use" => {
+            before.last().is_none_or(|b| b == "we" || b == "i")
+        }
+        _ => true,
+    }
 }
 
 /// Whether a hand-back already has a `Claims:` or an `Untested:` line.
@@ -1174,8 +1242,8 @@ pub fn decision_note(stores: &[StoreSpec], agent: &str, present: &[&str], word: 
 /// not judged.
 ///
 /// Saved: a save tool ran, an edit touched `brief.save_paths` or a shell
-/// command named Claude Code's memory folder. In `rules` mode a `git
-/// commit` in the turn counts as recorded too. A main-agent turn whose
+/// command named Claude Code's memory folder. A `git commit` in the turn
+/// counts as recorded too, in both modes. A main-agent turn whose
 /// last message only states a decision is not blocked: the note goes to
 /// `note`, for the next prompt ([`take_note`]); a sub-agent's final
 /// message reaches its lead, so nothing is kept for it.
@@ -1266,7 +1334,7 @@ pub fn stop_with(
     // prompt. Plain code edits stay quiet. `edits`: any turn that changed
     // files blocks.
     let why = if cfg.brief.nudge_when == "edits" {
-        (edited && !saved).then(|| "this turn changed files".to_string())
+        (edited && !saved && !turn.committed).then(|| "this turn changed files".to_string())
     } else if saved || turn.committed {
         None
     } else {
@@ -1946,8 +2014,8 @@ mod tests {
         assert_eq!(w("Have we decided on the cache?"), None);
         assert_eq!(
             w("Which decision do you want"),
-            Some("decision"),
-            "no `?`: kept"
+            None,
+            "a question without `?`: not this agent's decision"
         );
         assert_eq!(
             w("She said \u{201c}we decided long ago\u{201d} at the start."),
@@ -1962,6 +2030,56 @@ mod tests {
             w("I decided this earlier and recorded it in HANDOFF.md."),
             None
         );
+    }
+
+    /// Report of 2026-12-11, item 7: the note "still fires on the word, not
+    /// on a decision. It was right twice and wrong more often." The
+    /// sentences it fired on in the Specula lead's sessions of 2026-12-05,
+    /// 12-10 and 12-11, as the lead wrote them: the three that made a
+    /// decision still count; the others are the person's decision, a past
+    /// one, a report or a plain phrase.
+    #[test]
+    fn decision_words_from_the_field_count_only_a_decision_made_here() {
+        let words = Config::builtin().brief.decision_words;
+        let w = |t: &str| decision_word(t, &words);
+        // Right: the lead decided, in this message.
+        assert_eq!(
+            w("My decision: keep the old gap test for a dropped sample, and add the new cut only for another body part's surface."),
+            Some("decision")
+        );
+        assert_eq!(
+            w("My decision on the slip limit: it is the greater of 1 cm/s and half a per cent of the ground speed, since the fast rolls fail only because of the keyframe rate."),
+            Some("decision")
+        );
+        assert_eq!(
+            w("It found one real hole: one dropped sample could turn a refusal into a read. I decided to read everything on one stretch of the line, as the code already does, and a finisher is making the eleven fixes."),
+            Some("decided")
+        );
+        // Wrong: not a decision this agent made here.
+        for t in [
+            "- **The direction.** When you told me mesh, nodes, skeleton and animation should be one, that was a design decision I had been circling without making.",
+            "- **Notes that survive a context reset.** When my context was summarized this session, the list of my recent decisions is how I knew what I had decided.",
+            "This is the pattern you ruled out with \"we shouldn't be patch\".",
+            "We came back to meshing because the earlier instance of me drifted there, and tonight I carried the drift on by framing your decision as three meshing options.",
+            "- Your decision, on those numbers, whether the whole body follows;",
+            "Part of that was my mistake: my brief gave a port range the lane's existing scripts do not use, so the builder rightly did not edit them.",
+            "The roadmap is stale; it is stale since the meshing decision.",
+            "To make the long run safe, I'm writing each decision and result into the project memory and HANDOFF as it lands, so nothing depends on this session's context surviving.",
+            "On the whole body, fine features stay as numbers until the mesher is reopened, as you decided.",
+            "The owner decided to keep both.",
+            "I would have decided otherwise.",
+        ] {
+            assert_eq!(w(t), None, "{t}");
+        }
+        // Still counted: the forms a decision of its own takes.
+        assert_eq!(w("We've decided: two passes."), Some("decided"));
+        assert_eq!(w("I have now decided to drop the cache."), Some("decided"));
+        assert_eq!(w("Decided: the lock stays."), Some("decided"));
+        assert_eq!(w("The decision: one lock per file."), Some("decision"));
+        assert_eq!(w("**Decision:** one lock per file."), Some("decision"));
+        assert_eq!(w("Do not use the global cache."), Some("do not use"));
+        assert_eq!(w("We never use the global cache."), Some("never use"));
+        assert_eq!(w("I ruled out the second path."), Some("ruled out"));
     }
 
     #[test]
@@ -2212,6 +2330,77 @@ mod tests {
         }
         let reviewer = [("agent_type", "lane-reviewer"), ("agent_id", "a2")];
         assert!(run(&[edit_of(&code), says("Findings.")], &reviewer, true).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Report of 2026-12-11, item 7: a word never blocks a stop. A main
+    /// agent's turn that edited code and states a decision, or only reports
+    /// one, lets it stop in both modes; blocking stays for a turn that
+    /// changed files it should record, saved nothing and made no commit (in
+    /// `edits` mode a commit counted for nothing before).
+    #[test]
+    fn the_word_alone_never_blocks_a_stop() {
+        let dir = temp("stop-word");
+        std::fs::create_dir_all(dir.join(".libellus")).unwrap();
+        let t = dir.join("t.jsonl");
+        let note = dir.join("_state").join(NOTE_FILE);
+        let code = dir.join("src").join("lib.rs").display().to_string();
+        let agent_def = dir.join("AGENTS.md").display().to_string();
+        let mut cfg = Config::builtin();
+        let run = |cfg: &Config, turn: &[String]| {
+            let mut all = vec![PROMPT.to_string()];
+            all.extend(turn.iter().cloned());
+            std::fs::write(&t, all.join("\n") + "\n").unwrap();
+            let v = Value::obj(vec![(
+                "transcript_path",
+                Value::str(t.display().to_string()),
+            )]);
+            let out = stop_with(
+                cfg,
+                &dir,
+                &v.to_json(),
+                false,
+                &crate::run_command,
+                Some(&note),
+                None,
+            )
+            .unwrap();
+            let _ = take_note(&note);
+            mh_json::parse(&out)
+                .unwrap()
+                .get("decision")
+                .and_then(Value::as_str)
+                == Some("block")
+        };
+        let texts = [
+            "My decision: keep the old gap test.",
+            "We decided to keep the cache per worktree.",
+            "On the whole body, fine features stay as numbers, as you decided.",
+            "Nothing has been decided yet. Waiting on your answer.",
+            "The plan is settled: the decision is already saved to memory and committed to FABRICA and the roadmap.",
+        ];
+        let commit = shell(r#"git -C "D:/x" commit -m "plan""#);
+        for mode in ["rules", "edits"] {
+            cfg.brief.nudge_when = mode.into();
+            for text in texts {
+                assert!(!run(&cfg, &[says(text)]), "{mode}: {text}");
+                assert!(
+                    !run(&cfg, &[edit_of(&code), commit.clone(), says(text)]),
+                    "{mode}: {text}"
+                );
+            }
+            // Files it should record, nothing saved, no commit: blocked.
+            let changed = if mode == "rules" { &agent_def } else { &code };
+            assert!(run(&cfg, &[edit_of(changed), says("Done.")]), "{mode}");
+            assert!(
+                !run(&cfg, &[edit_of(changed), commit.clone(), says("Done.")]),
+                "{mode}"
+            );
+            assert!(
+                !run(&cfg, &[edit_of(changed), SAVE.to_string(), says("Done.")]),
+                "{mode}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

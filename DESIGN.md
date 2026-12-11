@@ -345,7 +345,7 @@ model knows. Each event does what a hook can do (`mh_hooks::memory`):
 | SubagentStart | `subagent-start` | injects the sub-agent's name, its role card and its brief (saved readiness); records the sub-agent's baseline snapshot and its last-seen time |
 | PreCompact | `pre-compact` | prints instructions for the summary: end with `## Not yet recorded`, one `- <kind>: ...` line per unsaved decision, dead end, question or result |
 | PostCompact | `post-compact` | saves those lines as Libellus notes for `main`, tagged `from-compact` (`brief.save_unrecorded_on_compact`) |
-| Stop, SubagentStop | `stop`, `subagent-stop` | feeds new requests to `libellus spend --stdin`; asks once to save after a turn that changed configuration or rules and saved nothing (or any edit, `nudge_when: edits`); a main-agent turn that only stated a decision leaves a note in the session's state folder, said once by the next UserPromptSubmit; asks a builder for its Claims and Untested lines (unless the hub has a `done` seal of its own made since it started); the main Stop also delivers ended jobs and quiet sub-agents; SubagentStop drops the sub-agent's last-seen record; `stop_hook_active` lets it stop the second time (`brief.nudge_on_stop`) |
+| Stop, SubagentStop | `stop`, `subagent-stop` | feeds new requests to `libellus spend --stdin`; asks once to save after a turn that changed configuration or rules and saved nothing (or any edit, `nudge_when: edits`); a main-agent turn that only stated a decision leaves a note in the session's state folder, said once by the next UserPromptSubmit; asks a builder for its Claims and Untested lines (unless the hub has a `done` seal of its own made since it started); the main Stop also delivers ended jobs and quiet sub-agents; SubagentStop saves the hand-back and drops the sub-agent's last-seen record, except at a stop to wait on its own background work, which does only the spend feed; `stop_hook_active` lets it stop the second time (`brief.nudge_on_stop`) |
 
 Hook outside reach goes through `hook::Deps` (commands, readiness, the
 harness folder, the state folder, the spend feed), so tests never touch
@@ -419,8 +419,45 @@ process removed, so two hooks reading at once never both print one.
 A `SubagentHandback` call's `tool_input.message` is saved at its
 PostToolUse; else SubagentStop saves the record's last `SubagentHandback`
 message (when it is the last tool call), `last_assistant_message`, or the
-record's last text, to `.swarmwork/handbacks/<time>-<agent>.md` (temp file,
-rename retried while Windows holds it). `<state>/agents/<session>/<id>.handback`
+record's last text, to `.swarmwork/handbacks/<time>-<slug>.md` (temp file,
+rename retried while Windows holds it). The file is the text alone (field
+report of 2026-12-11, item 8: the lead stripped a seven-line header before
+filing each). The slug is the `description` of the agent's
+`agent-<id>.meta.json` beside its record (lower-case ASCII words joined by
+`-`, at most 60 characters, cut at a word end), else the agent's name.
+`index.tsv` in the same folder gets one line per file (file, time, agent,
+type, agent id, description, source), its header written by whichever hook
+creates it (`create_new`); pruning rewrites it without the lines of removed
+files (temp file and rename), only when it removed one, so a line appended
+in that moment can be lost from the index but never its file or the
+lead's line. The lead's line names the type and description.
+
+**Interim stops** (`mh_hooks::background`; field report of 2026-12-10, item
+2, and 2026-12-11, item 3). A sub-agent that ends its turn to wait on its
+own background work stops (SubagentStop fires) and is woken when the work
+reports; Claude Code marks that notification "the result below may be
+interim". Such a stop saves nothing, tells the lead nothing, skips the
+stop check (no builder ask, no save nudge: the agent is not done) and
+keeps the agent's start time; it leaves the quiet watch until its next
+tool call. The agent's own tasks are read from its record's tail (4 MB,
+the read the hand-back already made): a `tool_result` whose text opens
+with "Command running in background with ID: X", "Command was moved to the
+background (ID: X)", "Command did not complete within its Ns timeout and
+was moved to the background (ID: X)" or "Monitor started (task X, expires
+in 30m ...". Only the opening counts, so a grep over records that quotes
+those words starts nothing. Whether one still runs: the stop input's
+`background_tasks` (undocumented, the whole session's list; entries `id`,
+`type`, `status`), an own task listed `running`; without the list, no
+`<task-notification>` with a `<status>` for it in a user entry or a
+`queued_command` attachment (a Monitor event has no status), no `TaskStop`
+or `KillShell` naming it, no `task_status` attachment with another status,
+a Monitor not past its expiry plus 60 s, and not shown `gone`,
+`finished` or `expired` by `vigil list --session <id> --all --json` when a
+`vigil` backend is configured (3 s; a missing or failing Vigil changes
+nothing). A doubt goes to "final": a wrong final saves a file as 0.11.0
+did, a wrong interim would hold back a report. A `SubagentHandback` call
+(PostToolUse marker, or the record's last tool call) is final whatever
+still runs. `<state>/agents/<session>/<id>.handback`
 holds `source TAB hash TAB file`, so one text is saved once and the stop
 check reads the report; it goes when the stop is let through. The lead's
 lines go to `<state>/agents/<session>/.lead-news`, taken (renamed first)
@@ -540,15 +577,27 @@ matched the whole path of Claude Code's own memory files). Edits made
 through a shell are not seen by name. The turn saved when a save tool ran,
 an edit matched `brief.save_paths`, or a shell command named
 `/.claude/projects/.../memory`; a shell `git commit` (a `commit` word after
-a `git` word) counts as recorded. Either one lets the agent stop.
+a `git` word) counts as recorded. Either one lets the agent stop, in
+`"edits"` mode too (up to 0.11.0 a commit counted only in `"rules"` mode, so
+an `"edits"` turn that committed its work was still blocked).
 
 "States a decision" is a whole-word, any-case match of one of
 `brief.decision_words` in `last_assistant_message` (else the record's
 last assistant text), in a sentence that decides: not inside quotes or
 back-quotes on its line, not in a sentence ending in `?`, not within six
 words after a negation, condition or contrast (`not`, `nothing`, `if`,
-`whether`, `opposite`, `...n't`, ...), and not in a sentence that reports
-it kept (`already`, `saved`, `recorded`, `committed`, ...). A message that
+`whether`, `opposite`, `...n't`, ...), not within six words of a word that
+reports it kept (`already`, `saved`, `recorded`, `committed`, ...; the
+whole sentence up to 0.11.0, which lost "I decided to read everything ...,
+as the code already does"), and made here (`memory::made_here`, field
+report of 2026-12-11, item 7, whose sentences are the test): none of
+`you`, `your`, `they`, `their`, `owner`, `user`, `lead`, ... among the three
+words before; `decision` after `my` or `our`, at the sentence start, or
+followed by `:`; `decided` after `i`, `we`, `i've` or `we've` within three
+words with no `had`, `would`, `might`, ... between, or at the sentence
+start; `do not use`, `never use`, `always use` at the sentence start or
+after `we` or `i`. Other words, a project's own included, get only the
+common checks. A message that
 quotes one of the words is about the words and never counts. It does not
 block (section 13 of the field report: a blocked stop costs a full
 request, and it fired on the turns that recorded most carefully; the
