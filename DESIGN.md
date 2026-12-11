@@ -434,7 +434,15 @@ clause end that fits (`.`, `!`, `?`, `;` before a space), with "(cut;
 gives it)". Nothing ends inside a word. A section that does not fit drops
 whole lines (`assemble`, as before). The brief's heading is never printed
 alone: with no section at all the brief is empty, and when no section fits
-the budget one line under the heading says so. The footer "Verdicts and
+the budget one line under the heading says so. At every budget no `##`
+heading is followed by another heading or by the end, the `#` heading of
+the brief is followed by a `##` section (the first section, Setup, keeps
+its floor when not all can show, so the brief's heading is never followed
+straight by Libellus's own `#` heading), and a "(trimmed; call T for the
+rest)" pointer stands under a heading of T's section: a cut never ends on
+a heading, and a section whose own heading does not fit gets one line that
+names it instead, `- (trimmed: "Claims unverified or refuted" not shown;
+call adsertio_view for it)`. The footer "Verdicts and
 rules above were read just now ..." is printed only when a Relatum rule or
 an Adsertio claim is shown above it (`Section::facts`). The tools' own summaries are at most
 200 characters (Relatum, Libellus, Adsertio), so a cut there is for a
@@ -941,7 +949,10 @@ delivers [...]" when `hub_seal_put` is on.
 weight 5; `--limit 12` since 0.12.0) gives `## Open work (CoordinationHub)` and one line, "- Open
 work: N open (ref (owner), ...)" with each ref in back-quotes, naming the
 first five (the reply is
-newest first); `N+` and `...` when the hub says `more`. Nothing when none
+newest first); `...` only when more than five are open, and when the hub
+says `more` (older seals than the 12 asked for) the line ends "; older
+ones not checked: hub_seal_ls state=open" once, with no `+` and no count
+implied. Nothing when none
 is open or the hub is older than `seals`; a failure is one line. Refs and
 owners go through `brief::neutralise`. Since 0.12.0 a seal is shown only
 when its note is still open where it lives (`brief::still_open`): a
@@ -949,8 +960,8 @@ when its note is still open where it lives (`brief::still_open`): a
 once, about 20 ms each on Windows), a `relatum:<id>` seal is read from the
 store (superseded is closed); other refs, and notes that cannot be read,
 are shown as the hub has them. The count is of the seals checked and still
-open, `+` when the hub has more; when every listed seal is closed and the
-hub has more, the line says so and names `hub_seal_ls state=open`. This
+open; when every listed seal is closed and the hub has more, the line says
+so and names `hub_seal_ls state=open` the same way. This
 covers hubs written before 0.12.0 and notes closed outside the harness. A user config written before 0.9.0
 lacks the entry; add it from `print-config`.
 

@@ -81,32 +81,67 @@ fn marker(tool: &str) -> String {
     format!("- (trimmed; call {tool} for the rest)")
 }
 
+/// A heading line (`#` or `##` and a space).
+fn is_heading(line: &str) -> bool {
+    line.starts_with("# ") || line.starts_with("## ")
+}
+
+/// The marker for a section whose own heading did not fit: it names the
+/// section in the line itself, since no heading stands above it.
+fn named_marker(sec: &Section) -> String {
+    let name = match sec.lines.first() {
+        Some(l) if is_heading(l) => {
+            let t = l.trim_start_matches('#').trim();
+            let cut: String = t.chars().take(40).collect();
+            format!("\"{cut}\"")
+        }
+        _ => format!("the {} output", sec.tool),
+    };
+    format!("- (trimmed: {name} not shown; call {} for it)", sec.tool)
+}
+
 /// Cut a section at a line boundary to fit `alloc` chars, ending in a
 /// marker. Its head lines stay together: when they do not all fit, only
-/// the first line is kept before the marker. `None` when not even the
-/// marker fits.
+/// the first line is kept before the marker. A cut never leaves a heading
+/// as the last line before the marker, so the marker stands under the last
+/// thing shown. When the first line does not fit with the marker, the
+/// marker alone names the section (a bare marker would read as a line of
+/// the section above it). `None` when not even that fits.
 fn trim(sec: &Section, alloc: usize) -> Option<Vec<String>> {
     if sec.chars() <= alloc {
         return Some(sec.lines.clone());
     }
     let m = marker(&sec.tool);
     // "\n\n" before, "\n" before the marker.
-    let room = alloc.checked_sub(m.chars().count() + 3)?;
-    let mut used = 0;
-    let mut kept = Vec::new();
-    for l in &sec.lines {
-        let c = l.chars().count() + 1;
-        if used + c > room + 1 {
-            break;
+    if let Some(room) = alloc.checked_sub(m.chars().count() + 3) {
+        let mut used = 0;
+        let mut kept = Vec::new();
+        for l in &sec.lines {
+            let c = l.chars().count() + 1;
+            if used + c > room + 1 {
+                break;
+            }
+            used += c;
+            kept.push(l.clone());
         }
-        used += c;
-        kept.push(l.clone());
+        if kept.len() < sec.head.min(sec.lines.len()) {
+            kept.truncate(1);
+        }
+        let floor = sec.head.min(kept.len());
+        while kept.len() > floor.max(1)
+            && kept
+                .last()
+                .is_some_and(|l| l.trim().is_empty() || is_heading(l))
+        {
+            kept.pop();
+        }
+        if !kept.is_empty() {
+            kept.push(m);
+            return Some(kept);
+        }
     }
-    if kept.len() < sec.head.min(sec.lines.len()) {
-        kept.truncate(1);
-    }
-    kept.push(m);
-    Some(kept)
+    let named = named_marker(sec);
+    (alloc >= named.chars().count() + 2).then(|| vec![named])
 }
 
 /// The head of a Libellus brief: its lines through the first item under
@@ -133,6 +168,15 @@ fn allocate(needs: &[usize], weights: &[usize], floors: &[usize], avail: usize) 
         .map(|(n, f)| (*n).min(*f))
         .collect();
     let total: usize = floors.iter().sum();
+    if total > avail && floors.len() > 1 && floors[0] > 0 && floors[0] <= avail {
+        // Not every section can show: the first one (Setup, which the
+        // heading of the brief opens on) keeps its floor, so the brief's
+        // heading is never followed straight by another section's own
+        // `#` heading; the others share the rest by weight.
+        let mut alloc = vec![floors[0]];
+        alloc.extend(by_weight(&needs[1..], &weights[1..], avail - floors[0]));
+        return alloc;
+    }
     if total == 0 || total > avail {
         return by_weight(needs, weights, avail);
     }
@@ -1003,6 +1047,128 @@ mod tests {
                 lines.any(|l| !l.trim().is_empty()),
                 "budget {budget}: heading alone:\n{out}"
             );
+        }
+    }
+
+    /// A store as a session sees it: setup lines, a Libellus brief (state,
+    /// board, questions), Relatum rules, Adsertio claims, Chisel issues.
+    fn full_store() -> Vec<Section> {
+        let lines = |head: &str, n: usize, what: &str| -> Vec<String> {
+            let mut v = vec![head.to_string()];
+            v.extend(
+                (0..n).map(|i| format!("- {what} {i}: a line with enough words to take room")),
+            );
+            v
+        };
+        let mut lib: Vec<String> = [
+            "# Libellus brief for main",
+            "",
+            "## Current state",
+            "- state/main-two: the state note, written 1h ago, says what is half done and what is next",
+            "",
+            "## Board",
+        ]
+        .iter()
+        .map(|l| l.to_string())
+        .collect();
+        lib.extend(
+            (0..4).map(|i| format!("- project order-{i}: the order of the day, {i} open (2h)")),
+        );
+        lib.push(String::new());
+        lib.push("## Open questions (9 fresh)".to_string());
+        lib.extend(
+            (0..9).map(|i| format!("- q{i}: an open question with enough words (5d) [lane l{i}]")),
+        );
+        vec![
+            Section::new(5, "harness_status", lines("## Setup", 4, "setup")),
+            Section::new(50, "libellus_brief", lib).with_head(4),
+            Section::new(20, "relatum_get", lines("## Rules (Relatum)", 8, "rule"))
+                .with_facts(true),
+            Section::new(
+                20,
+                "adsertio_view",
+                lines("## Claims unverified or refuted", 5, "claim"),
+            )
+            .with_facts(true),
+            Section::new(
+                10,
+                "chisel_issues",
+                lines("## Open test issues", 3, "issue"),
+            ),
+        ]
+    }
+
+    /// The shape rule, read off the text alone: no heading is followed by
+    /// the end or by another heading (only the brief's own `#` title may
+    /// stand over a `##` section), and a `(trimmed; call T ...)` pointer
+    /// has a heading of T's section above it, unless the line names its
+    /// section itself (`(trimmed: "Claims ..." not shown; ...)`).
+    fn shape_faults(out: &str, secs: &[Section]) -> Vec<String> {
+        let lines: Vec<&str> = out.lines().collect();
+        let mut faults = Vec::new();
+        let mut above: Option<&str> = None;
+        for (i, l) in lines.iter().enumerate() {
+            if is_heading(l) {
+                let next = lines[i + 1..].iter().find(|n| !n.trim().is_empty());
+                match next {
+                    None => faults.push(format!("{l:?} ends the brief")),
+                    Some(n) if is_heading(n) && !(l.starts_with("# ") && n.starts_with("## ")) => {
+                        faults.push(format!("{l:?} is followed by the heading {n:?}"))
+                    }
+                    _ => {}
+                }
+                above = Some(l);
+            }
+            if let Some(tool) = l
+                .strip_prefix("- (trimmed; call ")
+                .and_then(|r| r.strip_suffix(" for the rest)"))
+            {
+                let owns = |h: &str| {
+                    secs.iter()
+                        .any(|s| s.tool == tool && s.lines.iter().any(|x| x == h))
+                };
+                if !above.is_some_and(owns) {
+                    faults.push(format!("{l:?} stands under {above:?}"));
+                }
+            }
+        }
+        faults
+    }
+
+    /// Re-run of the combined test (N1): at budgets of 500 and 600 the
+    /// brief's heading had nothing under it (Setup dropped, the Libellus
+    /// section's own `#` heading next), and a bare "(trimmed; ...)" sat
+    /// under the rules without the "## Claims" heading it belonged to.
+    #[test]
+    fn no_budget_leaves_a_heading_alone_or_a_pointer_under_the_wrong_one() {
+        let secs = full_store();
+        let mut cut = 0;
+        for budget in (200..=2000).step_by(50).chain((150..2600).step_by(7)) {
+            let out = assemble("main", &secs, budget);
+            let faults = shape_faults(&out, &secs);
+            assert!(faults.is_empty(), "budget {budget}: {faults:?}\n{out}");
+            cut += out.contains("(trimmed") as usize;
+        }
+        assert!(cut > 100, "the sweep must cut: {cut}");
+        // The two reported budgets, by name.
+        for budget in [500, 600] {
+            let out = assemble("main", &secs, budget);
+            assert!(
+                out.starts_with("# Mem-Harness brief for main\n\n## Setup\n"),
+                "{budget}: {out}"
+            );
+        }
+        let out = assemble("main", &secs, 500);
+        assert!(
+            !out.contains("\n- (trimmed; call adsertio_view")
+                || out.contains("## Claims unverified or refuted\n- (trimmed; call adsertio_view"),
+            "{out}"
+        );
+        // Budgets 0 to 200 keep the brief's shape too.
+        for budget in 0..200 {
+            let out = assemble("main", &secs, budget);
+            let faults = shape_faults(&out, &secs);
+            assert!(faults.is_empty(), "budget {budget}: {faults:?}\n{out}");
         }
     }
 

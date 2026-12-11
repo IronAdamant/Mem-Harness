@@ -487,6 +487,16 @@ mod tests {
             "is the index stale",
             "how old is the map",
             "is the stele index current",
+            // Re-run of the combined test (weak spot): stele_find_references
+            // came first and harness_status third.
+            "how fresh is the code index",
+            "how fresh is the map",
+            "is the snapshot fresh",
+            "is the code index out of date",
+            "is the index behind",
+            "is the code index current",
+            "how stale is the index",
+            "how old is the snapshot",
         ] {
             let v = ask(&cfg, &tools, &all, q);
             let got = names(&v);
@@ -511,9 +521,16 @@ mod tests {
             );
         }
         // Processes still go to Vigil.
-        let v = ask(&cfg, &tools, &all, "is a background process stuck");
-        assert_eq!(first_tool(&v), "vigil_stale");
-        assert!(!names(&v).contains(&"harness_status".to_string()));
+        for q in [
+            "is a background process stuck",
+            "is this wait stale",
+            "is a wait stale",
+            "is a background process stale",
+        ] {
+            let v = ask(&cfg, &tools, &all, q);
+            assert_eq!(first_tool(&v), "vigil_stale", "{q}");
+            assert!(!names(&v).contains(&"harness_status".to_string()), "{q}");
+        }
     }
 
     #[test]

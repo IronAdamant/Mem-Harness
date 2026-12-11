@@ -425,6 +425,10 @@ pub fn plan_lines(label: &str, res: Result<CmdOut, String>, subagent: bool) -> O
 /// How many open seals the "Open work" line names.
 pub const OPEN_SHOWN: usize = 5;
 
+/// Said once when the hub has open seals older than the newest 12 it was
+/// asked for: they were not checked, so no count is implied for them.
+const OLDER_UNCHECKED: &str = "; older ones not checked: hub_seal_ls state=open";
+
 /// Which of these open seals' notes are still open where they live, one
 /// flag per ref (true: show it). See [`open_work_lines`].
 pub type StillOpen<'a> = dyn Fn(&[String]) -> Vec<bool> + Sync + 'a;
@@ -438,7 +442,9 @@ pub type StillOpen<'a> = dyn Fn(&[String]) -> Vec<bool> + Sync + 'a;
 /// hub written before 0.12.0 holds answered questions, findings and
 /// retired states as open (the feed never closed one), and a note closed
 /// outside the harness never reaches the hub. The count is then of the
-/// seals checked and still open, `+` when the hub has more.
+/// seals checked and still open: `...` follows the five listed only when
+/// more than five are open, and a hub with older seals than the 12 asked
+/// for says "older ones not checked" once instead of implying a count.
 pub fn open_work_lines(
     label: &str,
     res: Result<CmdOut, String>,
@@ -490,7 +496,7 @@ pub fn open_work_lines(
             vec![
                 "## Open work (CoordinationHub)".to_string(),
                 format!(
-                    "- Open work: none of the {} newest open seals is still open in its tool; older ones: hub_seal_ls state=open",
+                    "- Open work: none of the {} newest open seals is still open in its tool{OLDER_UNCHECKED}",
                     refs.len()
                 ),
             ]
@@ -503,11 +509,6 @@ pub fn open_work_lines(
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "?".into())
     };
-    let count = if more {
-        format!("{}+", open.len())
-    } else {
-        open.len().to_string()
-    };
     let shown: Vec<String> = open
         .iter()
         .take(OPEN_SHOWN)
@@ -519,14 +520,15 @@ pub fn open_work_lines(
             )
         })
         .collect();
-    let rest = if more || open.len() > OPEN_SHOWN {
-        ", ..."
-    } else {
-        ""
-    };
+    let rest = if open.len() > OPEN_SHOWN { ", ..." } else { "" };
+    let unchecked = if more { OLDER_UNCHECKED } else { "" };
     Some(vec![
         "## Open work (CoordinationHub)".to_string(),
-        format!("- Open work: {count} open ({}{rest})", shown.join(", ")),
+        format!(
+            "- Open work: {} open ({}{rest}){unchecked}",
+            open.len(),
+            shown.join(", ")
+        ),
     ])
 }
 
@@ -888,10 +890,15 @@ mod tests {
         let many = format!(r#"{{"seals":[{}],"more":true}}"#, six.join(","));
         let l = open_work_lines("h", out(0, &many, ""), &all).unwrap();
         assert!(
-            l[1].starts_with("- Open work: 6+ open (`note:n1` (main), "),
+            l[1].starts_with("- Open work: 6 open (`note:n1` (main), "),
             "{l:?}"
         );
-        assert!(l[1].ends_with("`note:n5` (main), ...)"), "{l:?}");
+        assert!(
+            l[1].ends_with(
+                "`note:n5` (main), ...); older ones not checked: hub_seal_ls state=open"
+            ),
+            "{l:?}"
+        );
         assert!(!l[1].contains("n6"));
         // None open, an old hub: no section. A failure: one line.
         assert_eq!(
@@ -956,8 +963,59 @@ mod tests {
         let more = list.replacen("]}", r#"],"more":true}"#, 1);
         let l = open_work_lines("h", out(0, &more, ""), &none).unwrap();
         assert!(
-            l[1].contains("none of the 5 newest open seals is still open"),
+            l[1].contains("none of the 5 newest open seals is still open")
+                && l[1].ends_with("; older ones not checked: hub_seal_ls state=open"),
             "{l:?}"
+        );
+    }
+
+    /// Re-run of the combined test (N2): "2+ open (a, b, ...)" printed "+"
+    /// and "..." with both open seals listed and nothing more to show.
+    #[test]
+    fn plus_and_dots_only_when_more_are_open_than_listed() {
+        let seal = |r: &str| {
+            format!(
+                r#"{{"ref":"{r}","stamp":"sha256-c1:aa","owner":"main","state":"open","updated_at":1.5}}"#
+            )
+        };
+        let list = |n: usize, more: bool| {
+            let seals: Vec<String> = (1..=n).map(|i| seal(&format!("note:n{i}"))).collect();
+            format!(r#"{{"seals":[{}],"more":{more}}}"#, seals.join(","))
+        };
+        let all = |r: &[String]| vec![true; r.len()];
+        let line = |n: usize, more: bool| {
+            open_work_lines("h", out(0, &list(n, more), ""), &all).unwrap()[1].clone()
+        };
+        // Two open, the hub has no more: exactly what is there.
+        assert_eq!(
+            line(2, false),
+            "- Open work: 2 open (`note:n1` (main), `note:n2` (main))"
+        );
+        // Five listed, five open: no dots.
+        assert!(
+            line(5, false).ends_with("`note:n5` (main))"),
+            "{}",
+            line(5, false)
+        );
+        // Six open: dots, an exact count, no "+".
+        let six = line(6, false);
+        assert!(six.starts_with("- Open work: 6 open ("), "{six}");
+        assert!(six.ends_with("`note:n5` (main), ...)"), "{six}");
+        // Older seals the hub did not list: said once, with no "+" and no
+        // dots when everything checked is shown.
+        let older = line(2, true);
+        assert_eq!(
+            older,
+            "- Open work: 2 open (`note:n1` (main), `note:n2` (main)); older ones not checked: hub_seal_ls state=open"
+        );
+        assert_eq!(older.matches("older ones not checked").count(), 1);
+        assert!(!older.contains('+') && !older.contains("..."), "{older}");
+        // Closed ones among the listed leave the count exact too.
+        let some = |r: &[String]| r.iter().map(|x| !x.ends_with("n2")).collect();
+        let l = open_work_lines("h", out(0, &list(3, true), ""), &some).unwrap();
+        assert_eq!(
+            l[1],
+            "- Open work: 2 open (`note:n1` (main), `note:n3` (main)); older ones not checked: hub_seal_ls state=open"
         );
     }
 

@@ -230,9 +230,12 @@ neither wrote down nor put in the summary.
   the objective and the areas it must not touch before acting, and to stop
   and re-read when `hub_plan_get` shows another plan stamp.
 - **Open work** (CoordinationHub 1.6.0 or later): a line such as "Open
-  work: 3 open (note:main/cache (main), ...)" under `## Open work
+  work: 6 open (note:main/cache (main), ...)" under `## Open work
   (CoordinationHub)`, naming up to five open seals, newest first, with
-  their owners; nothing when none is open. Each listed seal of a Libellus
+  their owners; the `...` stands only when more than five are open, and
+  when the hub holds older seals than the 12 it was asked for the line
+  ends "older ones not checked: hub_seal_ls state=open" instead of
+  implying a count; nothing when none is open. Each listed seal of a Libellus
   note is checked with `libellus get` (all at once, about 20 ms each) and
   each Relatum note is read from its store: a note that is answered,
   retired or superseded is left out, so a hub written before 0.12.0, or a
@@ -371,8 +374,9 @@ for up to 6 hours: a sub-agent's brief, `harness_brief`, `mem-harness
 brief`) states no distance and no commit: such a map is in the `ready:`
 list, and one line says how old the check is, that the next read call
 brings a map behind HEAD up to date, and that `harness_status` asks now.
-`harness_ask` sends "is the index up to date", "how old is the map" and the
-like to `harness_status` (and `stele_doctor`, `chisel_stats`,
+`harness_ask` sends "is the index up to date", "how old is the map", "how
+fresh is the code index", "is the snapshot stale" and the like to
+`harness_status` (and `stele_doctor`, `chisel_stats`,
 `wikifier_health` for one tool's view).
 
 **A reviewer's allow-list.** An agent definition's `tools:` line admits only
