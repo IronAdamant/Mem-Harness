@@ -369,17 +369,14 @@ fn prune_index(dir: &Path) {
     let Ok(text) = std::fs::read_to_string(&file) else {
         return;
     };
-    let kept: String = text
-        .lines()
-        .enumerate()
-        .filter(|(i, l)| {
-            *i == 0 || {
-                let name = l.split('\t').next().unwrap_or("");
-                !name.is_empty() && dir.join(name).exists()
-            }
-        })
-        .map(|(_, l)| format!("{l}\n"))
-        .collect();
+    let mut kept = String::new();
+    for (i, l) in text.lines().enumerate() {
+        let name = l.split('\t').next().unwrap_or("");
+        if i == 0 || (!name.is_empty() && dir.join(name).exists()) {
+            kept.push_str(l);
+            kept.push('\n');
+        }
+    }
     let tmp = dir.join(format!(".{INDEX}.tmp-{}", std::process::id()));
     if std::fs::write(&tmp, kept).is_ok() && rename_retrying(&tmp, &file).is_err() {
         let _ = std::fs::remove_file(&tmp);
