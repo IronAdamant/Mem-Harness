@@ -18,6 +18,20 @@
 //! 3. SubagentStop's `last_assistant_message`.
 //! 4. The last assistant text in the agent's session record.
 //!
+//! A stop to wait on the agent's own background work (a build it started
+//! and ends its turn to wait for) is interim ([`crate::background`]): it
+//! saves nothing and tells the lead nothing; the stop after that work
+//! reports saves the one file. A `SubagentHandback` call always ends the
+//! run, so its report is saved whatever still runs.
+//!
+//! The file holds the report and nothing else, ready to file in a lane's
+//! folder; its name is the time and the agent's task description as a
+//! slug (`20261210T191500Z-skin-widths-build-item-2.md`, from the
+//! `description` in the agent's `agent-<id>.meta.json` beside its record),
+//! else the agent's name. Who, type, agent id, time and where the text came
+//! from go to one line of `index.tsv` beside the files, and the lead's line
+//! names the agent, its type and description.
+//!
 //! Files: `<state>/agents/<session>/<agent id>.handback` marks what was
 //! saved for the agent (`<source>\t<hash>\t<path>`), so a stop that is held
 //! and comes again saves a changed message once more and the same one never
@@ -48,22 +62,66 @@ pub struct Who {
     pub name: String,
     pub kind: String,
     pub id: String,
+    /// The task description its lead gave it (empty when not known).
+    pub desc: String,
 }
 
 impl Who {
-    /// From a hook input (`agent_type`, `agent_id`); `None` for the main agent.
+    /// From a hook input (`agent_type`, `agent_id`; the description from the
+    /// agent's meta file beside its record); `None` for the main agent.
     pub fn of(v: &Value) -> Option<Who> {
         let field = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").trim();
         let (kind, id) = (field("agent_type"), field("agent_id"));
         if id.is_empty() {
             return None;
         }
+        let desc = crate::context::record_of(v)
+            .map(|r| r.with_extension("meta.json"))
+            .and_then(|m| description(&m))
+            .unwrap_or_default();
         Some(Who {
             name: subagent_name(kind, id),
             kind: kind.to_string(),
             id: id.to_string(),
+            desc,
         })
     }
+}
+
+/// The `description` of an agent's `agent-<id>.meta.json`.
+fn description(meta: &Path) -> Option<String> {
+    let mut buf = String::new();
+    std::fs::File::open(meta)
+        .ok()?
+        .take(64 * 1024)
+        .read_to_string(&mut buf)
+        .ok()?;
+    let v = mh_json::parse(buf.trim()).ok()?;
+    let d = plain(v.get("description").and_then(Value::as_str)?);
+    (!d.is_empty()).then_some(d)
+}
+
+/// Lower-case ASCII words joined by `-`, at most 60 characters, cut at a
+/// word end: `Skin widths, build item 2` -> `skin-widths-build-item-2`.
+pub fn slug(s: &str) -> String {
+    let mut out = String::new();
+    for w in s
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+    {
+        let add = w.len() + usize::from(!out.is_empty());
+        if out.len() + add > 60 {
+            if out.is_empty() {
+                out.push_str(&w[..60].to_ascii_lowercase());
+            }
+            break;
+        }
+        if !out.is_empty() {
+            out.push('-');
+        }
+        out.push_str(&w.to_ascii_lowercase());
+    }
+    out
 }
 
 fn clean(s: &str) -> String {
@@ -171,10 +229,32 @@ fn stamp(now: u64) -> String {
     mh_core::inbox::utc(UNIX_EPOCH + Duration::from_secs(now)).replace(['-', ':'], "")
 }
 
-/// Write one hand-back: a short header (agent, type, time, where the text
-/// came from), then the text, to a new file in [`DIR`]. Written to a
-/// temporary file first and renamed into place, the rename retried while
-/// Windows holds the fresh file. Never overwrites a file.
+/// The index beside the hand-backs: one line per file, who and when.
+pub const INDEX: &str = "index.tsv";
+const INDEX_HEAD: &str = "file\ttime\tagent\ttype\tagent id\tdescription\tfrom\n";
+
+/// Add a line to [`INDEX`] (its header first when the file is new).
+fn index_line(dir: &Path, line: &str) {
+    let file = dir.join(INDEX);
+    let new = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&file)
+        .and_then(|mut f| f.write_all(format!("{INDEX_HEAD}{line}\n").as_bytes()));
+    if new.is_err() {
+        let _ = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .and_then(|mut f| f.write_all(format!("{line}\n").as_bytes()));
+    }
+}
+
+/// Write one hand-back: the text alone, to a new file in [`DIR`] named
+/// `<time>-<slug of the description, else the agent's name>.md`, and its
+/// line in [`INDEX`] (agent, type, agent id, time, where the text came
+/// from). Written to a temporary file first and renamed into place, the
+/// rename retried while Windows holds the fresh file. Never overwrites a
+/// file.
 pub fn write(
     project: &Path,
     who: &Who,
@@ -185,14 +265,11 @@ pub fn write(
     let dir = project.join(DIR);
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let time = mh_core::inbox::utc(UNIX_EPOCH + Duration::from_secs(now));
-    let body = format!(
-        "# Hand-back from {name}\n\n- Agent: `{name}` ({kind}, agent id {id})\n- Time: {time}\n- From: {from}\n\n---\n\n{text}\n",
-        name = plain(&who.name),
-        kind = if who.kind.is_empty() { "no type".to_string() } else { plain(&who.kind) },
-        id = plain(&who.id),
-        text = text.trim_end(),
-    );
-    let base = format!("{}-{}", stamp(now), clean(&who.name));
+    let body = format!("{}\n", text.trim_end());
+    let label = Some(slug(&who.desc))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| clean(&who.name));
+    let base = format!("{}-{label}", stamp(now));
     let tmp = dir.join(format!(".{base}.tmp-{}", std::process::id()));
     std::fs::OpenOptions::new()
         .write(true)
@@ -206,12 +283,25 @@ pub fn write(
         } else {
             format!("{base}-{n}.md")
         };
-        let path = dir.join(name);
+        let path = dir.join(&name);
         if path.exists() {
             continue;
         }
         return match rename_retrying(&tmp, &path) {
-            Ok(()) => Ok(path),
+            Ok(()) => {
+                let line = [
+                    name.as_str(),
+                    &time,
+                    &plain(&who.name),
+                    &plain(&who.kind),
+                    &plain(&who.id),
+                    &plain(&who.desc),
+                    &plain(from),
+                ]
+                .join("\t");
+                index_line(&dir, &line);
+                Ok(path)
+            }
             Err(e) => {
                 let _ = std::fs::remove_file(&tmp);
                 Err(format!("cannot rename into {}: {e}", path.display()))
@@ -225,11 +315,10 @@ pub fn write(
     ))
 }
 
-/// The text of a hand-back file, without its header.
+/// The text of a hand-back file (the whole file).
 pub fn text_of(file: &Path) -> Option<String> {
     let t = std::fs::read_to_string(file).ok()?;
-    let (_, rest) = t.split_once("\n---\n\n")?;
-    Some(rest.trim_end().to_string())
+    Some(t.trim_end().to_string())
 }
 
 /// Remove hand-backs past `keep` (oldest first) or older than `days`, and
@@ -261,10 +350,36 @@ pub fn prune(project: &Path, keep: u64, days: u64, now: u64) {
     // Names start with the time, so name order is age order.
     files.sort();
     let over = files.len().saturating_sub(keep as usize);
+    let mut removed = false;
     for (i, p) in files.iter().enumerate() {
         if i < over || age(p).is_some_and(|a| a > days * 86_400) {
-            let _ = std::fs::remove_file(p);
+            removed |= std::fs::remove_file(p).is_ok();
         }
+    }
+    if removed {
+        prune_index(&dir);
+    }
+}
+
+/// Drop the [`INDEX`] lines whose file is gone (temporary file, renamed
+/// into place). A line another hook appends in the same moment can be lost
+/// from the index; its file and the lead's line are not.
+fn prune_index(dir: &Path) {
+    let file = dir.join(INDEX);
+    let Ok(text) = std::fs::read_to_string(&file) else {
+        return;
+    };
+    let mut kept = String::new();
+    for (i, l) in text.lines().enumerate() {
+        let name = l.split('\t').next().unwrap_or("");
+        if i == 0 || (!name.is_empty() && dir.join(name).exists()) {
+            kept.push_str(l);
+            kept.push('\n');
+        }
+    }
+    let tmp = dir.join(format!(".{INDEX}.tmp-{}", std::process::id()));
+    if std::fs::write(&tmp, kept).is_ok() && rename_retrying(&tmp, &file).is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 
@@ -357,10 +472,11 @@ fn news_line(cfg: &Config, project: &Path, who: &Who, file: &Path, since: Option
         .unwrap_or(file)
         .to_string_lossy()
         .replace('\\', "/");
-    let kind = if who.kind.is_empty() {
-        String::new()
-    } else {
-        format!(" ({})", plain(&who.kind))
+    let kind = match (who.kind.is_empty(), who.desc.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => format!(" ({})", plain(&who.kind)),
+        (true, false) => format!(" (\"{}\")", plain(&who.desc)),
+        (false, false) => format!(" ({}, \"{}\")", plain(&who.kind), plain(&who.desc)),
     };
     let claims = claims_part(cfg, project, &who.name, since)
         .map(|c| format!("; {c}"))
@@ -460,10 +576,9 @@ pub fn after_tool(cfg: &Config, project: &Path, state: &Path, v: &Value, now: u6
     keep(&at, &who, text, "tool", "its SubagentHandback report");
 }
 
-/// The report in an agent's session record, when its last tool call is
-/// `SubagentHandback` (which ends its run). Reads only the record's end.
-pub fn from_record(path: &Path) -> Option<String> {
-    let (tail, _) = crate::context::tail(path, crate::context::TAIL_MAX)?;
+/// The report in a session record (or its tail), when its last tool call
+/// is `SubagentHandback` (which ends its run).
+pub fn from_record(tail: &str) -> Option<String> {
     let mut last: Option<(String, Option<String>)> = None;
     for line in tail.lines().filter(|l| l.contains("\"tool_use\"")) {
         let Ok(v) = mh_json::parse(line) else {
@@ -494,9 +609,8 @@ pub fn from_record(path: &Path) -> Option<String> {
     }
 }
 
-/// The last assistant text in a session record.
-fn last_text(path: &Path) -> Option<String> {
-    let (tail, _) = crate::context::tail(path, crate::context::TAIL_MAX)?;
+/// The last assistant text in a session record (or its tail).
+fn last_text(tail: &str) -> Option<String> {
     for line in tail.lines().rev().filter(|l| l.contains("\"assistant\"")) {
         let Ok(v) = mh_json::parse(line) else {
             continue;
@@ -522,29 +636,62 @@ fn last_text(path: &Path) -> Option<String> {
     None
 }
 
-/// SubagentStop: save the agent's hand-back when PostToolUse has not, and
-/// return the report (what its lead receives), for the stop check to read
-/// in place of the closing text that follows a `SubagentHandback` call.
-pub fn at_stop(cfg: &Config, project: &Path, state: &Path, v: &Value, now: u64) -> Option<String> {
-    if !cfg.brief.save_handbacks {
-        return None;
-    }
-    let who = Who::of(v)?;
+/// What a sub-agent's stop is.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AtStop {
+    /// It stopped to wait on these background tasks of its own; nothing
+    /// was saved or told.
+    Interim(Vec<String>),
+    /// Its last stop: the report, when one was saved or read (what its
+    /// lead receives).
+    Final(Option<String>),
+}
+
+/// SubagentStop: tell an interim stop from the final one; at the final
+/// one, save the agent's hand-back when PostToolUse has not, and return
+/// the report for the stop check to read in place of the closing text
+/// that follows a `SubagentHandback` call. The record's tail is read once.
+pub fn at_stop(
+    cfg: &Config,
+    project: &Path,
+    state: &Path,
+    v: &Value,
+    now: u64,
+    run: &crate::background::Runner,
+) -> AtStop {
+    let Some(who) = Who::of(v) else {
+        return AtStop::Final(None);
+    };
     let session = v.get("session_id").and_then(Value::as_str).unwrap_or("");
     let mark = marker(state, session, &who.id);
-    if let Some((source, _, file)) = read_marker(&mark) {
-        if source == "tool" {
-            return text_of(&file);
+    if cfg.brief.save_handbacks {
+        if let Some((source, _, file)) = read_marker(&mark) {
+            if source == "tool" {
+                return AtStop::Final(text_of(&file));
+            }
         }
     }
-    let record = crate::context::record_of(v);
+    let tail = crate::context::record_of(v)
+        .and_then(|p| crate::context::tail(&p, crate::context::TAIL_MAX))
+        .map(|(t, _)| t)
+        .unwrap_or_default();
+    let report = from_record(&tail);
+    if report.is_none() {
+        let live = crate::background::live(cfg, project, v, &tail, now, run);
+        if !live.is_empty() {
+            return AtStop::Interim(live);
+        }
+    }
+    if !cfg.brief.save_handbacks {
+        return AtStop::Final(None);
+    }
     let last = v
         .get("last_assistant_message")
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim()
         .to_string();
-    let (text, from) = if let Some(r) = record.as_deref().and_then(from_record) {
+    let (text, from) = if let Some(r) = report {
         (
             r,
             "its SubagentHandback report, read from its session record",
@@ -552,10 +699,10 @@ pub fn at_stop(cfg: &Config, project: &Path, state: &Path, v: &Value, now: u64) 
     } else if !last.is_empty() {
         (last, "its final message")
     } else {
-        (
-            record.as_deref().and_then(last_text)?,
-            "its final message, read from its session record",
-        )
+        match last_text(&tail) {
+            Some(t) => (t, "its final message, read from its session record"),
+            None => return AtStop::Final(None),
+        }
     };
     let at = At {
         cfg,
@@ -565,7 +712,7 @@ pub fn at_stop(cfg: &Config, project: &Path, state: &Path, v: &Value, now: u64) 
         now,
     };
     keep(&at, &who, &text, "stop", from);
-    Some(text)
+    AtStop::Final(Some(text))
 }
 
 /// The agent was let stop: forget what was saved for it.

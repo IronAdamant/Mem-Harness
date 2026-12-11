@@ -528,7 +528,18 @@ fn hook_reply(
             // The hand-back first: saved to disk, and the report it holds is
             // what the stop check reads (after a SubagentHandback call the
             // final message is only the closing text).
-            let report = crate::handback::at_stop(cfg, project, &deps.state, &v, deps.now);
+            // A stop to wait on its own background work is not its end:
+            // nothing is saved, told or asked, and its start time stays
+            // for the stop after that work reports.
+            let report =
+                match crate::handback::at_stop(cfg, project, &deps.state, &v, deps.now, deps.run) {
+                    crate::handback::AtStop::Interim(_) => {
+                        crate::quiet::waiting(&deps.state, session_of(&v), id);
+                        feed_spend(cfg, project, stdin, true, deps);
+                        return Ok("{}".to_string());
+                    }
+                    crate::handback::AtStop::Final(r) => r,
+                };
             crate::quiet::gone(&deps.state, session_of(&v), id);
             feed_spend(cfg, project, stdin, true, deps);
             let input = match report {
@@ -1509,18 +1520,24 @@ mod tests {
             .flatten()
             .map(|e| e.path())
             .collect();
+        let index = folder.join(crate::handback::INDEX);
+        let files: Vec<_> = files.into_iter().filter(|f| *f != index).collect();
         assert_eq!(files.len(), 1, "{files:?}");
+        // The file is the report alone; who and when are in the index.
         let saved = std::fs::read_to_string(&files[0]).unwrap();
-        assert!(
-            saved.contains("- Agent: `lane-builder-b1` (lane-builder, agent id b1)"),
-            "{saved}"
+        assert_eq!(saved, "Done: x\nClaims: c1, c2\n");
+        let idx = std::fs::read_to_string(&index).unwrap();
+        let name = files[0].file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(
+            idx,
+            format!("file\ttime\tagent\ttype\tagent id\tdescription\tfrom\n{name}\t2025-12-09T10:10:00Z\tlane-builder-b1\tlane-builder\tb1\t\tits SubagentHandback report\n")
         );
-        assert!(saved.ends_with("Done: x\nClaims: c1, c2\n"), "{saved}");
         // The stop: closing text only; nothing more is saved, and the
         // builder is not asked for Claims (the report has them).
         let stop = r#"{"session_id":"s1","agent_id":"b1","agent_type":"lane-builder","last_assistant_message":"Handed back."}"#;
         assert_eq!(at(&cfg, &dir, 1_765_275_001, "subagent-stop", stop), "{}");
-        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+        let count = || md_files(&folder).len();
+        assert_eq!(count(), 1);
         let t = context_of(&at(
             &cfg,
             &dir,
@@ -1533,7 +1550,7 @@ mod tests {
         // No SubagentHandback: the final message, at the stop.
         let stop = r#"{"session_id":"s1","agent_id":"e1","agent_type":"Explore","last_assistant_message":"Found it in a.rs."}"#;
         at(&cfg, &dir, 1_765_275_003, "subagent-stop", stop);
-        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
+        assert_eq!(count(), 2);
         let t = context_of(&at(
             &cfg,
             &dir,
@@ -1549,19 +1566,191 @@ mod tests {
         cfg.brief.save_handbacks = false;
         let stop = r#"{"session_id":"s1","agent_id":"e2","agent_type":"Explore","last_assistant_message":"More."}"#;
         at(&cfg, &dir, 1_765_275_005, "subagent-stop", stop);
-        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
-        // Pruned by count.
+        assert_eq!(count(), 2);
+        // Pruned by count, and the index loses the lines of removed files.
         cfg.brief.save_handbacks = true;
         cfg.brief.handbacks_keep = 2;
         at(&cfg, &dir, 1_765_275_006, "subagent-stop", stop);
-        let mut names: Vec<String> = std::fs::read_dir(&folder)
+        let names = md_files(&folder);
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(names[1].ends_with("-explore-e2.md"), "{names:?}");
+        let idx = std::fs::read_to_string(folder.join(crate::handback::INDEX)).unwrap();
+        let listed: Vec<&str> = idx
+            .lines()
+            .skip(1)
+            .map(|l| l.split('\t').next().unwrap())
+            .collect();
+        assert_eq!(listed, names, "{idx}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The hand-back files in a folder, sorted (not the index).
+    fn md_files(folder: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(folder)
             .unwrap()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".md"))
             .collect();
         names.sort();
-        assert_eq!(names.len(), 2, "{names:?}");
-        assert!(names[1].ends_with("-explore-e2.md"), "{names:?}");
+        names
+    }
+
+    /// Report of 2026-12-10 item 2 and 2026-12-11 item 3: a sub-agent that
+    /// ends its turn to wait on its own build ("Waiting for the build's
+    /// notification.") has not handed back. With records shaped as a real
+    /// lane builder's: the waiting stop saves no file, tells the lead
+    /// nothing and asks the builder nothing; the stop after the build's
+    /// notification saves the one file, named by the agent's description,
+    /// and the lead's line names it. With the host's `background_tasks`
+    /// list, the list decides.
+    #[test]
+    fn a_stop_to_wait_on_its_own_build_is_not_a_hand_back() {
+        use crate::background::tests::{BUILD, BUILD_DONE, BUILD_STARTED, WAITING};
+        let (mut cfg, _) = cfg_project();
+        cfg.brief.quiet_minutes = 5;
+        for s in &mut cfg.stores {
+            s.env = format!("MH_TEST_UNSET_{}", s.tool.to_uppercase());
+        }
+        let dir = std::env::temp_dir().join(format!("mh-hooks-{}-interim", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        let subs = dir.join("s1").join("subagents");
+        std::fs::create_dir_all(&subs).unwrap();
+        std::fs::write(
+            subs.join("agent-a445c137.meta.json"),
+            r#"{"agentType":"lane-builder","description":"Skin widths, build item 2","spawnDepth":1}"#,
+        )
+        .unwrap();
+        let record = subs.join("agent-a445c137.jsonl");
+        let prompt = r#"{"type":"user","message":{"role":"user","content":"Build item 2."}}"#;
+        let edit = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"e1","name":"Edit","input":{"file_path":"src/a.rs"}}]}}"#;
+        let write = |ls: &[&str]| std::fs::write(&record, ls.join("\n") + "\n").unwrap();
+        let stop = |last: &str, extra: &str| {
+            format!(
+                r#"{{"session_id":"s1","agent_id":"a445c137","agent_type":"lane-builder","transcript_path":{:?},"last_assistant_message":{last:?}{extra}}}"#,
+                dir.join("s1.jsonl").display().to_string()
+            )
+        };
+        let folder = dir.join(crate::handback::DIR);
+        let files = || {
+            if folder.exists() {
+                md_files(&folder)
+            } else {
+                Vec::new()
+            }
+        };
+        let lead = |t: u64| {
+            context_of(&at(
+                &cfg,
+                &dir,
+                t,
+                "post-tool",
+                r#"{"session_id":"s1","tool_name":"Read"}"#,
+            ))
+        };
+        at(
+            &cfg,
+            &dir,
+            1_796_896_000,
+            "subagent-start",
+            r#"{"session_id":"s1","agent_id":"a445c137","agent_type":"lane-builder"}"#,
+        );
+        write(&[prompt, edit, BUILD, BUILD_STARTED, WAITING]);
+        let waiting = stop("Waiting for the build's notification.", "");
+        assert_eq!(
+            at(&cfg, &dir, 1_796_896_803, "subagent-stop", &waiting),
+            "{}"
+        );
+        assert_eq!(
+            at(&cfg, &dir, 1_796_896_900, "subagent-stop", &waiting),
+            "{}"
+        );
+        assert!(files().is_empty(), "{:?}", files());
+        assert_eq!(lead(1_796_896_901), "", "the lead hears nothing");
+        let state = dir.join("_state");
+        assert_eq!(
+            crate::quiet::start_of(&state, "s1", "a445c137"),
+            Some(1_796_896_000),
+            "its start is kept for the final stop"
+        );
+        // The build reports; the agent hands back in its final message.
+        write(&[prompt, edit, BUILD, BUILD_STARTED, WAITING, BUILD_DONE]);
+        let report = "Done: item 2 built.\nClaims: c1\nUntested: 0";
+        at(
+            &cfg,
+            &dir,
+            1_796_897_400,
+            "subagent-stop",
+            &stop(report, ""),
+        );
+        let names = files();
+        assert_eq!(names, ["20261210T101000Z-skin-widths-build-item-2.md"]);
+        assert_eq!(
+            std::fs::read_to_string(folder.join(&names[0])).unwrap(),
+            format!("{report}\n")
+        );
+        let t = lead(1_796_897_401);
+        assert!(
+            t.contains("- `lane-builder-a445c137` (lane-builder, \"Skin widths, build item 2\") handed back; its report is saved at `.swarmwork/handbacks/20261210T101000Z-skin-widths-build-item-2.md`"),
+            "{t}"
+        );
+        // The host's list says the build still runs, though the record has
+        // its notification: interim. Not running: final.
+        write(&[prompt, BUILD, BUILD_STARTED, WAITING, BUILD_DONE]);
+        let running = r#","background_tasks":[{"id":"bwhbz6krd","type":"local_bash","status":"running"},{"id":"a445c137","type":"subagent","status":"running"}]"#;
+        at(
+            &cfg,
+            &dir,
+            1_796_897_500,
+            "subagent-stop",
+            &stop("Waiting again.", running),
+        );
+        assert_eq!(files().len(), 1);
+        let ended = running.replacen("running", "completed", 1);
+        at(
+            &cfg,
+            &dir,
+            1_796_897_600,
+            "subagent-stop",
+            &stop("Final words.", &ended),
+        );
+        assert_eq!(files().len(), 2);
+        // A SubagentHandback call ends the run, whatever still runs.
+        let hb = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"h1","name":"SubagentHandback","input":{"message":"Report: stopped the batch."}}]}}"#;
+        write(&[prompt, BUILD, BUILD_STARTED, hb]);
+        at(
+            &cfg,
+            &dir,
+            1_796_897_700,
+            "subagent-stop",
+            &stop("Handed back.", running),
+        );
+        let names = files();
+        assert_eq!(names.len(), 3, "{names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A description becomes a file-name slug: lower-case ASCII words, at
+    /// most 60 characters, cut at a word end; nothing left falls back to
+    /// the agent's name.
+    #[test]
+    fn hand_back_names_are_slugs_of_the_description() {
+        use crate::handback::slug;
+        assert_eq!(
+            slug("Skin widths, build item 2"),
+            "skin-widths-build-item-2"
+        );
+        assert_eq!(
+            slug("  M3 lane: P4 joints + A4 ragdolls "),
+            "m3-lane-p4-joints-a4-ragdolls"
+        );
+        assert_eq!(slug("Été ü"), "t");
+        assert_eq!(slug("ü"), "");
+        let long = slug(&"word ".repeat(30));
+        assert!(
+            long.len() <= 60 && long.ends_with("word") && !long.ends_with('-'),
+            "{long}"
+        );
+        assert_eq!(slug(&"x".repeat(80)).len(), 60);
     }
 }
