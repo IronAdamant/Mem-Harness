@@ -92,10 +92,12 @@ servers or hooks left in place show every tool and the brief twice.
 mem-harness install --host agy
 ```
 
-writes a ready-to-install AGY plugin (`plugin.json`, `mcp_config.json`,
-`hooks.json` running native `mem-harness hook --host agy <event>`, and
-`rules/AGENTS.md`) and prints the `agy plugin validate` and `agy plugin install`
-commands. AGY and Claude Code share the same project stores and memory files.
+writes a ready-to-install AGY plugin (`plugin.json`, `hooks.json` running
+native `mem-harness hook --host agy <event>`, and `rules/AGENTS.md`) and
+prints the `agy mcp add`, `agy plugin validate`, and `agy plugin install`
+commands (the MCP server is registered globally via `agy mcp add` so AGY
+launches it in the active workspace rather than the plugin directory). AGY
+and Claude Code share the same project stores and memory files.
 
 ## What survives a compact
 

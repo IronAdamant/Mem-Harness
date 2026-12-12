@@ -35,15 +35,19 @@ You have the `mem-harness` MCP server connected, fronting 11 std-only Rust agent
 /// Quote a binary path for `cmd /c` (Windows) or `sh -c` (Unix) in AGY `hooks.json`.
 fn hook_command(exe: &str, event: &str) -> String {
     if cfg!(windows) {
-        if exe.contains(' ') {
+        if exe.contains([' ', '&', '(', ')', '^', ';', ',']) {
             format!("\"{exe}\" hook --host agy {event}")
         } else {
             format!("{exe} hook --host agy {event}")
         }
-    } else if exe.contains([' ', '\'', '"']) {
-        format!("'{}' hook --host agy {event}", exe.replace('\'', "'\\''"))
-    } else {
+    } else if !exe.is_empty()
+        && exe
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'+' | b'@' | b':'))
+    {
         format!("{exe} hook --host agy {event}")
+    } else {
+        format!("'{}' hook --host agy {event}", exe.replace('\'', "'\\''"))
     }
 }
 
@@ -165,5 +169,23 @@ mod tests {
         assert!(!dir.join("mcp_config.json").exists());
         assert!(dir.join("rules").join("AGENTS.md").is_file());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hook_command_quotes_shell_metacharacters() {
+        assert_eq!(
+            hook_command("/usr/local/bin/mem-harness", "pre-tool"),
+            "/usr/local/bin/mem-harness hook --host agy pre-tool"
+        );
+        if !cfg!(windows) {
+            assert_eq!(
+                hook_command("/Users/a$b(1)/mem-harness", "stop"),
+                "'/Users/a$b(1)/mem-harness' hook --host agy stop"
+            );
+            assert_eq!(
+                hook_command("/Users/it's/mem-harness", "stop"),
+                "'/Users/it'\\''s/mem-harness' hook --host agy stop"
+            );
+        }
     }
 }

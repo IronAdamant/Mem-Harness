@@ -396,7 +396,11 @@ pub fn run_agy_hook_with(
 
 /// Parse one AGY `transcript.jsonl` `PLANNER_RESPONSE` line into [`Usage`].
 pub fn parse_agy_usage(line: &str) -> Option<Usage> {
-    if !line.contains("\"PLANNER_RESPONSE\"") || !line.contains("\"input_tokens\"") {
+    if !line.contains("\"PLANNER_RESPONSE\"")
+        || (!line.contains("\"input_tokens\"")
+            && !line.contains("\"output_tokens\"")
+            && !line.contains("\"cache_read_tokens\""))
+    {
         return None;
     }
     let v = mh_json::parse(line).ok()?;
@@ -436,6 +440,24 @@ pub fn parse_agy_usage(line: &str) -> Option<Usage> {
     })
 }
 
+fn matches_save_tool(name: &str, save_tools: &[String]) -> bool {
+    let base = name.rsplit("__").next().unwrap_or(name);
+    save_tools.iter().any(|t| {
+        base == t
+            || base
+                .strip_suffix(t.as_str())
+                .is_some_and(|p| p.ends_with('_') || p.ends_with(':') || p.ends_with('/'))
+    })
+}
+
+fn is_harness_call(name: &str) -> bool {
+    let base = name.rsplit("__").next().unwrap_or(name);
+    base == "harness_call"
+        || base
+            .strip_suffix("harness_call")
+            .is_some_and(|p| p.ends_with('_') || p.ends_with(':') || p.ends_with('/'))
+}
+
 /// Apply one AGY `transcript.jsonl` entry (`USER_INPUT` or `PLANNER_RESPONSE`)
 /// to `turn`. Returns true when the entry was recognized as an AGY record.
 pub fn parse_agy_turn_line(v: &Value, brief: &BriefConfig, turn: &mut Turn) -> bool {
@@ -452,14 +474,20 @@ pub fn parse_agy_turn_line(v: &Value, brief: &BriefConfig, turn: &mut Turn) -> b
                 for call in calls {
                     let name = call.get("name").and_then(Value::as_str).unwrap_or("");
                     let mapped = map_tool_name(name);
-                    let base = name.rsplit("__").next().unwrap_or(name);
                     let edit = brief.edit_tools.iter().any(|t| t == name || t == &mapped);
                     let is_shell =
                         SHELL_TOOLS.contains(&name) || SHELL_TOOLS.contains(&mapped.as_str());
+                    let args = call.get("args");
+                    let saved_via_harness = is_harness_call(name)
+                        && args
+                            .and_then(|a| a.get("tool"))
+                            .and_then(Value::as_str)
+                            .map(unquote_arg)
+                            .is_some_and(|t| matches_save_tool(&t, &brief.save_tools));
                     turn.edited |= edit;
                     turn.shell |= is_shell;
-                    turn.saved |= brief.save_tools.iter().any(|t| t == base);
-                    let args = call.get("args");
+                    turn.saved |=
+                        matches_save_tool(name, &brief.save_tools) || saved_via_harness;
                     if is_shell {
                         let cmd = args
                             .and_then(|a| a.get("CommandLine").or_else(|| a.get("command")))
@@ -540,6 +568,35 @@ mod tests {
         assert!(turn.committed);
         assert_eq!(turn.paths, vec!["/work/AGENTS.md"]);
         assert_eq!(turn.last_text, "I decided to keep zero deps.");
+
+        // Omitted input_tokens (proto3 zero-elision) still parses when cache_read_tokens > 0.
+        let cached_only = r#"{"step_index":40,"type":"PLANNER_RESPONSE","created_at":"2026-12-11T20:37:00Z","model":"gemini-4-neon-high","cache_read_tokens":5000,"output_tokens":120}"#;
+        let u2 = parse_agy_usage(cached_only).expect("cached-only usage parsed");
+        assert_eq!(u2.context(), 5000);
+        assert_eq!(u2.output, 120);
+
+        // AGY single-underscore MCP names and harness_call both count as saves.
+        let save_single = r#"{"step_index":1,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"mcp_mem-harness_libellus_note","args":{}}]}"#;
+        let t_single = crate::memory::last_turn(
+            &format!("{{\"step_index\":0,\"type\":\"USER_INPUT\"}}\n{save_single}\n"),
+            &cfg.brief,
+        );
+        assert!(t_single.saved);
+
+        let save_harness = r#"{"step_index":1,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"mcp_mem-harness_harness_call","args":{"tool":"\"relatum_new\""}}]}"#;
+        let t_harness = crate::memory::last_turn(
+            &format!("{{\"step_index\":0,\"type\":\"USER_INPUT\"}}\n{save_harness}\n"),
+            &cfg.brief,
+        );
+        assert!(t_harness.saved);
+
+        // Non-delimited suffix must not falsely match a save tool.
+        let not_save = r#"{"step_index":1,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"xlibellus_note","args":{}}]}"#;
+        let t_not = crate::memory::last_turn(
+            &format!("{{\"step_index\":0,\"type\":\"USER_INPUT\"}}\n{not_save}\n"),
+            &cfg.brief,
+        );
+        assert!(!t_not.saved);
     }
 
     #[test]
