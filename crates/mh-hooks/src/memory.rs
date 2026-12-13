@@ -910,40 +910,37 @@ pub fn nudge_text(stores: &[mh_core::StoreSpec], agent: &str, present: &[&str]) 
     nudge_reason(stores, agent, present, "this turn changed files")
 }
 
-/// Strip `base` from `candidate` case-insensitively on Windows (after
-/// normalising separators and stripping any `\\?\` verbatim prefix).
+/// Strip `base` from `candidate` (case-insensitively and with Windows NTFS
+/// prefix, ADS, and trailing-dot/space normalization on Windows).
 fn strip_prefix_norm(candidate: &Path, base: &Path) -> Option<String> {
     let cand = mh_core::project::plain(candidate.to_path_buf());
     let root = mh_core::project::plain(base.to_path_buf());
-    if let Ok(r) = cand.strip_prefix(&root) {
-        return Some(r.to_string_lossy().replace('\\', "/"));
+    if !cfg!(windows) {
+        return cand
+            .strip_prefix(&root)
+            .ok()
+            .map(|r| r.to_string_lossy().replace('\\', "/"));
     }
-    if cfg!(windows) {
-        let a = cand.to_string_lossy().replace('\\', "/");
-        let b = root.to_string_lossy().replace('\\', "/");
-        let b = b.trim_end_matches('/');
-        if !b.is_empty() {
-            // Walk character-by-character so case folding with differing byte
-            // lengths can never slice mid-UTF-8 character.
-            let mut a_chars = a.char_indices();
-            let mut matched = true;
-            for bc in b.chars() {
-                match a_chars.next() {
-                    Some((_, ac)) if ac.to_lowercase().eq(bc.to_lowercase()) => {}
-                    _ => {
-                        matched = false;
-                        break;
-                    }
-                }
-            }
-            if matched {
-                if let Some((idx, '/')) = a_chars.next() {
-                    return Some(a[idx + 1..].trim_start_matches('/').to_string());
-                }
-            }
+    let a = mh_core::config::normalize_match_path(&cand.to_string_lossy());
+    let b = mh_core::config::normalize_match_path(&root.to_string_lossy());
+    let b = b.trim_end_matches('/');
+    if b.is_empty() {
+        return None;
+    }
+    // Walk character-by-character so case folding with differing byte
+    // lengths can never slice mid-UTF-8 character.
+    let mut a_chars = a.char_indices();
+    for bc in b.chars() {
+        match a_chars.next() {
+            Some((_, ac)) if ac.to_lowercase().eq(bc.to_lowercase()) => {}
+            _ => return None,
         }
     }
-    None
+    match a_chars.next() {
+        Some((idx, '/')) => Some(a[idx + 1..].trim_start_matches('/').to_string()),
+        None => Some(String::new()),
+        _ => None,
+    }
 }
 
 /// A path an edit tool named, relative to `project` with `/` (as given
@@ -956,9 +953,14 @@ pub fn relative_path(project: &Path, p: &str) -> String {
     {
         return rel;
     }
-    mh_core::project::plain(path.to_path_buf())
+    let plain = mh_core::project::plain(path.to_path_buf())
         .to_string_lossy()
-        .replace('\\', "/")
+        .replace('\\', "/");
+    if cfg!(windows) {
+        mh_core::config::normalize_match_path(&plain)
+    } else {
+        plain
+    }
 }
 
 /// The turn's edited files that match `brief.nudge_paths` (configuration,

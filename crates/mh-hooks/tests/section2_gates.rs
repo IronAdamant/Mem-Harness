@@ -699,3 +699,181 @@ fn windows_case_insensitivity_does_not_bypass_protected_or_write_set() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn windows_ntfs_trailing_dots_spaces_and_ads_do_not_bypass_protected_or_write_set() {
+    let dir = tmp_dir("win-ntfs");
+    std::fs::create_dir_all(dir.join("ci").join("gate")).unwrap();
+    std::fs::write(dir.join("ci/gate/policy.toml"), "strict = true\n").unwrap();
+
+    let mut cfg = Config::builtin();
+    cfg.brief.protected = vec!["ci/gate/*.toml".into(), "tests/guard_allow.rs".into()];
+    cfg.backends.retain(|b| b.name != "hub");
+
+    let ready = |_: &Config, _: &Path| Vec::<Readiness>::new();
+    let deps = Deps {
+        run: &no_cmd,
+        ready: &ready,
+        harness: Some(dir.join("_harness")),
+        state: dir.join("_state"),
+        feed: &no_feed,
+        now: 1_000_000,
+    };
+
+    #[cfg(windows)]
+    {
+        let abs_ads = format!(
+            "{}\\CI\\GATE\\POLICY.TOML.::$DATA",
+            dir.to_string_lossy().to_uppercase()
+        );
+        let verbatim_ads = format!(
+            r"\\?\{}\CI\GATE.\POLICY.TOML.::$DATA",
+            dir.to_string_lossy()
+        );
+        let variants = vec![
+            "ci/gate/policy.toml.".to_string(),
+            "ci/gate/policy.toml ".to_string(),
+            "ci/gate/policy.toml. ".to_string(),
+            "ci/gate/policy.toml .".to_string(),
+            "ci/gate./policy.toml".to_string(),
+            "ci/gate /policy.toml".to_string(),
+            "ci/gate/policy.toml::$DATA".to_string(),
+            "ci/gate/policy.toml:ads".to_string(),
+            "ci/gate/policy.toml.::$DATA".to_string(),
+            "ci/gate/policy.toml :$DATA".to_string(),
+            abs_ads,
+            verbatim_ads,
+        ];
+        for path in &variants {
+            let claude_in = Value::obj(vec![
+                ("session_id", Value::str("s-ntfs")),
+                ("cwd", Value::str(dir.to_string_lossy())),
+                ("tool_name", Value::str("Write")),
+                (
+                    "tool_input",
+                    Value::obj(vec![("file_path", Value::str(path))]),
+                ),
+            ])
+            .to_json();
+            let claude_out = run_hook_with(&cfg, &dir, "pre-tool", &claude_in, &deps).unwrap();
+            assert!(
+                claude_out.contains(r#""permissionDecision":"deny""#),
+                "Claude must deny Windows NTFS variant {path:?}: {claude_out}"
+            );
+
+            let agy_in = Value::obj(vec![
+                ("conversationId", Value::str("agy-ntfs")),
+                ("cwd", Value::str(dir.to_string_lossy())),
+                ("hookEventName", Value::str("PreToolUse")),
+                (
+                    "toolCall",
+                    Value::obj(vec![
+                        ("id", Value::str("tc-ntfs")),
+                        ("name", Value::str("write_file")),
+                        ("args", Value::obj(vec![("Path", Value::str(path))])),
+                    ]),
+                ),
+            ])
+            .to_json();
+            let agy_out =
+                mh_hooks::agy::run_agy_hook_with(&cfg, &dir, "pre-tool", &agy_in, &deps).unwrap();
+            assert!(
+                agy_out.contains(r#""decision":"deny""#),
+                "AGY must deny Windows NTFS variant {path:?}: {agy_out}"
+            );
+        }
+
+        // Direct synthetic root check with literal C:\proj\CI\GATE\POLICY.TOML.::$DATA.
+        let synthetic = Path::new(r"C:\proj");
+        let lit_in = Value::obj(vec![
+            ("session_id", Value::str("s-ntfs-lit")),
+            ("cwd", Value::str(r"C:\proj")),
+            ("tool_name", Value::str("Write")),
+            (
+                "tool_input",
+                Value::obj(vec![(
+                    "file_path",
+                    Value::str(r"C:\proj\CI\GATE\POLICY.TOML.::$DATA"),
+                )]),
+            ),
+        ])
+        .to_json();
+        assert!(run_hook_with(&cfg, synthetic, "pre-tool", &lit_in, &deps)
+            .unwrap()
+            .contains(r#""permissionDecision":"deny""#));
+        let lit_agy = Value::obj(vec![
+            ("conversationId", Value::str("agy-ntfs-lit")),
+            ("cwd", Value::str(r"C:\proj")),
+            ("hookEventName", Value::str("PreToolUse")),
+            (
+                "toolCall",
+                Value::obj(vec![
+                    ("id", Value::str("tc-lit")),
+                    ("name", Value::str("edit_file")),
+                    (
+                        "args",
+                        Value::obj(vec![(
+                            "Path",
+                            Value::str(r"C:\proj\CI\GATE\POLICY.TOML.::$DATA"),
+                        )]),
+                    ),
+                ]),
+            ),
+        ])
+        .to_json();
+        assert!(
+            mh_hooks::agy::run_agy_hook_with(&cfg, synthetic, "pre-tool", &lit_agy, &deps)
+                .unwrap()
+                .contains(r#""decision":"deny""#)
+        );
+
+        // SubagentStop check_mutated_scope closes NTFS aliases for both brief.protected and write_set.
+        let ws = vec!["src/parser/*".to_string()];
+        let (prot, scope) = mh_hooks::gates::check_mutated_scope(
+            &cfg,
+            Some(&ws),
+            &[
+                "src/parser/lib.rs.".to_string(),
+                "src/parser./tok.rs:ads".to_string(),
+                "ci/gate/policy.toml.".to_string(),
+                "ci/gate/policy.toml ".to_string(),
+                "ci/gate./policy.toml::$DATA".to_string(),
+                "ci/gate/policy.toml:ads".to_string(),
+                ".swarmwork/handbacks/../../other/escape.rs".to_string(),
+            ],
+        );
+        assert_eq!(
+            prot.len(),
+            4,
+            "all 4 NTFS protected aliases must be flagged: {prot:?}"
+        );
+        assert_eq!(
+            scope,
+            vec![
+                "ci/gate/policy.toml",
+                "ci/gate/policy.toml",
+                "ci/gate/policy.toml",
+                "ci/gate/policy.toml",
+                "other/escape.rs",
+            ]
+        );
+    }
+
+    // Benign file outside brief.protected remains allowed on all platforms.
+    let ok_in = Value::obj(vec![
+        ("session_id", Value::str("s-ntfs")),
+        ("cwd", Value::str(dir.to_string_lossy())),
+        ("tool_name", Value::str("Write")),
+        (
+            "tool_input",
+            Value::obj(vec![("file_path", Value::str("src/lib.rs"))]),
+        ),
+    ])
+    .to_json();
+    assert_eq!(
+        run_hook_with(&cfg, &dir, "pre-tool", &ok_in, &deps).unwrap(),
+        "{}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

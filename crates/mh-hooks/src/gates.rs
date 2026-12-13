@@ -817,8 +817,7 @@ pub fn check_mutated_scope(
     let mut protected_hits = Vec::new();
     let mut scope_hits = Vec::new();
     for raw in mutated {
-        let rel = raw.trim().replace('\\', "/");
-        let rel = rel.trim_start_matches("./");
+        let rel = mh_core::config::normalize_match_path(raw.trim());
         if rel.is_empty() {
             continue;
         }
@@ -826,19 +825,21 @@ pub fn check_mutated_scope(
             .brief
             .protected
             .iter()
-            .find(|pat| mh_core::config::path_matches(pat, rel))
+            .find(|pat| mh_core::config::path_matches(pat, &rel))
         {
             protected_hits.push(format!("{rel} (matches brief.protected `{pat}`)"));
         }
         if let Some(ws) = write_set {
             // Mem-Harness itself writes handback reports into .swarmwork/handbacks/
             // during SubagentStop; never flag those harness-owned reports as out-of-scope.
-            if rel.starts_with(".swarmwork/handbacks/") {
+            if mh_core::config::path_matches(".swarmwork/handbacks/*", &rel) {
                 continue;
             }
-            let allowed = ws.iter().any(|pat| mh_core::config::path_matches(pat, rel));
+            let allowed = ws
+                .iter()
+                .any(|pat| mh_core::config::path_matches(pat, &rel));
             if !allowed {
-                scope_hits.push(rel.to_string());
+                scope_hits.push(rel);
             }
         }
     }

@@ -22,9 +22,8 @@ pub fn matched_pattern<'a>(
         return None;
     }
     let raw = file.to_string_lossy();
-    let rel = crate::memory::relative_path(project, &raw);
-    let rel = rel.trim_start_matches("./").to_string();
-    if rel.starts_with('/') || rel.as_bytes().get(1) == Some(&b':') {
+    let rel = mh_core::config::normalize_match_path(&crate::memory::relative_path(project, &raw));
+    if rel.is_empty() || rel.starts_with('/') || rel.as_bytes().get(1) == Some(&b':') {
         return None;
     }
     cfg.brief
@@ -90,6 +89,49 @@ mod tests {
             .is_some());
             let upper_abs = proj.to_string_lossy().to_uppercase() + "\\CI\\GATE\\POLICY.TOML";
             assert!(matched_pattern(&cfg, &proj, Path::new(&upper_abs)).is_some());
+
+            // Windows NTFS trailing dots, trailing spaces, ADS, and verbatim prefixes.
+            for ntfs_variant in [
+                "ci/gate/policy.toml.",
+                "ci/gate/policy.toml ",
+                "ci/gate/policy.toml. ",
+                "ci/gate/policy.toml .",
+                "ci/gate./policy.toml",
+                "ci/gate /policy.toml",
+                "ci/gate/policy.toml::$DATA",
+                "ci/gate/policy.toml:ads",
+                "ci/gate/policy.toml.::$DATA",
+                "ci/gate/policy.toml :$DATA",
+            ] {
+                let hit = matched_pattern(&cfg, &proj, Path::new(ntfs_variant));
+                assert!(hit.is_some(), "must match NTFS variant {ntfs_variant}");
+                assert_eq!(hit.unwrap().1, "ci/gate/policy.toml");
+            }
+            let synthetic_root = Path::new(r"C:\proj");
+            assert!(matched_pattern(
+                &cfg,
+                synthetic_root,
+                Path::new(r"C:\proj\CI\GATE\POLICY.TOML.::$DATA")
+            )
+            .is_some());
+            assert!(matched_pattern(
+                &cfg,
+                synthetic_root,
+                Path::new(r"\\?\C:\proj\CI\GATE.\POLICY.TOML.::$DATA")
+            )
+            .is_some());
+            assert!(matched_pattern(
+                &cfg,
+                synthetic_root,
+                Path::new(r"C:\other\CI\GATE\POLICY.TOML.::$DATA")
+            )
+            .is_none());
+
+            // Single-letter root protected file with ADS must not be mistaken for a drive letter.
+            let mut single = Config::builtin();
+            single.brief.protected = vec!["a".into()];
+            assert!(matched_pattern(&single, &proj, Path::new("a::$DATA")).is_some());
+            assert!(matched_pattern(&single, &proj, Path::new("./a:ads")).is_some());
         }
         let _ = std::fs::remove_dir_all(&proj);
     }

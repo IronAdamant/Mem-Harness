@@ -48,6 +48,37 @@ pub fn file_root(file: &Path, cwd: &Path, session: &Path) -> (PathBuf, PathBuf) 
     file_root_with(file, cwd, session, pinned())
 }
 
+/// On Windows, strip NTFS Alternate Data Stream suffixes (`:...`) and trailing
+/// `.` / ASCII spaces from each normal path component using the shared
+/// [`crate::config::normalize_ntfs_segment`] helper, and unwrap safe `\\?\`
+/// prefixes via [`plain`]. Off Windows the path is returned unchanged.
+fn sanitize_windows_path(p: &Path) -> PathBuf {
+    if !cfg!(windows) {
+        return p.to_path_buf();
+    }
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            Component::Prefix(pre) => out.push(pre.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => out.push(".."),
+            Component::Normal(os) => {
+                if let Some(s) = os.to_str() {
+                    let clean = crate::config::normalize_ntfs_segment(s, false);
+                    if !clean.is_empty() && clean != "." {
+                        out.push(clean);
+                    }
+                } else {
+                    out.push(os);
+                }
+            }
+        }
+    }
+    plain(out)
+}
+
 /// [`file_root`] with `pinned` given (tests do not touch the environment).
 /// `session` is the session's project root (canonical, as [`root_from`]
 /// gives it).
@@ -70,7 +101,7 @@ pub fn file_root_with(file: &Path, cwd: &Path, session: &Path, pinned: bool) -> 
     } else {
         cwd
     };
-    let full = base.join(file);
+    let full = sanitize_windows_path(&base.join(file));
     let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
     let mut found: Option<PathBuf> = None;
     let mut at: Option<&Path> = Some(full.as_path());
@@ -370,5 +401,44 @@ mod tests {
             Some(dir.join("bin").join("shim.cmd"))
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn file_root_strips_windows_ntfs_trailing_dots_spaces_and_ads() {
+        let d = repos("ntfs");
+        let a = d.join("a");
+        std::fs::create_dir_all(a.join("ci").join("gate")).unwrap();
+        let expected = a.join("ci").join("gate").join("policy.toml");
+        for variant in [
+            "ci/gate/policy.toml.",
+            "ci/gate/policy.toml ",
+            "ci/gate/policy.toml. ",
+            "ci/gate./policy.toml",
+            "ci/gate/policy.toml::$DATA",
+            "ci/gate/policy.toml:ads",
+            "ci/gate/policy.toml.::$DATA",
+            "ci/nonexistent./policy.toml.::$DATA",
+        ] {
+            let (root, path) = file_root_with(Path::new(variant), &a, &a, false);
+            assert_eq!(root, a, "root mismatch for {variant}");
+            let want = if variant.contains("nonexistent") {
+                a.join("ci").join("nonexistent").join("policy.toml")
+            } else {
+                expected.clone()
+            };
+            assert_eq!(path, want, "path mismatch for {variant}");
+        }
+        let abs_ads = format!(
+            "{}\\CI\\GATE\\POLICY.TOML.::$DATA",
+            a.to_string_lossy().to_uppercase()
+        );
+        let (root, path) = file_root_with(Path::new(&abs_ads), &a, &a, false);
+        assert_eq!(root, a);
+        assert_eq!(
+            path.to_string_lossy().to_lowercase(),
+            expected.to_string_lossy().to_lowercase()
+        );
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -577,35 +577,135 @@ pub const DEFAULT_DECISION_WORDS: &[&str] = &[
     "always use",
 ];
 
+/// Whether `seg` is a bare Windows drive root segment (`C:`, case-insensitive).
+fn is_drive_root_segment(seg: &str) -> bool {
+    let b = seg.as_bytes();
+    b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+/// Strip Windows Win32 verbatim/device path prefixes (`\\?\`, `\\.\`, `\\?\UNC\`)
+/// after `\` -> `/` normalization so prefix comparisons and glob matching treat
+/// them identically to plain drive or UNC paths.
+fn strip_windows_device_prefix(raw: &str) -> std::borrow::Cow<'_, str> {
+    let b = raw.as_bytes();
+    if b.len() >= 8
+        && (raw.starts_with("//?/") || raw.starts_with("//./"))
+        && b[4..7].eq_ignore_ascii_case(b"unc")
+        && b[7] == b'/'
+    {
+        return std::borrow::Cow::Owned(format!("//{}", &raw[8..]));
+    }
+    if let Some(rest) = raw
+        .strip_prefix("//?/")
+        .or_else(|| raw.strip_prefix("//./"))
+    {
+        let rb = rest.as_bytes();
+        if rb.len() >= 2 && rb[0].is_ascii_alphabetic() && rb[1] == b':' {
+            return std::borrow::Cow::Borrowed(rest);
+        }
+    }
+    std::borrow::Cow::Borrowed(raw)
+}
+
+/// Normalize one Windows NTFS path segment from first principles:
+/// 1. Strip any NTFS Alternate Data Stream suffix (`:...`, e.g. `::$DATA` or `:ads`),
+///    preserving a leading drive-letter prefix (`C:` or `C:rel`) when
+///    `allow_drive_prefix` is true.
+/// 2. Trim trailing ASCII spaces, preserve bare `.` and `..` traversal segments,
+///    and strip trailing `.` and ASCII spaces from all other segments so NTFS
+///    aliases (`policy.toml.`, `policy.toml. `, `gate.`) collapse to their real
+///    target name.
+pub fn normalize_ntfs_segment(seg: &str, allow_drive_prefix: bool) -> &str {
+    let b = seg.as_bytes();
+    let has_drive = allow_drive_prefix
+        && b.len() >= 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && b.get(2) != Some(&b':');
+    if has_drive {
+        if b.len() == 2 {
+            return seg;
+        }
+        let rest = &seg[2..];
+        let no_ads_len = 2 + rest.find(':').unwrap_or(rest.len());
+        let stripped = &seg[..no_ads_len];
+        let trimmed_space = stripped.trim_end_matches(' ');
+        if trimmed_space.len() == 2
+            || trimmed_space.ends_with(":.")
+            || trimmed_space.ends_with(":..")
+        {
+            return trimmed_space;
+        }
+        return trimmed_space.trim_end_matches(['.', ' ']);
+    }
+    let no_ads = match seg.find(':') {
+        Some(idx) => &seg[..idx],
+        None => seg,
+    };
+    let trimmed_space = no_ads.trim_end_matches(' ');
+    if trimmed_space == "." || trimmed_space == ".." {
+        return trimmed_space;
+    }
+    trimmed_space.trim_end_matches(['.', ' '])
+}
+
 /// Normalize a relative or `/`-separated path for matching: convert `\` to `/`,
-/// strip leading `./`, and collapse redundant `/` and interior `.` / `..` segments.
-fn normalize_match_path(path: &str) -> String {
+/// strip leading `./`, collapse redundant `/` and interior `.` / `..` segments,
+/// and when `windows_ntfs` is true, also strip Win32 device prefixes (`\\?\`,
+/// `\\.\`), NTFS Alternate Data Stream suffixes (`:...`), and trailing `.` /
+/// ASCII spaces from each path segment.
+pub fn normalize_match_path_for(path: &str, windows_ntfs: bool) -> String {
     let raw = path.replace('\\', "/");
-    let abs = raw.starts_with('/');
+    let stripped = if windows_ntfs {
+        strip_windows_device_prefix(&raw)
+    } else {
+        std::borrow::Cow::Borrowed(raw.as_str())
+    };
+    let unc = windows_ntfs && stripped.starts_with("//");
+    let abs = !unc && stripped.starts_with('/');
     let mut parts: Vec<&str> = Vec::new();
-    for seg in raw.split('/') {
+    for (idx, seg) in stripped.split('/').enumerate() {
+        let seg = if windows_ntfs {
+            normalize_ntfs_segment(seg, idx == 0 && !abs && !unc)
+        } else {
+            seg
+        };
         match seg {
             "" | "." => {}
             ".." => {
-                if parts.last().is_some_and(|last| *last != "..") {
+                let at_drive_root =
+                    windows_ntfs && parts.len() == 1 && is_drive_root_segment(parts[0]);
+                if at_drive_root {
+                    // Drive root is the floor on Windows (`C:/..` stays `C:`).
+                } else if parts.last().is_some_and(|last| *last != "..") {
                     parts.pop();
-                } else if !abs {
+                } else if !abs && !unc {
                     parts.push("..");
                 }
             }
             other => parts.push(other),
         }
     }
-    if abs {
+    if unc {
+        format!("//{}", parts.join("/"))
+    } else if abs {
         format!("/{}", parts.join("/"))
     } else {
         parts.join("/")
     }
 }
 
-/// Core path glob matcher with explicit case-sensitivity control.
+/// Normalize a path for matching using the current platform's semantics
+/// (Windows NTFS ADS + trailing-dot/space stripping on Windows; POSIX elsewhere).
+pub fn normalize_match_path(path: &str) -> String {
+    normalize_match_path_for(path, cfg!(windows))
+}
+
+/// Core path glob matcher with explicit Windows/NTFS vs POSIX semantics.
 /// `*` matches any run of characters including `/`; a pattern ending in `/*`
-/// also matches the folder's own path.
+/// also matches the folder's own path. When `ignore_case` is true, Windows NTFS
+/// normalization (case-insensitivity, ADS suffix stripping, and trailing `.` /
+/// ASCII space stripping per segment) is applied.
 pub fn path_matches_with_case(pattern: &str, path: &str, ignore_case: bool) -> bool {
     fn glob(p: &[u8], s: &[u8]) -> bool {
         let (mut pi, mut si, mut star, mut mark) = (0, 0, None, 0);
@@ -627,8 +727,8 @@ pub fn path_matches_with_case(pattern: &str, path: &str, ignore_case: bool) -> b
         }
         p[pi..].iter().all(|c| *c == b'*')
     }
-    let pat_norm = normalize_match_path(pattern);
-    let path_norm = normalize_match_path(path);
+    let pat_norm = normalize_match_path_for(pattern, ignore_case);
+    let path_norm = normalize_match_path_for(path, ignore_case);
     let (pat_s, path_s) = if ignore_case {
         (pat_norm.to_lowercase(), path_norm.to_lowercase())
     } else {
@@ -642,9 +742,10 @@ pub fn path_matches_with_case(pattern: &str, path: &str, ignore_case: bool) -> b
 
 /// Whether `path` (relative, `/`-separated) matches `pattern`: `*` matches
 /// any run of characters including `/`; every other character is literal;
-/// a pattern ending in `/*` also matches the folder's own path. Case is
-/// compared case-insensitively on Windows (NTFS) and exactly elsewhere.
-/// Patterns are paths, never prose.
+/// a pattern ending in `/*` also matches the folder's own path. On Windows
+/// (NTFS), matching is case-insensitive and strips Alternate Data Stream
+/// suffixes (`:...`) and trailing `.` / ASCII spaces per segment; elsewhere
+/// matching is exact POSIX. Patterns are paths, never prose.
 pub fn path_matches(pattern: &str, path: &str) -> bool {
     path_matches_with_case(pattern, path, cfg!(windows))
 }
@@ -2765,11 +2866,98 @@ mod round3_tests {
         {
             assert!(path_matches("CLAUDE.md", "claude.md"));
             assert!(path_matches("ci/gate/*.toml", "CI/GATE/POLICY.TOML"));
+            for variant in [
+                "ci/gate/policy.toml.",
+                "ci/gate/policy.toml ",
+                "ci/gate/policy.toml. ",
+                "ci/gate/policy.toml .",
+                "ci/gate./policy.toml",
+                "ci/gate /policy.toml",
+                "ci/gate/policy.toml::$DATA",
+                "ci/gate/policy.toml:ads",
+                "ci/gate/policy.toml.::$DATA",
+                "ci/gate/policy.toml :$DATA",
+                "CI/GATE./POLICY.TOML.::$DATA",
+            ] {
+                assert!(
+                    path_matches("ci/gate/*.toml", variant),
+                    "Windows NTFS alias must match: {variant}"
+                );
+            }
         }
         #[cfg(not(windows))]
         {
             assert!(!path_matches("CLAUDE.md", "claude.md"));
+            assert!(!path_matches("ci/gate/*.toml", "ci/gate/policy.toml."));
+            assert!(!path_matches("ci/gate/*.toml", "ci/gate/policy.toml:ads"));
         }
+        // Explicit cross-platform unit coverage of NTFS vs POSIX normalization.
+        assert_eq!(
+            normalize_match_path_for("ci/gate/policy.toml.", true),
+            "ci/gate/policy.toml"
+        );
+        assert_eq!(
+            normalize_match_path_for("ci/gate/policy.toml. ", true),
+            "ci/gate/policy.toml"
+        );
+        assert_eq!(
+            normalize_match_path_for("ci/gate./policy.toml", true),
+            "ci/gate/policy.toml"
+        );
+        assert_eq!(
+            normalize_match_path_for("ci/gate/policy.toml::$DATA", true),
+            "ci/gate/policy.toml"
+        );
+        assert_eq!(
+            normalize_match_path_for("ci/gate/policy.toml:ads", true),
+            "ci/gate/policy.toml"
+        );
+        assert_eq!(
+            normalize_match_path_for(r"C:\proj\CI\GATE\POLICY.TOML.::$DATA", true),
+            "C:/proj/CI/GATE/POLICY.TOML"
+        );
+        assert_eq!(
+            normalize_match_path_for(r"\\?\C:\proj\CI\GATE.\POLICY.TOML.::$DATA", true),
+            "C:/proj/CI/GATE/POLICY.TOML"
+        );
+        assert_eq!(
+            normalize_match_path_for("ci/sub/../gate/policy.toml.", true),
+            "ci/gate/policy.toml"
+        );
+        assert_eq!(
+            normalize_match_path_for("ci/sub/.. /gate/policy.toml.", true),
+            "ci/gate/policy.toml"
+        );
+        assert_eq!(
+            normalize_match_path_for(".claude/agents/x.md.", true),
+            ".claude/agents/x.md"
+        );
+        assert_eq!(normalize_match_path_for("a::$DATA", true), "a");
+        assert_eq!(normalize_match_path_for("./a:ads", true), "a");
+        // POSIX mode preserves literal trailing dots, spaces, and colons.
+        assert_eq!(
+            normalize_match_path_for("ci/gate/policy.toml.", false),
+            "ci/gate/policy.toml."
+        );
+        assert_eq!(
+            normalize_match_path_for("ci/gate/policy.toml:ads", false),
+            "ci/gate/policy.toml:ads"
+        );
+        assert!(!path_matches_with_case(
+            "ci/gate/*.toml",
+            "ci/gate/policy.toml.",
+            false
+        ));
+        assert!(!path_matches_with_case(
+            "ci/gate/*.toml",
+            "ci/gate/policy.toml::$DATA",
+            false
+        ));
+        assert!(path_matches_with_case(
+            "ci/gate/*.toml",
+            "ci/gate/policy.toml.::$DATA",
+            true
+        ));
     }
 
     #[test]
