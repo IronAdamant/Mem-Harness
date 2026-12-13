@@ -170,13 +170,129 @@ pub fn failed_stop_reason(v: &Value) -> Option<String> {
 
 // ---------- Mechanical gate status & critic short-circuit ----------
 
-/// Persist mechanical gate state (`red: true|false`) for `session`.
-pub fn set_mechanical_gate(state: &Path, session: &str, source: &str, red: bool, reason: &str) {
-    let path = gates_file(state, session);
+fn now_nanos() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos().min(i64::MAX as u128) as i64)
+}
+
+fn unquote_json_str(s: &str) -> String {
+    let t = s.trim();
+    if t.starts_with('"') && t.ends_with('"') && t.len() >= 2 {
+        if let Ok(Value::Str(inner)) = mh_json::parse(t) {
+            return inner;
+        }
+    }
+    t.to_string()
+}
+
+fn bare_tool_name(name: &str) -> &str {
+    let n = name.trim();
+    let n = n.rsplit("__").next().unwrap_or(n);
+    let n = n.rsplit(':').next().unwrap_or(n);
+    n.strip_prefix("mcp_mem-harness_")
+        .or_else(|| n.strip_prefix("mcp_mem_harness_"))
+        .unwrap_or(n)
+}
+
+fn parse_maybe_json(v: &Value) -> Value {
+    if let Some(s) = v.as_str() {
+        if let Ok(parsed) = mh_json::parse(s.trim()) {
+            if let Some(s2) = parsed.as_str() {
+                if let Ok(parsed2) = mh_json::parse(s2.trim()) {
+                    return parsed2;
+                }
+            }
+            return parsed;
+        }
+    }
+    v.clone()
+}
+
+/// Unwrap wrapper tool calls (`harness_call`, `mcp__mem-harness__harness_call`,
+/// `call_mcp_tool`, and nested `call_mcp_tool -> harness_call`) by inspecting
+/// `tool_input.tool` / `tool_input.ToolName` and inner `arguments` / `Arguments`.
+/// Returns `(effective_bare_tool_name, effective_input)`.
+pub fn unwrap_tool_call(v: &Value) -> (String, Option<Value>) {
+    let mut name = v
+        .get("tool_name")
+        .or_else(|| v.get("toolCall").and_then(|tc| tc.get("name")))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let mut input = v
+        .get("tool_input")
+        .or_else(|| v.get("toolCall").and_then(|tc| tc.get("args")))
+        .map(parse_maybe_json);
+
+    for _ in 0..3 {
+        let bare = bare_tool_name(&name).to_string();
+        let keys: &[&str] = match bare.as_str() {
+            "harness_call" => &["tool", "ToolName", "tool_name", "name"],
+            "call_mcp_tool" => &["ToolName", "tool_name", "tool", "name"],
+            _ => return (bare, input),
+        };
+        let Some(obj) = input.as_ref().filter(|i| i.as_object().is_some()) else {
+            return (bare, input);
+        };
+        let inner_name = keys
+            .iter()
+            .find_map(|k| obj.get(k).and_then(Value::as_str))
+            .map(unquote_json_str)
+            .filter(|s| !s.is_empty());
+        let Some(next_name) = inner_name else {
+            return (bare, input);
+        };
+        let next_input = ["arguments", "Arguments", "args"]
+            .iter()
+            .find_map(|k| obj.get(k))
+            .filter(|val| !val.is_null())
+            .map(parse_maybe_json);
+        name = next_name;
+        input = next_input;
+    }
+    (bare_tool_name(&name).to_string(), input)
+}
+
+#[derive(Clone, Debug)]
+struct GateRecord {
+    red: bool,
+    source: String,
+    reason: String,
+    updated_ns: i64,
+}
+
+fn read_gate_record(path: &Path) -> Option<GateRecord> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let v = mh_json::parse(text.trim()).ok()?;
+    let red = v.get("red").and_then(Value::as_bool)?;
+    let source = v
+        .get("source")
+        .and_then(Value::as_str)
+        .unwrap_or("gate")
+        .to_string();
+    let reason = v
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("mechanical gate failed")
+        .to_string();
+    let updated_ns = v.get("updated_ns").and_then(Value::as_i64).unwrap_or(0);
+    Some(GateRecord {
+        red,
+        source,
+        reason,
+        updated_ns,
+    })
+}
+
+fn write_gate_at(path: &Path, source: &str, red: bool, reason: &str, min_ts: i64) -> i64 {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let existing = std::fs::read_to_string(&path)
+    let existing = std::fs::read_to_string(path)
         .ok()
         .and_then(|s| mh_json::parse(s.trim()).ok());
     let invocations = existing
@@ -184,13 +300,34 @@ pub fn set_mechanical_gate(state: &Path, session: &str, source: &str, red: bool,
         .and_then(|v| v.get("critic_invocations"))
         .and_then(Value::as_i64)
         .unwrap_or(0);
+    let prev_ns = existing
+        .as_ref()
+        .and_then(|v| v.get("updated_ns"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let ts = now_nanos().max(min_ts).max(prev_ns.saturating_add(1));
     let obj = Value::obj(vec![
         ("red", Value::Bool(red)),
         ("source", Value::str(source)),
         ("reason", Value::str(reason.trim())),
         ("critic_invocations", Value::int(invocations)),
+        ("updated_ns", Value::int(ts)),
     ]);
-    let _ = std::fs::write(&path, obj.to_json() + "\n");
+    let _ = std::fs::write(path, obj.to_json() + "\n");
+    ts
+}
+
+/// Persist mechanical gate state (`red: true|false`) for `session`.
+pub fn set_mechanical_gate(state: &Path, session: &str, source: &str, red: bool, reason: &str) {
+    let _ = write_gate_at(&gates_file(state, session), source, red, reason, 0);
+}
+
+/// Persist mechanical gate state (`red: true|false`) in the project's shared
+/// harness directory (`<data_dir>/.mechanical-gates.json`) so MCP proxy
+/// responses and hook processes share gate state even when host `PostToolUse`
+/// does not fire on MCP calls.
+pub fn set_harness_mechanical_gate(harness: &Path, source: &str, red: bool, reason: &str) {
+    let _ = write_gate_at(&harness.join(GATES_FILE), source, red, reason, 0);
 }
 
 /// Increment the recorded `critic_invocations` counter for `session`.
@@ -246,20 +383,197 @@ fn read_red_from(path: &Path) -> Option<String> {
 }
 
 /// Returns `Some(reason)` when Trammel/Chisel mechanical gates are currently red
+/// for `session`, `harness` (shared proxy/hook gate file), or `project`.
+pub fn mechanical_gates_red_in(
+    state: &Path,
+    session: &str,
+    project: &Path,
+    harness: Option<&Path>,
+) -> Option<String> {
+    let sess = read_gate_record(&gates_file(state, session));
+    let harn = harness.and_then(|h| read_gate_record(&h.join(GATES_FILE)));
+    let picked = match (sess, harn) {
+        (Some(s), Some(h)) => {
+            if h.updated_ns > s.updated_ns {
+                Some(h)
+            } else {
+                Some(s)
+            }
+        }
+        (Some(s), None) => Some(s),
+        (None, Some(h)) => Some(h),
+        (None, None) => None,
+    };
+    if let Some(rec) = picked {
+        if rec.red {
+            return Some(format!("{}: {}", rec.source, rec.reason));
+        }
+    }
+    read_red_from(&project.join(PROJECT_GATES_FILE))
+}
+
+/// Returns `Some(reason)` when Trammel/Chisel mechanical gates are currently red
 /// for `session` or `project`.
 pub fn mechanical_gates_red(state: &Path, session: &str, project: &Path) -> Option<String> {
-    read_red_from(&gates_file(state, session))
-        .or_else(|| read_red_from(&project.join(PROJECT_GATES_FILE)))
+    mechanical_gates_red_in(state, session, project, None)
+}
+
+fn payload_field<'a>(p: &'a Value, body: &'a Value, key: &str) -> Option<&'a Value> {
+    p.get(key).or_else(|| body.get(key))
+}
+
+fn extract_vc(p: &Value) -> Option<VerificationContract> {
+    let body = p
+        .get("result")
+        .filter(|r| r.as_object().is_some())
+        .unwrap_or(p);
+    p.get("verification_contract")
+        .or_else(|| body.get("verification_contract"))
+        .and_then(VerificationContract::from_value)
+}
+
+/// Classify a `trammel_verify_step`, `chisel_record_result`, or `chisel_diff_impact`
+/// outcome into `Some((red, reason))`, or `None` when the payload carries no
+/// pass/fail signal.
+fn classify_gate_outcome(
+    bare: &str,
+    is_err: bool,
+    payload: Option<&Value>,
+    current_source: Option<&str>,
+) -> Option<(bool, String)> {
+    if let Some(p) = payload {
+        let body = p
+            .get("result")
+            .filter(|r| r.as_object().is_some())
+            .unwrap_or(p);
+        if bare == "chisel_diff_impact" {
+            let suppressions = payload_field(p, body, "suppressions")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            if suppressions > 0 {
+                return Some((true, format!("{suppressions} diff suppression(s) detected")));
+            }
+        }
+        let passed = payload_field(p, body, "passed")
+            .or_else(|| payload_field(p, body, "ok"))
+            .or_else(|| payload_field(p, body, "success"))
+            .and_then(Value::as_bool);
+        let status = payload_field(p, body, "status")
+            .and_then(Value::as_str)
+            .map(str::to_ascii_lowercase);
+        let failed_count = payload_field(p, body, "failed")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .max(
+                payload_field(p, body, "test_counts")
+                    .and_then(|tc| tc.get("failed"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+            );
+        let ledger = payload_field(p, body, "tool_ledger").and_then(Value::as_array);
+        let ledger_fail = ledger.is_some_and(|arr| {
+            arr.iter()
+                .any(|e| e.get("status").and_then(Value::as_str) == Some("FAIL"))
+        });
+        let ledger_all_pass = ledger.is_some_and(|arr| {
+            !arr.is_empty()
+                && arr
+                    .iter()
+                    .all(|e| e.get("status").and_then(Value::as_str) == Some("PASS"))
+        });
+        if is_err
+            || passed == Some(false)
+            || failed_count > 0
+            || ledger_fail
+            || matches!(status.as_deref(), Some("fail" | "failed" | "error" | "red"))
+        {
+            let why = payload_field(p, body, "error")
+                .or_else(|| payload_field(p, body, "denominator_failure"))
+                .or_else(|| payload_field(p, body, "summary"))
+                .or_else(|| payload_field(p, body, "message"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    ledger.and_then(|arr| {
+                        arr.iter().find_map(|e| {
+                            let st = e.get("status").and_then(Value::as_str)?;
+                            if st == "PASS" {
+                                None
+                            } else {
+                                e.get("evidence")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .or(Some(st))
+                            }
+                        })
+                    })
+                })
+                .unwrap_or("mechanical gate failed");
+            return Some((true, why.to_string()));
+        }
+        if passed == Some(true)
+            || matches!(status.as_deref(), Some("pass" | "passed" | "ok" | "green"))
+            || (status.as_deref() == Some("completed") && ledger_all_pass)
+        {
+            return Some((false, "passed".to_string()));
+        }
+        if bare == "chisel_diff_impact" && current_source == Some("chisel_diff_impact") {
+            return Some((false, "passed".to_string()));
+        }
+        return None;
+    }
+    if is_err {
+        return Some((true, "tool returned error".to_string()));
+    }
+    None
+}
+
+/// Observe a proxied MCP reply in `mh-proxy` for `trammel_verify_step`,
+/// `chisel_record_result`, or `chisel_diff_impact`: caches any Chisel
+/// Contract 5 `verification_contract` and updates `<harness>/.mechanical-gates.json`
+/// so red/green mechanical gate transitions persist even when a host does not
+/// trigger `PostToolUse` on MCP tools.
+pub fn observe_proxy_result(
+    harness: Option<&Path>,
+    tool: &str,
+    is_err: bool,
+    payload: Option<&Value>,
+) {
+    let bare = bare_tool_name(tool);
+    if !matches!(
+        bare,
+        "trammel_verify_step" | "chisel_record_result" | "chisel_diff_impact"
+    ) {
+        return;
+    }
+    if !is_err {
+        if let (Some(h), Some(p)) = (harness, payload) {
+            if let Some(vc) = extract_vc(p) {
+                save_verification_contract(h, &vc);
+            }
+        }
+    }
+    let current_src = harness
+        .and_then(|h| read_gate_record(&h.join(GATES_FILE)))
+        .filter(|r| r.red)
+        .map(|r| r.source);
+    if let Some((red, why)) = classify_gate_outcome(bare, is_err, payload, current_src.as_deref()) {
+        if let Some(h) = harness {
+            set_harness_mechanical_gate(h, bare, red, &why);
+        }
+    }
 }
 
 /// Observe a `PostToolUse` payload for `trammel_verify_step`, `chisel_record_result`,
-/// or `chisel_diff_impact`, updating the session's mechanical gate state and
-/// caching any Chisel Contract 5 `verification_contract` into `harness`.
+/// or `chisel_diff_impact` (including calls wrapped via `harness_call` or
+/// `call_mcp_tool`), updating the session & shared harness mechanical gate state
+/// and caching any Chisel Contract 5 `verification_contract` into `harness`.
 pub fn observe_post_tool(state: &Path, harness: Option<&Path>, v: &Value) {
-    let raw_name = v.get("tool_name").and_then(Value::as_str).unwrap_or("");
-    let bare = raw_name.rsplit("__").next().unwrap_or(raw_name);
+    let (bare, _inner_input) = unwrap_tool_call(v);
     if !matches!(
-        bare,
+        bare.as_str(),
         "trammel_verify_step" | "chisel_record_result" | "chisel_diff_impact"
     ) {
         return;
@@ -273,9 +587,14 @@ pub fn observe_post_tool(state: &Path, harness: Option<&Path>, v: &Value) {
             .and_then(Value::as_bool)
             == Some(true);
 
-    // Inspect JSON response payload if structured or JSON-in-text.
+    // Inspect JSON response payload if structuredContent, flat object, or JSON-in-text.
     let payload = resp.and_then(|r| {
-        if r.as_object().is_some() && r.get("content").is_none() {
+        if let Some(sc) = r
+            .get("structuredContent")
+            .filter(|v| v.as_object().is_some())
+        {
+            Some(sc.clone())
+        } else if r.as_object().is_some() && r.get("content").is_none() {
             Some(r.clone())
         } else if let Some(s) = r.as_str() {
             mh_json::parse(s.trim()).ok()
@@ -289,69 +608,34 @@ pub fn observe_post_tool(state: &Path, harness: Option<&Path>, v: &Value) {
         }
     });
 
-    if let Some(p) = &payload {
-        if let (Some(h), Some(vc)) = (
-            harness,
-            p.get("verification_contract")
-                .and_then(VerificationContract::from_value),
-        ) {
+    if let (Some(h), Some(p)) = (harness, payload.as_ref()) {
+        if let Some(vc) = extract_vc(p) {
             save_verification_contract(h, &vc);
         }
-        if bare == "chisel_diff_impact" {
-            let suppressions = p
-                .get("suppressions")
-                .and_then(Value::as_array)
-                .map_or(0, Vec::len);
-            if suppressions > 0 {
-                set_mechanical_gate(
-                    state,
-                    session,
-                    bare,
-                    true,
-                    &format!("{suppressions} diff suppression(s) detected"),
-                );
-                return;
-            }
-        }
-        let passed = p
-            .get("passed")
-            .or_else(|| p.get("ok"))
-            .and_then(Value::as_bool);
-        let status = p
-            .get("status")
-            .and_then(Value::as_str)
-            .map(str::to_ascii_lowercase);
-        let failed_count = p.get("failed").and_then(Value::as_i64).unwrap_or(0);
-        let ledger_fail = p
-            .get("tool_ledger")
-            .and_then(Value::as_array)
-            .is_some_and(|arr| {
-                arr.iter()
-                    .any(|e| e.get("status").and_then(Value::as_str) == Some("FAIL"))
-            });
-        if is_err
-            || passed == Some(false)
-            || failed_count > 0
-            || ledger_fail
-            || matches!(status.as_deref(), Some("fail" | "failed" | "error" | "red"))
-        {
-            let why = p
-                .get("error")
-                .or_else(|| p.get("summary"))
-                .and_then(Value::as_str)
-                .unwrap_or("mechanical gate failed");
-            set_mechanical_gate(state, session, bare, true, why);
-            return;
-        }
-        if passed == Some(true)
-            || matches!(status.as_deref(), Some("pass" | "passed" | "ok" | "green"))
-        {
-            set_mechanical_gate(state, session, bare, false, "passed");
-            return;
-        }
     }
-    if is_err {
-        set_mechanical_gate(state, session, bare, true, "tool returned error");
+
+    let current_src = read_gate_record(&gates_file(state, session))
+        .filter(|r| r.red)
+        .or_else(|| {
+            harness
+                .and_then(|h| read_gate_record(&h.join(GATES_FILE)))
+                .filter(|r| r.red)
+        })
+        .map(|r| r.source);
+
+    if let Some((red, why)) =
+        classify_gate_outcome(&bare, is_err, payload.as_ref(), current_src.as_deref())
+    {
+        let sess_path = gates_file(state, session);
+        let sess_prev = read_gate_record(&sess_path).map_or(0, |r| r.updated_ns);
+        let harn_prev = harness
+            .and_then(|h| read_gate_record(&h.join(GATES_FILE)))
+            .map_or(0, |r| r.updated_ns);
+        let min_ts = sess_prev.max(harn_prev).saturating_add(1);
+        let ts = write_gate_at(&sess_path, &bare, red, &why, min_ts);
+        if let Some(h) = harness {
+            let _ = write_gate_at(&h.join(GATES_FILE), &bare, red, &why, ts);
+        }
     }
 }
 
@@ -366,11 +650,13 @@ pub fn is_critic_role(cfg: &Config, agent_type: &str) -> bool {
 /// `PreToolUse` check for subagent dispatch / resume tools:
 /// 1. Denies resuming any `agent_id` previously marked `DISPOSED`.
 /// 2. Denies dispatching a `critic`/`reviewer` (`critic_invocations == 0`)
-///    while `Trammel`/`Chisel` mechanical gates are red.
-pub fn check_dispatch_gate(
+///    while `Trammel`/`Chisel` mechanical gates are red (skipping non-spawning
+///    `swarm` actions like `kill`, `status`, `models`, `model`, `title`).
+pub fn check_dispatch_gate_in(
     cfg: &Config,
     project: &Path,
     state: &Path,
+    harness: Option<&Path>,
     v: &Value,
 ) -> Option<String> {
     let tool = v.get("tool_name").and_then(Value::as_str).unwrap_or("");
@@ -380,15 +666,30 @@ pub fn check_dispatch_gate(
     let input = v.get("tool_input")?;
     let session = v.get("session_id").and_then(Value::as_str).unwrap_or("");
 
+    let swarm_action = if tool == "swarm" {
+        input
+            .get("action")
+            .and_then(Value::as_str)
+            .map(|s| unquote_json_str(s).to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+
+    // Never block administrative `swarm{action: "kill"}` cleanup.
+    if tool == "swarm" && swarm_action.as_deref() == Some("kill") {
+        return None;
+    }
+
     // 1. Refuse resuming a DISPOSED subagent session ID.
     for key in ["resume", "agent_id", "agentId", "subagent_id", "subagentId"] {
         if let Some(id) = input
             .get(key)
             .and_then(Value::as_str)
-            .map(str::trim)
+            .map(unquote_json_str)
             .filter(|s| !s.is_empty())
         {
-            if let Some(why) = disposed_reason(state, session, id) {
+            if let Some(why) = disposed_reason(state, session, &id) {
                 return Some(format!(
                     "Subagent `{id}` is {why} and must never be resumed; start a fresh Gen-2 clean-slate subagent with a FailureCapsule."
                 ));
@@ -397,19 +698,37 @@ pub fn check_dispatch_gate(
     }
 
     // 2. Short-circuit critic dispatch while mechanical gates are red.
+    // For `swarm`, only spawning (`action == "add"` or unset) is subject to
+    // the critic short-circuit; `kill`/`status`/`models`/`model`/`title` pass.
+    let swarm_spawns =
+        tool != "swarm" || swarm_action.is_none() || swarm_action.as_deref() == Some("add");
+    if !swarm_spawns {
+        return None;
+    }
     let role_hint = ["subagent_type", "agent_type", "agentType", "role", "name"]
         .iter()
-        .find_map(|k| input.get(k).and_then(Value::as_str).map(str::trim))
+        .find_map(|k| input.get(k).and_then(Value::as_str))
+        .map(unquote_json_str)
         .filter(|s| !s.is_empty())
-        .unwrap_or("");
-    if !role_hint.is_empty() && is_critic_role(cfg, role_hint) {
-        if let Some(red_why) = mechanical_gates_red(state, session, project) {
+        .unwrap_or_default();
+    if !role_hint.is_empty() && is_critic_role(cfg, &role_hint) {
+        if let Some(red_why) = mechanical_gates_red_in(state, session, project, harness) {
             return Some(format!(
                 "Mechanical critic short-circuit: critic dispatch blocked (critic_invocations == 0) while Trammel/Chisel mechanical gates are red ({red_why}). Fix mechanical gates before invoking a critic."
             ));
         }
     }
     None
+}
+
+/// [`check_dispatch_gate_in`] without an explicit harness directory.
+pub fn check_dispatch_gate(
+    cfg: &Config,
+    project: &Path,
+    state: &Path,
+    v: &Value,
+) -> Option<String> {
+    check_dispatch_gate_in(cfg, project, state, None, v)
 }
 
 // ---------- Declared write_set persistence & validation ----------
@@ -574,17 +893,21 @@ pub fn save_verification_contract(harness: &Path, vc: &VerificationContract) {
 
 // ---------- Two-Phase Closure sequencing (IDEA-15, PA-03) ----------
 
-/// Warn if a derived index sync tool (`wikifier_record_change` / `record_changes`)
-/// is called while the git working tree still has uncommitted product changes
-/// (Phase 1 atomic commit MUST happen before Phase 2 derived index sync).
+/// Warn if a derived index sync tool (`wikifier_record_change` / `record_changes`,
+/// called directly or wrapped in `harness_call` / `call_mcp_tool`) is called while
+/// the git working tree still has uncommitted product changes (Phase 1 atomic commit
+/// MUST happen before Phase 2 derived index sync).
 pub fn two_phase_closure_note(
-    tool_name: &str,
+    v: &Value,
     project: &Path,
     timeout: Duration,
     run: &Runner,
 ) -> Option<String> {
-    let bare = tool_name.rsplit("__").next().unwrap_or(tool_name);
-    if !matches!(bare, "wikifier_record_change" | "wikifier_record_changes") {
+    let (bare, _inner_input) = unwrap_tool_call(v);
+    if !matches!(
+        bare.as_str(),
+        "wikifier_record_change" | "wikifier_record_changes"
+    ) {
         return None;
     }
     let out = run(
@@ -683,5 +1006,39 @@ mod tests {
         assert_eq!(prot.len(), 1);
         assert!(prot[0].contains("ci/gate/policy.toml"));
         assert_eq!(scope, vec!["src/auth/jwt.rs", "ci/gate/policy.toml"]);
+    }
+
+    #[test]
+    fn swarm_non_spawn_actions_are_not_blocked_when_gates_are_red() {
+        let st = tmp_state("swarm-actions");
+        let cfg = Config::builtin();
+        set_mechanical_gate(&st, "s1", "trammel_verify_step", true, "cargo test failed");
+
+        // Spawning a critic via swarm (`action: "add"` or unset) IS blocked.
+        for spawning in [
+            r#"{"session_id":"s1","tool_name":"swarm","tool_input":{"action":"add","name":"critic"}}"#,
+            r#"{"session_id":"s1","tool_name":"swarm","tool_input":{"name":"critic"}}"#,
+        ] {
+            let v = mh_json::parse(spawning).unwrap();
+            let deny = check_dispatch_gate(&cfg, &st, &st, &v)
+                .expect("spawning critic while red must be denied");
+            assert!(deny.contains("critic_invocations == 0"), "{deny}");
+        }
+
+        // Administrative non-spawning actions are NEVER blocked while red.
+        for allowed in [
+            r#"{"session_id":"s1","tool_name":"swarm","tool_input":{"action":"kill","name":"critic"}}"#,
+            r#"{"session_id":"s1","tool_name":"swarm","tool_input":{"action":"status","name":"critic"}}"#,
+            r#"{"session_id":"s1","tool_name":"swarm","tool_input":{"action":"models","name":"critic"}}"#,
+            r#"{"session_id":"s1","tool_name":"swarm","tool_input":{"action":"model","name":"critic","model":"m"}}"#,
+            r#"{"session_id":"s1","tool_name":"swarm","tool_input":{"action":"title","name":"critic","title":"t"}}"#,
+        ] {
+            let v = mh_json::parse(allowed).unwrap();
+            assert!(
+                check_dispatch_gate(&cfg, &st, &st, &v).is_none(),
+                "non-spawn swarm action must not be blocked: {allowed}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&st);
     }
 }

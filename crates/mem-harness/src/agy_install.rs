@@ -195,6 +195,34 @@ mod tests {
         );
         assert!(!dir.join("mcp_config.json").exists());
         assert!(dir.join("rules").join("AGENTS.md").is_file());
+
+        // PreToolUse dispatch entry must cover all DISPATCH_TOOLS.
+        let pre = mh.get("PreToolUse").and_then(Value::as_array).unwrap();
+        let dispatch_matcher = pre[1].get("matcher").and_then(Value::as_str).unwrap();
+        for tool in mh_hooks::gates::DISPATCH_TOOLS {
+            assert!(
+                dispatch_matcher.split('|').any(|t| t == *tool),
+                "AGY PreToolUse dispatch matcher missing {tool}: {dispatch_matcher}"
+            );
+        }
+
+        // PostToolUse matcher must cover MCP gate & Two-Phase Closure tools + wrappers.
+        let post = mh.get("PostToolUse").and_then(Value::as_array).unwrap();
+        let post_matcher = post[0].get("matcher").and_then(Value::as_str).unwrap();
+        for tool in [
+            "trammel_verify_step",
+            "chisel_record_result",
+            "chisel_diff_impact",
+            "wikifier_record_changes?",
+            "harness_call",
+            "call_mcp_tool",
+        ] {
+            assert!(
+                post_matcher.contains(tool),
+                "AGY PostToolUse matcher missing {tool}: {post_matcher}"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

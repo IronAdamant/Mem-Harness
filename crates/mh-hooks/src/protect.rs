@@ -67,4 +67,30 @@ mod tests {
             ["- Protected files: never brief or make an edit to `tests/guard_allow.rs`, `ci/gate/*.toml`; take a change there to the owner."]
         );
     }
+
+    #[test]
+    fn protected_matches_normalized_and_windows_case_variants() {
+        let mut cfg = Config::builtin();
+        cfg.brief.protected = vec!["ci/gate/*.toml".into(), "tests/guard_allow.rs".into()];
+        let proj = std::env::temp_dir().join(format!("mh-prot-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&proj);
+
+        assert!(matched_pattern(&cfg, &proj, Path::new("ci/gate/policy.toml")).is_some());
+        assert!(matched_pattern(&cfg, &proj, Path::new("ci/sub/../gate/policy.toml")).is_some());
+        assert!(matched_pattern(&cfg, &proj, &proj.join("ci/gate/policy.toml")).is_some());
+
+        #[cfg(windows)]
+        {
+            assert!(matched_pattern(&cfg, &proj, Path::new("CI/GATE/POLICY.TOML")).is_some());
+            assert!(matched_pattern(
+                &cfg,
+                &proj,
+                &proj.join("CI").join("GATE").join("POLICY.TOML")
+            )
+            .is_some());
+            let upper_abs = proj.to_string_lossy().to_uppercase() + "\\CI\\GATE\\POLICY.TOML";
+            assert!(matched_pattern(&cfg, &proj, Path::new(&upper_abs)).is_some());
+        }
+        let _ = std::fs::remove_dir_all(&proj);
+    }
 }

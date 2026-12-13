@@ -21,8 +21,10 @@ pub const HUB: &str = "hub";
 /// The edit tools the gate checks (Claude Code's names).
 pub const GATE_TOOLS: [&str; 4] = ["Write", "Edit", "MultiEdit", "NotebookEdit"];
 
-/// The `install` matcher for the gate's PreToolUse entry.
-pub const GATE_MATCHER: &str = "Write|Edit|MultiEdit|NotebookEdit";
+/// The `install` matcher for Claude Code's `PreToolUse` entry: edit tools plus
+/// subagent dispatch/resume tools (`Agent|Task|SendMessage`) so the `DISPOSED`
+/// ban and pre-spawn mechanical critic short-circuit fire in default installs.
+pub const GATE_MATCHER: &str = "Write|Edit|MultiEdit|NotebookEdit|Agent|Task|SendMessage";
 
 /// The first CoordinationHub with `gate`, `plan` and the seal tools.
 pub const SINCE: &str = "1.5.0";
@@ -148,11 +150,25 @@ fn allow_warning(state: &Path, session: &str, why: &str) -> String {
 /// session to a folder the file is in), and the path is sent resolved
 /// against the hook input's `cwd`.
 pub fn gate(cfg: &Config, project: &Path, stdin: &str, state: &Path, run: &Runner) -> String {
+    gate_with_harness(cfg, project, stdin, state, None, run)
+}
+
+/// [`gate`] with an optional shared harness directory (`deps.harness`) so
+/// mechanical gate updates written by `mh-proxy` also short-circuit critic
+/// dispatch before spawn.
+pub fn gate_with_harness(
+    cfg: &Config,
+    project: &Path,
+    stdin: &str,
+    state: &Path,
+    harness: Option<&Path>,
+    run: &Runner,
+) -> String {
     let Ok(v) = mh_json::parse(stdin.trim()) else {
         return "{}".to_string();
     };
     // 1. Subagent dispatch/resume gates (DISPOSED session ban & mechanical critic short-circuit).
-    if let Some(reason) = crate::gates::check_dispatch_gate(cfg, project, state, &v) {
+    if let Some(reason) = crate::gates::check_dispatch_gate_in(cfg, project, state, harness, &v) {
         return deny(&reason);
     }
     let tool = v.get("tool_name").and_then(Value::as_str).unwrap_or("");

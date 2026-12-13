@@ -21,11 +21,13 @@ pub const AGY_GATE_MATCHER: &str =
     "write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content";
 
 /// PreToolUse matcher for AGY subagent dispatch/resume tools (DISPOSED & critic short-circuit).
-pub const AGY_DISPATCH_MATCHER: &str = "invoke_subagent|swarm|Agent|Task";
+pub const AGY_DISPATCH_MATCHER: &str =
+    "invoke_subagent|dispatch_subagent|swarm|Agent|Task|SendMessage";
 
-/// PostToolUse matcher for AGY file-editing tools plus `run_command` (for Chisel capture).
-pub const AGY_POST_TOOL_MATCHER: &str =
-    "write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|run_command";
+/// PostToolUse matcher for AGY file-editing tools, `run_command` (for Chisel
+/// capture), and MCP mechanical-gate / Two-Phase Closure tools (direct or
+/// wrapped via `harness_call` / `call_mcp_tool`).
+pub const AGY_POST_TOOL_MATCHER: &str = "write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|run_command|.*(trammel_verify_step|chisel_record_result|chisel_diff_impact|wikifier_record_changes?|harness_call|call_mcp_tool)";
 
 /// Returns true when `stdin` looks like an AGY camelCase hook JSON payload.
 pub fn is_agy_payload(stdin: &str) -> bool {
@@ -423,18 +425,46 @@ pub fn run_agy_hook_with(
             let mut fields = base_claude_stdin(&v, project);
             fields.push(("tool_name", Value::str(mapped)));
             if !path.is_empty() {
-                fields.push((
-                    "tool_input",
-                    Value::obj(vec![("file_path", Value::str(path))]),
-                ));
+                let mut input = tc
+                    .and_then(|t| t.get("args"))
+                    .filter(|a| a.as_object().is_some())
+                    .cloned()
+                    .unwrap_or_else(|| Value::obj(vec![]));
+                input.set("file_path", Value::str(path));
+                fields.push(("tool_input", input));
+            } else if let Some(args) = tc.and_then(|t| t.get("args")).filter(|a| !a.is_null()) {
+                fields.push(("tool_input", args.clone()));
             }
+            let before_resp = fields.len();
             copy_opt_field(
                 &v,
                 &["toolResponse", "toolResult", "tool_response", "result"],
                 "tool_response",
                 &mut fields,
             );
+            if fields.len() == before_resp {
+                if let Some(tc_val) = tc {
+                    copy_opt_field(
+                        tc_val,
+                        &[
+                            "toolResponse",
+                            "toolResult",
+                            "tool_response",
+                            "response",
+                            "result",
+                        ],
+                        "tool_response",
+                        &mut fields,
+                    );
+                }
+            }
+            let before_err = fields.len();
             copy_opt_field(&v, &["isError", "is_error"], "is_error", &mut fields);
+            if fields.len() == before_err {
+                if let Some(tc_val) = tc {
+                    copy_opt_field(tc_val, &["isError", "is_error"], "is_error", &mut fields);
+                }
+            }
             let translated = Value::obj(fields).to_json();
             let out = hook::run_hook_with(cfg, project, "post-tool", &translated, deps)?;
             if let Some(ctx) = extract_additional_context(&out) {
@@ -734,5 +764,29 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_matchers_cover_every_dispatch_and_mcp_gate_tool() {
+        let dispatch: Vec<&str> = AGY_DISPATCH_MATCHER.split('|').collect();
+        for tool in crate::gates::DISPATCH_TOOLS {
+            assert!(
+                dispatch.contains(tool),
+                "AGY_DISPATCH_MATCHER missing {tool}: {AGY_DISPATCH_MATCHER}"
+            );
+        }
+        for tool in [
+            "trammel_verify_step",
+            "chisel_record_result",
+            "chisel_diff_impact",
+            "wikifier_record_changes?",
+            "harness_call",
+            "call_mcp_tool",
+        ] {
+            assert!(
+                AGY_POST_TOOL_MATCHER.contains(tool),
+                "AGY_POST_TOOL_MATCHER missing {tool}: {AGY_POST_TOOL_MATCHER}"
+            );
+        }
     }
 }

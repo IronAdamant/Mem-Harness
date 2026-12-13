@@ -543,14 +543,17 @@ fn cmd_doctor(rest: &[String]) -> ExitCode {
             }
         }
     }
-    // Shadow-copy ban (#9): flag stale workspace-local hook/rule copies.
+    // Shadow-copy ban (#9): flag stale workspace-local hook/rule copies and fail closed.
     let shadows = doctor_checks::find_shadow_copies(&root);
+    if !shadows.is_empty() {
+        ok = false;
+    }
     if !json {
         if shadows.is_empty() {
             println!("ok   shadows   no workspace-local hook/rule shadow copies found");
         } else {
             for s in &shadows {
-                println!("warn shadow    {}: {}", s.path, s.reason);
+                println!("FAIL shadow    {}: {}", s.path, s.reason);
             }
         }
     }
@@ -1068,6 +1071,35 @@ and every hook would then fail. Install it for good and run install again:
   npm install -g @iron_adamant/mem-harness
   mem-harness install";
 
+fn claude_hooks_json(exe: &str) -> Value {
+    Value::obj(vec![(
+        "hooks",
+        Value::obj(
+            HOOKS
+                .iter()
+                .map(|(key, matcher, event)| {
+                    let mut entry = Vec::new();
+                    if let Some(m) = matcher {
+                        entry.push(("matcher", Value::str(*m)));
+                    }
+                    entry.push((
+                        "hooks",
+                        Value::Array(vec![Value::obj(vec![
+                            ("type", Value::str("command")),
+                            ("command", Value::str(exe)),
+                            (
+                                "args",
+                                Value::Array(vec![Value::str("hook"), Value::str(*event)]),
+                            ),
+                        ])]),
+                    ));
+                    (*key, Value::Array(vec![Value::obj(entry)]))
+                })
+                .collect(),
+        ),
+    )])
+}
+
 fn cmd_install(rest: &[String]) -> Result<(), String> {
     let mut host = "claude".to_string();
     let mut out_dir: Option<PathBuf> = None;
@@ -1136,32 +1168,7 @@ fn cmd_install(rest: &[String]) -> Result<(), String> {
     if out_dir.is_some() {
         return Err("install: --out is only used with --host agy".into());
     }
-    let hooks = Value::obj(vec![(
-        "hooks",
-        Value::obj(
-            HOOKS
-                .iter()
-                .map(|(key, matcher, event)| {
-                    let mut entry = Vec::new();
-                    if let Some(m) = matcher {
-                        entry.push(("matcher", Value::str(*m)));
-                    }
-                    entry.push((
-                        "hooks",
-                        Value::Array(vec![Value::obj(vec![
-                            ("type", Value::str("command")),
-                            ("command", Value::str(exe.clone())),
-                            (
-                                "args",
-                                Value::Array(vec![Value::str("hook"), Value::str(*event)]),
-                            ),
-                        ])]),
-                    ));
-                    (*key, Value::Array(vec![Value::obj(entry)]))
-                })
-                .collect(),
-        ),
-    )]);
+    let hooks = claude_hooks_json(&exe);
     if cfg!(windows) {
         let q = ps_quote(&exe);
         println!(
@@ -1410,12 +1417,36 @@ mod tests {
             assert!(events.contains(&e), "{e} is not wired by install");
         }
         assert!(HOOKS.iter().any(|(k, _, _)| *k == "PostToolUse"));
-        // The write gate fires only for the edit tools.
+        // PreToolUse must fire for both edit tools and subagent dispatch/resume tools
+        // so brief.protected, CoordinationHub gate, DISPOSED ban, and critic short-circuit run.
         assert!(HOOKS.contains(&(
             "PreToolUse",
-            Some("Write|Edit|MultiEdit|NotebookEdit"),
+            Some("Write|Edit|MultiEdit|NotebookEdit|Agent|Task|SendMessage"),
             "pre-tool"
         )));
+        let cfg_json = claude_hooks_json("mem-harness");
+        let pre_matcher = cfg_json
+            .get("hooks")
+            .and_then(|h| h.get("PreToolUse"))
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(|e| e.get("matcher"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        for tool in [
+            "Write",
+            "Edit",
+            "MultiEdit",
+            "NotebookEdit",
+            "Agent",
+            "Task",
+            "SendMessage",
+        ] {
+            assert!(
+                pre_matcher.split('|').any(|t| t == tool),
+                "Claude PreToolUse matcher missing {tool}: {pre_matcher}"
+            );
+        }
     }
 
     #[test]

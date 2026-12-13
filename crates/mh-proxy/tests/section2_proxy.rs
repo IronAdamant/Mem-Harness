@@ -360,3 +360,169 @@ fn curated_shortlist_shrinks_tools_list_and_routes_unlisted_via_harness_call() {
         "{out}"
     );
 }
+
+#[test]
+fn proxy_updates_mechanical_gates_for_trammel_and_chisel_calls() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!("mh-s2-gates-{}-{nanos}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let data_dir = dir.join("_harness");
+    let state_dir = dir.join("_state");
+
+    let mut v = mh_json::parse(mh_core::config::DEFAULT_JSON).unwrap();
+    v.set("listed_tools", Value::str("curated"));
+    let mut cfg = Config::from_json(&v.to_json(), "proxy-gate-test").unwrap();
+    cfg.backends
+        .retain(|b| b.name == "trammel" || b.name == "chisel");
+    for b in &mut cfg.backends {
+        b.ready = None;
+    }
+
+    let trammel_reply: ReplyFn = Arc::new(|_, args| {
+        let mode = args.get("mode").and_then(Value::as_str).unwrap_or("fail");
+        let body = if mode == "pass" {
+            r#"{"status":"completed","success":true,"summary":"PASS 1 test","tool_ledger":[{"tool":"cargo test","status":"PASS","evidence":"1 executed"}]}"#
+        } else {
+            r#"{"status":"failed","success":false,"summary":"FAIL cargo test","tool_ledger":[{"tool":"cargo test","status":"NOT_INSTALLED","evidence":"missing"}]}"#
+        };
+        Value::obj(vec![(
+            "content",
+            Value::Array(vec![Value::obj(vec![
+                ("type", Value::str("text")),
+                ("text", Value::str(body)),
+            ])]),
+        )])
+    });
+
+    let chisel_reply: ReplyFn = Arc::new(|tool, args| {
+        let body = if tool == "record_result" {
+            let passed = args.get("passed").and_then(Value::as_bool).unwrap_or(false);
+            format!(r#"{{"result":{{"test_id":"t1","passed":{passed},"recorded":true}}}}"#)
+        } else {
+            r##"{"result":{"risk_tier":"R2","suppressions":["#[ignore]"]}}"##.to_string()
+        };
+        Value::obj(vec![(
+            "content",
+            Value::Array(vec![Value::obj(vec![
+                ("type", Value::str("text")),
+                ("text", Value::str(body)),
+            ])]),
+        )])
+    });
+
+    let backends: Vec<Arc<dyn Backend>> = vec![
+        Arc::new(StubBackend {
+            name: "trammel".into(),
+            version: "4.7.0".into(),
+            tools: vec![tool_def("verify_step", false)],
+            fail_start: None,
+            reply_fn: Some(trammel_reply),
+        }),
+        Arc::new(StubBackend {
+            name: "chisel".into(),
+            version: "0.28.0".into(),
+            tools: vec![
+                tool_def("record_result", false),
+                tool_def("diff_impact", true),
+            ],
+            fail_start: None,
+            reply_fn: Some(chisel_reply),
+        }),
+    ];
+
+    let critic_req = mh_json::parse(
+        r#"{"session_id":"s-proxy","tool_name":"Agent","tool_input":{"subagent_type":"critic"}}"#,
+    )
+    .unwrap();
+
+    // 1. Proxied failing trammel_verify_step via harness_call sets .mechanical-gates.json red.
+    let mut opts = Options::default();
+    opts.retry_timer = false;
+    opts.project = Some(dir.clone());
+    opts.data_dir = Some(data_dir.clone());
+    let reqs_fail = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"harness_call","arguments":{"tool":"trammel_verify_step","arguments":{"mode":"fail"}}}}"#,
+    ];
+    let _ = run_session(cfg.clone(), backends.clone(), &reqs_fail, opts.clone());
+    let deny = mh_hooks::gates::check_dispatch_gate_in(
+        &cfg,
+        &dir,
+        &state_dir,
+        Some(&data_dir),
+        &critic_req,
+    )
+    .expect("proxied failing trammel_verify_step must block critic");
+    assert!(deny.contains("critic_invocations == 0"), "{deny}");
+
+    // 2. Proxied passing trammel_verify_step via harness_call clears .mechanical-gates.json.
+    let reqs_pass = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"harness_call","arguments":{"tool":"trammel_verify_step","arguments":{"mode":"pass"}}}}"#,
+    ];
+    let _ = run_session(cfg.clone(), backends.clone(), &reqs_pass, opts.clone());
+    assert!(
+        mh_hooks::gates::check_dispatch_gate_in(
+            &cfg,
+            &dir,
+            &state_dir,
+            Some(&data_dir),
+            &critic_req,
+        )
+        .is_none(),
+        "proxied passing trammel_verify_step must clear gate"
+    );
+
+    // 3. Proxied chisel_record_result fail -> red, then pass -> green, then diff_impact suppression -> red.
+    let reqs_chisel = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"harness_call","arguments":{"tool":"chisel_record_result","arguments":{"passed":false}}}}"#,
+    ];
+    let _ = run_session(cfg.clone(), backends.clone(), &reqs_chisel, opts.clone());
+    assert!(mh_hooks::gates::check_dispatch_gate_in(
+        &cfg,
+        &dir,
+        &state_dir,
+        Some(&data_dir),
+        &critic_req,
+    )
+    .is_some());
+
+    let reqs_chisel_ok = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"harness_call","arguments":{"tool":"chisel_record_result","arguments":{"passed":true}}}}"#,
+    ];
+    let _ = run_session(cfg.clone(), backends.clone(), &reqs_chisel_ok, opts.clone());
+    assert!(mh_hooks::gates::check_dispatch_gate_in(
+        &cfg,
+        &dir,
+        &state_dir,
+        Some(&data_dir),
+        &critic_req,
+    )
+    .is_none());
+
+    let reqs_supp = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"chisel_diff_impact","arguments":{}}}"#,
+    ];
+    let _ = run_session(cfg.clone(), backends, &reqs_supp, opts);
+    assert!(mh_hooks::gates::check_dispatch_gate_in(
+        &cfg,
+        &dir,
+        &state_dir,
+        Some(&data_dir),
+        &critic_req,
+    )
+    .is_some());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

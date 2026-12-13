@@ -428,3 +428,274 @@ fn zero_token_root_activation_and_two_phase_closure_warning() {
 
     let _ = std::fs::remove_dir_all(&repo);
 }
+
+#[test]
+fn real_trammel_verify_step_clears_red_gate_and_non_fail_ledger_sets_red() {
+    let dir = tmp_dir("real-trammel");
+    let mut cfg = Config::builtin();
+    cfg.brief_sections.clear();
+    cfg.brief.save_handbacks = false;
+    cfg.brief.quiet_minutes = 0;
+
+    let ready = |_: &Config, _: &Path| Vec::<Readiness>::new();
+    let deps = Deps {
+        run: &no_cmd,
+        ready: &ready,
+        harness: Some(dir.join("_harness")),
+        state: dir.join("_state"),
+        feed: &no_feed,
+        now: 1_000_000,
+    };
+
+    let critic_dispatch =
+        r#"{"session_id":"s-tr","tool_name":"Agent","tool_input":{"subagent_type":"critic"}}"#;
+
+    // 1. Real trammel-mcp.exe failing verify_step JSON (content + structuredContent).
+    let trammel_fail = r#"{"session_id":"s-tr","tool_name":"mcp__mem-harness__trammel_verify_step","tool_response":{"content":[{"type":"text","text":"{\"status\":\"failed\",\"success\":false,\"summary\":\"FAIL python -m unittest\",\"test_counts\":{\"executed\":0,\"failed\":0,\"passed\":0,\"skipped\":0},\"tool_ledger\":[{\"evidence\":\"0 executed (0 passed, 0 failed, 0 skipped; unittest)\",\"status\":\"FAIL\",\"tool\":\"python -m unittest\"}]}"}],"isError":false,"structuredContent":{"copy":{"files_written":1},"elapsed_s":0.3,"evidence":"trammel:.trammel/store#plan-1/step-1","left_behind":{"created":0,"deleted":0,"modified":0},"output":"","preflight":{"issues":[],"ok":true},"receipt":{"at":1797199679.3,"id":1,"plan_id":1,"tree":"commit 71fe656 (clean)"},"score":0,"source":"working_tree","static_analysis":{"confidence":1,"edited_files":[],"warnings":[]},"status":"failed","success":false,"summary":"FAIL python -m unittest","test_counts":{"executed":0,"failed":0,"passed":0,"runner":"unittest","skipped":0},"timeout_s":300,"tool_ledger":[{"evidence":"0 executed (0 passed, 0 failed, 0 skipped; unittest)","status":"FAIL","tool":"python -m unittest"}],"trace":"NO TESTS RAN\n","truncated":false}}}"#;
+    let _ = run_hook_with(&cfg, &dir, "post-tool", trammel_fail, &deps).unwrap();
+    let denied = run_hook_with(&cfg, &dir, "pre-tool", critic_dispatch, &deps).unwrap();
+    assert!(
+        denied.contains(r#""permissionDecision":"deny""#),
+        "real failing trammel output must set gate red: {denied}"
+    );
+
+    // 2. Real trammel-mcp.exe passing verify_step JSON MUST clear the red gate.
+    let trammel_pass = r#"{"session_id":"s-tr","tool_name":"mcp__mem-harness__trammel_verify_step","tool_response":{"content":[{"type":"text","text":"{\"status\":\"completed\",\"success\":true,\"summary\":\"PASS python -m unittest\",\"test_counts\":{\"executed\":1,\"failed\":0,\"passed\":1,\"skipped\":0},\"tool_ledger\":[{\"evidence\":\"1 executed (1 passed, 0 failed, 0 skipped; unittest)\",\"status\":\"PASS\",\"tool\":\"python -m unittest\"}]}"}],"isError":false,"structuredContent":{"copy":{"files_written":1},"elapsed_s":0.3,"evidence":"trammel:.trammel/store#plan-1/step-2","left_behind":{"created":0,"deleted":0,"modified":0},"output":"","preflight":{"issues":[],"ok":true},"receipt":{"at":1797199688.9,"id":2,"plan_id":1,"tree":"commit 2376b96 (clean)"},"score":1,"source":"working_tree","static_analysis":{"confidence":1,"edited_files":[],"warnings":[]},"status":"completed","success":true,"summary":"PASS python -m unittest","test_counts":{"executed":1,"failed":0,"passed":1,"runner":"unittest","skipped":0},"timeout_s":300,"tool_ledger":[{"evidence":"1 executed (1 passed, 0 failed, 0 skipped; unittest)","status":"PASS","tool":"python -m unittest"}],"trace":"Ran 1 test\nOK\n","truncated":false}}}"#;
+    let _ = run_hook_with(&cfg, &dir, "post-tool", trammel_pass, &deps).unwrap();
+    assert_eq!(
+        run_hook_with(&cfg, &dir, "pre-tool", critic_dispatch, &deps).unwrap(),
+        "{}",
+        "real passing trammel verify_step must clear the red gate"
+    );
+
+    // 3. success: false MUST set the gate red even when tool_ledger uses NOT_INSTALLED / UNSUPPORTED_ENV / NOT_RUN.
+    for non_fail_status in ["NOT_INSTALLED", "UNSUPPORTED_ENV", "NOT_RUN"] {
+        let payload = format!(
+            r#"{{"session_id":"s-tr","tool_name":"mcp__mem-harness__trammel_verify_step","tool_response":{{"success":false,"status":"completed","summary":"oracle unavailable","tool_ledger":[{{"tool":"pytest","status":"{non_fail_status}","evidence":"missing"}}]}}}}"#
+        );
+        let _ = run_hook_with(&cfg, &dir, "post-tool", &payload, &deps).unwrap();
+        let d = run_hook_with(&cfg, &dir, "pre-tool", critic_dispatch, &deps).unwrap();
+        assert!(
+            d.contains(r#""permissionDecision":"deny""#),
+            "success:false with {non_fail_status} ledger must set gate red: {d}"
+        );
+        // Clear again with real passing Trammel JSON.
+        let _ = run_hook_with(&cfg, &dir, "post-tool", trammel_pass, &deps).unwrap();
+        assert_eq!(
+            run_hook_with(&cfg, &dir, "pre-tool", critic_dispatch, &deps).unwrap(),
+            "{}"
+        );
+    }
+
+    // 4. Real chisel-mcp.exe record_result JSON wraps passed inside result.{passed}.
+    let chisel_fail = r#"{"session_id":"s-tr","tool_name":"mcp__mem-harness__chisel_record_result","tool_response":{"content":[{"type":"text","text":"{\"result\":{\"test_id\":\"t1\",\"passed\":false,\"recorded\":true},\"next_steps\":[]}"}]}}"#;
+    let _ = run_hook_with(&cfg, &dir, "post-tool", chisel_fail, &deps).unwrap();
+    let d2 = run_hook_with(&cfg, &dir, "pre-tool", critic_dispatch, &deps).unwrap();
+    assert!(d2.contains(r#""permissionDecision":"deny""#), "{d2}");
+
+    let chisel_pass = r#"{"session_id":"s-tr","tool_name":"mcp__mem-harness__chisel_record_result","tool_response":{"content":[{"type":"text","text":"{\"result\":{\"test_id\":\"t1\",\"passed\":true,\"recorded\":true},\"next_steps\":[]}"}]}}"#;
+    let _ = run_hook_with(&cfg, &dir, "post-tool", chisel_pass, &deps).unwrap();
+    assert_eq!(
+        run_hook_with(&cfg, &dir, "pre-tool", critic_dispatch, &deps).unwrap(),
+        "{}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn harness_call_and_call_mcp_tool_enforce_gates_and_two_phase_closure() {
+    let repo = init_git_repo("wrap-unwrap");
+    let mut cfg = Config::builtin();
+    cfg.brief_sections.clear();
+    cfg.brief.command_timeout_s = 5;
+    cfg.brief.save_handbacks = false;
+    cfg.brief.quiet_minutes = 0;
+
+    let ready = |_: &Config, _: &Path| Vec::<Readiness>::new();
+    let deps = Deps {
+        run: &mh_hooks::run_command,
+        ready: &ready,
+        harness: Some(repo.join("_harness")),
+        state: repo.join("_state"),
+        feed: &no_feed,
+        now: 1_000_000,
+    };
+
+    let critic_dispatch =
+        r#"{"session_id":"s-hc","tool_name":"Agent","tool_input":{"subagent_type":"critic"}}"#;
+
+    // 1. Claude mcp__mem-harness__harness_call -> trammel_verify_step fail sets red.
+    let hc_fail = r#"{"session_id":"s-hc","tool_name":"mcp__mem-harness__harness_call","tool_input":{"tool":"trammel_verify_step","arguments":{"ref":"HEAD"}},"tool_response":{"success":false,"status":"failed","summary":"cargo test failed"}}"#;
+    let _ = run_hook_with(&cfg, &repo, "post-tool", hc_fail, &deps).unwrap();
+    let deny = run_hook_with(&cfg, &repo, "pre-tool", critic_dispatch, &deps).unwrap();
+    assert!(
+        deny.contains(r#""permissionDecision":"deny""#),
+        "harness_call failing trammel_verify_step must block critic: {deny}"
+    );
+
+    // 2. Claude mcp__mem-harness__harness_call -> trammel_verify_step pass clears red.
+    let hc_pass = r#"{"session_id":"s-hc","tool_name":"mcp__mem-harness__harness_call","tool_input":{"tool":"trammel_verify_step","arguments":{"ref":"HEAD"}},"tool_response":{"success":true,"status":"completed","tool_ledger":[{"status":"PASS"}]}}"#;
+    let _ = run_hook_with(&cfg, &repo, "post-tool", hc_pass, &deps).unwrap();
+    assert_eq!(
+        run_hook_with(&cfg, &repo, "pre-tool", critic_dispatch, &deps).unwrap(),
+        "{}"
+    );
+
+    // 3. Nested call_mcp_tool -> harness_call -> chisel_diff_impact with suppressions sets red.
+    let nested_supp = r##"{"session_id":"s-hc","tool_name":"call_mcp_tool","tool_input":{"ServerName":"mem-harness","ToolName":"harness_call","Arguments":{"tool":"chisel_diff_impact","arguments":{}}},"tool_response":{"result":{"suppressions":["#[ignore]"]}}}"##;
+    let _ = run_hook_with(&cfg, &repo, "post-tool", nested_supp, &deps).unwrap();
+    let deny2 = run_hook_with(&cfg, &repo, "pre-tool", critic_dispatch, &deps).unwrap();
+    assert!(deny2.contains(r#""permissionDecision":"deny""#), "{deny2}");
+
+    // 4. Two-Phase Closure warning fires through both harness_call and nested call_mcp_tool.
+    std::fs::write(
+        repo.join("src/parser/lib.rs"),
+        "pub fn parse() { /* dirty */ }\n",
+    )
+    .unwrap();
+    let hc_wiki = r#"{"session_id":"s-hc","tool_name":"mcp__mem-harness__harness_call","tool_input":{"tool":"wikifier_record_change","arguments":{"path":"src/parser/lib.rs"}}}"#;
+    let warn1 = ctx(&run_hook_with(&cfg, &repo, "post-tool", hc_wiki, &deps).unwrap());
+    assert!(
+        warn1.contains("Two-Phase Closure") && warn1.contains("Phase 1"),
+        "harness_call wikifier_record_change must warn: {warn1}"
+    );
+
+    let nested_wiki = r#"{"session_id":"s-hc","tool_name":"call_mcp_tool","tool_input":{"ToolName":"harness_call","Arguments":{"tool":"wikifier_record_changes","arguments":{}}}}"#;
+    let warn2 = ctx(&run_hook_with(&cfg, &repo, "post-tool", nested_wiki, &deps).unwrap());
+    assert!(
+        warn2.contains("Two-Phase Closure"),
+        "call_mcp_tool -> harness_call wikifier_record_changes must warn: {warn2}"
+    );
+
+    // 5. AGY PostToolUse forwards toolCall.args for harness_call so gates & Two-Phase Closure work under AGY too.
+    let agy_post_fail = r#"{"conversationId":"agy-hc","hookEventName":"PostToolUse","toolCall":{"id":"t1","name":"harness_call","args":{"tool":"trammel_verify_step","arguments":{}}},"toolResponse":{"success":false,"status":"failed","summary":"tests failed"}}"#;
+    let _ =
+        mh_hooks::agy::run_agy_hook_with(&cfg, &repo, "post-tool", agy_post_fail, &deps).unwrap();
+    let agy_critic = r#"{"conversationId":"agy-hc","hookEventName":"PreToolUse","toolCall":{"id":"t2","name":"invoke_subagent","args":{"subagent_type":"critic"}}}"#;
+    let agy_deny =
+        mh_hooks::agy::run_agy_hook_with(&cfg, &repo, "pre-tool", agy_critic, &deps).unwrap();
+    assert!(agy_deny.contains(r#""decision":"deny""#), "{agy_deny}");
+
+    let agy_wiki = r#"{"conversationId":"agy-hc","hookEventName":"PostToolUse","toolCall":{"id":"t3","name":"harness_call","args":{"tool":"wikifier_record_change","arguments":{}}}}"#;
+    let _ = mh_hooks::agy::run_agy_hook_with(&cfg, &repo, "post-tool", agy_wiki, &deps).unwrap();
+    let agy_pre_inv =
+        r#"{"conversationId":"agy-hc","hookEventName":"PreInvocation","invocationNum":1}"#;
+    let agy_drained =
+        mh_hooks::agy::run_agy_hook_with(&cfg, &repo, "pre-invocation", agy_pre_inv, &deps)
+            .unwrap();
+    assert!(
+        agy_drained.contains("Two-Phase Closure"),
+        "AGY PreInvocation must surface Two-Phase Closure warning from harness_call: {agy_drained}"
+    );
+
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn windows_case_insensitivity_does_not_bypass_protected_or_write_set() {
+    let dir = tmp_dir("win-case");
+    std::fs::create_dir_all(dir.join("ci").join("gate")).unwrap();
+    std::fs::write(dir.join("ci/gate/policy.toml"), "strict = true\n").unwrap();
+
+    let mut cfg = Config::builtin();
+    cfg.brief.protected = vec!["ci/gate/*.toml".into(), "tests/guard_allow.rs".into()];
+    cfg.backends.retain(|b| b.name != "hub");
+
+    let ready = |_: &Config, _: &Path| Vec::<Readiness>::new();
+    let deps = Deps {
+        run: &no_cmd,
+        ready: &ready,
+        harness: Some(dir.join("_harness")),
+        state: dir.join("_state"),
+        feed: &no_feed,
+        now: 1_000_000,
+    };
+
+    // Baseline normalized path denied across all platforms.
+    let base_in = Value::obj(vec![
+        ("session_id", Value::str("s-case")),
+        ("cwd", Value::str(dir.to_string_lossy())),
+        ("tool_name", Value::str("Write")),
+        (
+            "tool_input",
+            Value::obj(vec![(
+                "file_path",
+                Value::str("ci/sub/../gate/policy.toml"),
+            )]),
+        ),
+    ])
+    .to_json();
+    assert!(run_hook_with(&cfg, &dir, "pre-tool", &base_in, &deps)
+        .unwrap()
+        .contains(r#""permissionDecision":"deny""#));
+
+    #[cfg(windows)]
+    {
+        let abs_upper_tail = dir.join("CI").join("GATE").join("POLICY.TOML");
+        let abs_all_upper = format!(
+            "{}\\CI\\GATE\\POLICY.TOML",
+            dir.to_string_lossy().to_uppercase()
+        );
+        let variants = vec![
+            "CI/GATE/POLICY.TOML".to_string(),
+            r".\CI\GATE\POLICY.TOML".to_string(),
+            "CI/SUB/../GATE/POLICY.TOML".to_string(),
+            abs_upper_tail.to_string_lossy().into_owned(),
+            abs_all_upper,
+        ];
+        for path in &variants {
+            let claude_in = Value::obj(vec![
+                ("session_id", Value::str("s-case")),
+                ("cwd", Value::str(dir.to_string_lossy())),
+                ("tool_name", Value::str("Write")),
+                (
+                    "tool_input",
+                    Value::obj(vec![("file_path", Value::str(path))]),
+                ),
+            ])
+            .to_json();
+            let claude_out = run_hook_with(&cfg, &dir, "pre-tool", &claude_in, &deps).unwrap();
+            assert!(
+                claude_out.contains(r#""permissionDecision":"deny""#),
+                "Claude must deny Windows case variant {path}: {claude_out}"
+            );
+
+            let agy_in = Value::obj(vec![
+                ("conversationId", Value::str("agy-case")),
+                ("cwd", Value::str(dir.to_string_lossy())),
+                ("hookEventName", Value::str("PreToolUse")),
+                (
+                    "toolCall",
+                    Value::obj(vec![
+                        ("id", Value::str("tc-c")),
+                        ("name", Value::str("write_file")),
+                        ("args", Value::obj(vec![("Path", Value::str(path))])),
+                    ]),
+                ),
+            ])
+            .to_json();
+            let agy_out =
+                mh_hooks::agy::run_agy_hook_with(&cfg, &dir, "pre-tool", &agy_in, &deps).unwrap();
+            assert!(
+                agy_out.contains(r#""decision":"deny""#),
+                "AGY must deny Windows case variant {path}: {agy_out}"
+            );
+        }
+
+        // SubagentStop check_mutated_scope also catches uppercase protected & matches uppercase write_set.
+        let ws = vec!["src/parser/*".to_string()];
+        let (prot, scope) = mh_hooks::gates::check_mutated_scope(
+            &cfg,
+            Some(&ws),
+            &[
+                "SRC/PARSER/LIB.RS".to_string(),
+                "CI/GATE/POLICY.TOML".to_string(),
+            ],
+        );
+        assert_eq!(prot.len(), 1, "{prot:?}");
+        assert_eq!(scope, vec!["CI/GATE/POLICY.TOML"]);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

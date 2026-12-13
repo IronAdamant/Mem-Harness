@@ -1699,7 +1699,20 @@ impl Shared {
         v: &Value,
     ) {
         let p = jobs::payload(v);
-        if bare == "diff_impact" && !result_failed(v) {
+        let gate_tool = match (self.backends()[i].name(), bare) {
+            ("trammel", "verify_step") => Some("trammel_verify_step"),
+            ("chisel", "record_result") => Some("chisel_record_result"),
+            ("chisel", "diff_impact") => Some("chisel_diff_impact"),
+            _ => None,
+        };
+        if let Some(tool_name) = gate_tool {
+            mh_hooks::gates::observe_proxy_result(
+                self.data_dir.as_deref(),
+                tool_name,
+                result_failed(v),
+                p.as_ref(),
+            );
+        } else if bare == "diff_impact" && !result_failed(v) {
             if let (Some(dir), Some(vc)) = (
                 self.data_dir.as_deref(),
                 p.as_ref()

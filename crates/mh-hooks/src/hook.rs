@@ -397,10 +397,7 @@ fn post_tool(cfg: &Config, project: &Path, stdin: &str, deps: &Deps) -> String {
     crate::gates::observe_post_tool(&deps.state, deps.harness.as_deref(), &v);
     let timeout = Duration::from_secs(cfg.brief.command_timeout_s.max(1));
     parts.extend(crate::gates::two_phase_closure_note(
-        field("tool_name"),
-        project,
-        timeout,
-        deps.run,
+        &v, project, timeout, deps.run,
     ));
     crate::handback::after_tool(cfg, project, &deps.state, &v, deps.now);
     parts.extend(crate::first_edit::after_tool(
@@ -571,8 +568,15 @@ fn hook_reply(
                 ))
             }
         }
-        // PreToolUse of the edit tools: CoordinationHub's write gate.
-        "pre-tool" => Ok(crate::hub::gate(cfg, project, stdin, &deps.state, deps.run)),
+        // PreToolUse of the edit & dispatch tools: gates + CoordinationHub write gate.
+        "pre-tool" => Ok(crate::hub::gate_with_harness(
+            cfg,
+            project,
+            stdin,
+            &deps.state,
+            deps.harness.as_deref(),
+            deps.run,
+        )),
         "post-tool" => Ok(post_tool(cfg, project, stdin, deps)),
         "subagent-start" => {
             let name = subagent_from(stdin)?;
@@ -593,9 +597,12 @@ fn hook_reply(
                 ));
             }
             if crate::gates::is_critic_role(cfg, &kind) {
-                if let Some(red_why) =
-                    crate::gates::mechanical_gates_red(&deps.state, session, project)
-                {
+                if let Some(red_why) = crate::gates::mechanical_gates_red_in(
+                    &deps.state,
+                    session,
+                    project,
+                    deps.harness.as_deref(),
+                ) {
                     return Ok(output(
                         "SubagentStart",
                         &format!(

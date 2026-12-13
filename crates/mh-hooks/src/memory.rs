@@ -910,33 +910,55 @@ pub fn nudge_text(stores: &[mh_core::StoreSpec], agent: &str, present: &[&str]) 
     nudge_reason(stores, agent, present, "this turn changed files")
 }
 
+/// Strip `base` from `candidate` case-insensitively on Windows (after
+/// normalising separators and stripping any `\\?\` verbatim prefix).
+fn strip_prefix_norm(candidate: &Path, base: &Path) -> Option<String> {
+    let cand = mh_core::project::plain(candidate.to_path_buf());
+    let root = mh_core::project::plain(base.to_path_buf());
+    if let Ok(r) = cand.strip_prefix(&root) {
+        return Some(r.to_string_lossy().replace('\\', "/"));
+    }
+    if cfg!(windows) {
+        let a = cand.to_string_lossy().replace('\\', "/");
+        let b = root.to_string_lossy().replace('\\', "/");
+        let b = b.trim_end_matches('/');
+        if !b.is_empty() {
+            // Walk character-by-character so case folding with differing byte
+            // lengths can never slice mid-UTF-8 character.
+            let mut a_chars = a.char_indices();
+            let mut matched = true;
+            for bc in b.chars() {
+                match a_chars.next() {
+                    Some((_, ac)) if ac.to_lowercase().eq(bc.to_lowercase()) => {}
+                    _ => {
+                        matched = false;
+                        break;
+                    }
+                }
+            }
+            if matched {
+                if let Some((idx, '/')) = a_chars.next() {
+                    return Some(a[idx + 1..].trim_start_matches('/').to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 /// A path an edit tool named, relative to `project` with `/` (as given
 /// when it is not under the project).
 pub fn relative_path(project: &Path, p: &str) -> String {
     let path = Path::new(p);
     let canon = project.canonicalize().ok();
-    let rel = path
-        .strip_prefix(project)
-        .ok()
-        .or_else(|| path.strip_prefix(canon.as_deref()?).ok())
-        .map(|r| r.to_string_lossy().into_owned());
-    let rel = rel.unwrap_or_else(|| {
-        // Windows paths differ in case and separators: compare as text.
-        let (a, b) = (
-            p.replace('\\', "/"),
-            project.to_string_lossy().replace('\\', "/"),
-        );
-        let b = b.trim_end_matches('/');
-        if cfg!(windows)
-            && a.to_lowercase()
-                .starts_with(&format!("{}/", b.to_lowercase()))
-        {
-            a[b.len() + 1..].to_string()
-        } else {
-            a
-        }
-    });
-    rel.replace('\\', "/")
+    if let Some(rel) = strip_prefix_norm(path, project)
+        .or_else(|| canon.as_deref().and_then(|c| strip_prefix_norm(path, c)))
+    {
+        return rel;
+    }
+    mh_core::project::plain(path.to_path_buf())
+        .to_string_lossy()
+        .replace('\\', "/")
 }
 
 /// The turn's edited files that match `brief.nudge_paths` (configuration,

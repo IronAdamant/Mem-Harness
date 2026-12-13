@@ -335,9 +335,12 @@ fn common_dir(root: &Path) -> Option<(PathBuf, bool)> {
 }
 
 /// Make sure `<git common dir>/info/exclude` lists `names` (as `name/`
-/// lines, matching at any depth) in a block marked as the harness's. The
-/// block is rewritten only when it differs; lines outside it are kept as
-/// they are. Returns whether the file changed; `Ok(false)` outside git.
+/// lines, matching at any depth; `.swarmnotes` uses selective exclusion
+/// `.swarmnotes/*` + `!.swarmnotes/_shared/` so durable `_shared/` rules
+/// remain visible to `git status` per durability-split Git memory) in a block
+/// marked as the harness's. The block is rewritten only when it differs; lines
+/// outside it are kept as they are. Returns whether the file changed;
+/// `Ok(false)` outside git.
 pub fn ensure_git_exclude(root: &Path, names: &[String]) -> Result<bool, String> {
     Ok(write_git_exclude(root, names)?.0)
 }
@@ -393,8 +396,16 @@ fn write_git_exclude(root: &Path, names: &[String]) -> Result<(bool, bool, bool,
         new.push_str(EXCLUDE_BEGIN);
         new.push('\n');
         for n in names {
-            new.push_str(n.trim_end_matches('/'));
-            new.push_str("/\n");
+            let bare = n.trim_end_matches('/');
+            if bare == ".swarmnotes" {
+                // Durability-split Git memory (Cross-Cutting #4): exclude
+                // ephemeral notes inside `.swarmnotes/` while keeping repo-tracked
+                // `.swarmnotes/_shared/` visible to `git status` and Phase 1 commits.
+                new.push_str(".swarmnotes/*\n!.swarmnotes/_shared/\n");
+            } else {
+                new.push_str(bare);
+                new.push_str("/\n");
+            }
         }
         new.push_str(EXCLUDE_END);
         new.push('\n');
@@ -525,6 +536,74 @@ mod tests {
         if git_common_dir(&d).is_none() {
             assert!(!ensure_git_exclude(&d, &[".x".to_string()]).unwrap());
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn swarmnotes_shared_is_not_excluded_from_git_status() {
+        use std::process::Command;
+        let d = tmp("swarmnotes-shared");
+        let init = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&d)
+            .output()
+            .expect("git init");
+        assert!(init.status.success());
+
+        let cfg = crate::Config::builtin();
+        assert!(ensure_git_exclude(&d, &cfg.git_exclude).unwrap());
+        let exclude = std::fs::read_to_string(d.join(".git/info/exclude")).unwrap();
+        assert!(
+            exclude.contains(".swarmnotes/*\n!.swarmnotes/_shared/\n"),
+            "{exclude}"
+        );
+        assert!(
+            !exclude.lines().any(|l| l == ".swarmnotes/"),
+            "whole-directory .swarmnotes/ must not hide _shared/: {exclude}"
+        );
+
+        std::fs::create_dir_all(d.join(".swarmnotes/_shared/domain")).unwrap();
+        std::fs::create_dir_all(d.join(".swarmnotes/local")).unwrap();
+        std::fs::write(d.join(".swarmnotes/ephemeral.md"), "scratch\n").unwrap();
+        std::fs::write(d.join(".swarmnotes/local/wip.md"), "wip\n").unwrap();
+        std::fs::write(d.join(".swarmnotes/_shared/rule.md"), "durable\n").unwrap();
+        std::fs::write(d.join(".swarmnotes/_shared/domain/pack.md"), "pack\n").unwrap();
+
+        let status = Command::new("git")
+            .args(["--no-optional-locks", "status", "--porcelain=v1", "-uall"])
+            .current_dir(&d)
+            .output()
+            .expect("git status");
+        assert!(status.status.success());
+        let out = String::from_utf8_lossy(&status.stdout);
+        assert!(out.contains(".swarmnotes/_shared/rule.md"), "{out}");
+        assert!(out.contains(".swarmnotes/_shared/domain/pack.md"), "{out}");
+        assert!(!out.contains("ephemeral.md"), "{out}");
+        assert!(!out.contains("local/wip.md"), "{out}");
+
+        let ig_scratch = Command::new("git")
+            .args([
+                "--no-optional-locks",
+                "check-ignore",
+                ".swarmnotes/ephemeral.md",
+            ])
+            .current_dir(&d)
+            .output()
+            .expect("git check-ignore");
+        assert!(ig_scratch.status.success(), "ephemeral must be ignored");
+        let ig_shared = Command::new("git")
+            .args([
+                "--no-optional-locks",
+                "check-ignore",
+                ".swarmnotes/_shared/rule.md",
+            ])
+            .current_dir(&d)
+            .output()
+            .expect("git check-ignore");
+        assert!(
+            !ig_shared.status.success(),
+            "durable .swarmnotes/_shared/rule.md must NOT be ignored"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 }

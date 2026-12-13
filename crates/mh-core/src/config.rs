@@ -577,11 +577,36 @@ pub const DEFAULT_DECISION_WORDS: &[&str] = &[
     "always use",
 ];
 
-/// Whether `path` (relative, `/`-separated) matches `pattern`: `*` matches
-/// any run of characters including `/`; every other character is literal;
-/// a pattern ending in `/*` also matches the folder's own path. Case is
-/// compared exactly. Patterns are paths, never prose.
-pub fn path_matches(pattern: &str, path: &str) -> bool {
+/// Normalize a relative or `/`-separated path for matching: convert `\` to `/`,
+/// strip leading `./`, and collapse redundant `/` and interior `.` / `..` segments.
+fn normalize_match_path(path: &str) -> String {
+    let raw = path.replace('\\', "/");
+    let abs = raw.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in raw.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.last().is_some_and(|last| *last != "..") {
+                    parts.pop();
+                } else if !abs {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    if abs {
+        format!("/{}", parts.join("/"))
+    } else {
+        parts.join("/")
+    }
+}
+
+/// Core path glob matcher with explicit case-sensitivity control.
+/// `*` matches any run of characters including `/`; a pattern ending in `/*`
+/// also matches the folder's own path.
+pub fn path_matches_with_case(pattern: &str, path: &str, ignore_case: bool) -> bool {
     fn glob(p: &[u8], s: &[u8]) -> bool {
         let (mut pi, mut si, mut star, mut mark) = (0, 0, None, 0);
         while si < s.len() {
@@ -602,11 +627,26 @@ pub fn path_matches(pattern: &str, path: &str) -> bool {
         }
         p[pi..].iter().all(|c| *c == b'*')
     }
-    let path = path.trim_start_matches("./");
-    glob(pattern.as_bytes(), path.as_bytes())
-        || pattern
+    let pat_norm = normalize_match_path(pattern);
+    let path_norm = normalize_match_path(path);
+    let (pat_s, path_s) = if ignore_case {
+        (pat_norm.to_lowercase(), path_norm.to_lowercase())
+    } else {
+        (pat_norm, path_norm)
+    };
+    glob(pat_s.as_bytes(), path_s.as_bytes())
+        || pat_s
             .strip_suffix("/*")
-            .is_some_and(|dir| glob(dir.as_bytes(), path.as_bytes()))
+            .is_some_and(|dir| glob(dir.as_bytes(), path_s.as_bytes()))
+}
+
+/// Whether `path` (relative, `/`-separated) matches `pattern`: `*` matches
+/// any run of characters including `/`; every other character is literal;
+/// a pattern ending in `/*` also matches the folder's own path. Case is
+/// compared case-insensitively on Windows (NTFS) and exactly elsewhere.
+/// Patterns are paths, never prose.
+pub fn path_matches(pattern: &str, path: &str) -> bool {
+    path_matches_with_case(pattern, path, cfg!(windows))
 }
 
 /// A path pattern as `nudge_paths` and `protected` take them: relative,
@@ -2709,7 +2749,27 @@ mod round3_tests {
             "./.github/workflows/ci.yml"
         ));
         assert!(!path_matches(".claude/*", "src/claude.rs"));
-        assert!(!path_matches("CLAUDE.md", "claude.md"));
+        assert!(!path_matches_with_case("CLAUDE.md", "claude.md", false));
+        assert!(path_matches_with_case("CLAUDE.md", "claude.md", true));
+        assert!(path_matches_with_case(
+            "ci/gate/*.toml",
+            "CI/GATE/POLICY.TOML",
+            true
+        ));
+        assert!(path_matches_with_case(
+            "ci/gate/*.toml",
+            "ci/sub/../gate/policy.toml",
+            false
+        ));
+        #[cfg(windows)]
+        {
+            assert!(path_matches("CLAUDE.md", "claude.md"));
+            assert!(path_matches("ci/gate/*.toml", "CI/GATE/POLICY.TOML"));
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(!path_matches("CLAUDE.md", "claude.md"));
+        }
     }
 
     #[test]

@@ -68,8 +68,12 @@ fn global_npm_install_prints_the_native_binary_without_a_warning() {
     assert!(!line.contains("node "), "{line}");
     assert!(!line.contains(".js"), "{line}");
     assert!(!stderr.contains("warning"), "{stderr}");
-    // Every hook runs the same native binary.
+    // Every hook runs the same native binary, and Claude PreToolUse covers dispatch tools.
     assert_eq!(stdout.matches(plat).count(), 1 + 9, "{stdout}");
+    assert!(
+        stdout.contains("Write|Edit|MultiEdit|NotebookEdit|Agent|Task|SendMessage"),
+        "install --host claude PreToolUse matcher must include dispatch tools: {stdout}"
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -93,5 +97,70 @@ fn npx_cache_install_warns_and_names_the_lasting_fix() {
     );
     // It still prints the settings, so a deliberate npx user can go on.
     assert!(mcp_line(&stdout).contains("_npx"));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn doctor_json_fails_closed_when_shadow_copy_is_planted() {
+    let dir = scratch("doctor-shadow");
+    let cfg_path = dir.join("minimal-harness.json");
+    std::fs::write(&cfg_path, r#"{"version":1,"backends":[]}"#).unwrap();
+
+    // Clean repo -> ok: true, exit 0, shadow-copy-check PASS.
+    let clean = Command::new(env!("CARGO_BIN_EXE_mem-harness"))
+        .args(["doctor", "--json"])
+        .current_dir(&dir)
+        .env("MEM_HARNESS_CONFIG", &cfg_path)
+        .env("MEM_HARNESS_PROJECT", &dir)
+        .output()
+        .unwrap();
+    assert!(
+        clean.status.success(),
+        "clean doctor --json must exit 0: {:?}",
+        String::from_utf8_lossy(&clean.stdout)
+    );
+    let clean_json = mh_json::parse(String::from_utf8_lossy(&clean.stdout).trim()).unwrap();
+    assert_eq!(
+        clean_json.get("ok").and_then(mh_json::Value::as_bool),
+        Some(true),
+        "{clean_json:?}"
+    );
+
+    // Plant workspace-local .gemini/hooks.json shadow copy -> ok: false, non-zero exit, shadow-copy-check FAIL.
+    std::fs::create_dir_all(dir.join(".gemini")).unwrap();
+    std::fs::write(
+        dir.join(".gemini/hooks.json"),
+        r#"{"mem-harness":{"SessionStart":[{"type":"command","command":"mem-harness hook --host agy session-start"}]}}"#,
+    )
+    .unwrap();
+    let bad = Command::new(env!("CARGO_BIN_EXE_mem-harness"))
+        .args(["doctor", "--json"])
+        .current_dir(&dir)
+        .env("MEM_HARNESS_CONFIG", &cfg_path)
+        .env("MEM_HARNESS_PROJECT", &dir)
+        .output()
+        .unwrap();
+    assert!(
+        !bad.status.success(),
+        "doctor --json with planted shadow copy must exit non-zero: {:?}",
+        String::from_utf8_lossy(&bad.stdout)
+    );
+    let bad_json = mh_json::parse(String::from_utf8_lossy(&bad.stdout).trim()).unwrap();
+    assert_eq!(
+        bad_json.get("ok").and_then(mh_json::Value::as_bool),
+        Some(false),
+        "{bad_json:?}"
+    );
+    let ledger = bad_json
+        .get("tool_ledger")
+        .and_then(mh_json::Value::as_array)
+        .unwrap();
+    let shadow_status = ledger
+        .iter()
+        .find(|e| e.get("tool").and_then(mh_json::Value::as_str) == Some("shadow-copy-check"))
+        .and_then(|e| e.get("status"))
+        .and_then(mh_json::Value::as_str);
+    assert_eq!(shadow_status, Some("FAIL"), "{bad_json:?}");
+
     std::fs::remove_dir_all(&dir).ok();
 }
