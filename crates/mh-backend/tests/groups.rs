@@ -102,27 +102,14 @@ fn alive(pid: &str) -> bool {
 
 #[cfg(windows)]
 fn alive(pid: &str) -> bool {
-    let out = std::process::Command::new("tasklist")
-        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
-        .stderr(std::process::Stdio::null())
-        .output()
-        .unwrap();
-    String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
+    pid.parse::<u32>().is_ok_and(mh_sys::alive)
 }
 
 /// Clean up a process a test left running (whatever the test's outcome).
 fn kill(pid: &str) {
-    #[cfg(unix)]
-    let _ = std::process::Command::new("kill")
-        .args(["-9", pid])
-        .stderr(std::process::Stdio::null())
-        .status();
-    #[cfg(windows)]
-    let _ = std::process::Command::new("taskkill")
-        .args(["/F", "/PID", pid])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    if let Ok(id) = pid.parse::<u32>() {
+        let _ = mh_sys::terminate_pid(id);
+    }
 }
 
 /// Wait for `file` and return its trimmed text.

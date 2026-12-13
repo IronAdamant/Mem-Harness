@@ -5,9 +5,34 @@
 //! code: a project file cannot put prose into text the model reads.
 
 use mh_core::Config;
+use std::path::Path;
 
 /// Most patterns shown; the rest are counted.
 const SHOWN: usize = 12;
+
+/// If `file` matches a `brief.protected` pattern relative to `project`,
+/// returns `Some((pattern, relative_path))` so `PreToolUse` and `SubagentStop`
+/// actively deny/flag writes to protected files.
+pub fn matched_pattern<'a>(
+    cfg: &'a Config,
+    project: &Path,
+    file: &Path,
+) -> Option<(&'a str, String)> {
+    if cfg.brief.protected.is_empty() {
+        return None;
+    }
+    let raw = file.to_string_lossy();
+    let rel = crate::memory::relative_path(project, &raw);
+    let rel = rel.trim_start_matches("./").to_string();
+    if rel.starts_with('/') || rel.as_bytes().get(1) == Some(&b':') {
+        return None;
+    }
+    cfg.brief
+        .protected
+        .iter()
+        .find(|pat| mh_core::config::path_matches(pat, &rel))
+        .map(|pat| (pat.as_str(), rel))
+}
 
 /// The brief's line for `brief.protected`, or nothing when it is empty.
 pub fn lines(cfg: &Config) -> Vec<String> {

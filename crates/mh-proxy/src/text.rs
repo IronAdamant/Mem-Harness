@@ -228,13 +228,48 @@ pub fn template_def(kinds: &[&str]) -> Value {
         (
             "description",
             Value::str(format!(
-                "Ready text with this session's tool names: a role card to start a subagent with (builder, \
-                 reviewer, finisher: run and record, change nothing; checker: judge, fail closed), a builder's \
-                 hand-back (handback), a narrowed review brief (review), the lead's loop (lead). Kinds: {}.",
+                "Ready text with this session's tool names: all 8 Role Kernels (coordinator, scout, analyst, \
+                 debugger, builder, runner, critic, steward), scout_brief, and legacy cards (reviewer, finisher, \
+                 checker, handback, review, lead), optionally composed with Relatum domain_packs and Chisel \
+                 verification_contract. Kinds: {}.",
                 kinds.join(", ")
             )),
         ),
-        ("inputSchema", one_string("kind", "Which text, for example builder.")),
+        (
+            "inputSchema",
+            Value::obj(vec![
+                ("type", Value::str("object")),
+                (
+                    "properties",
+                    Value::obj(vec![
+                        (
+                            "kind",
+                            Value::obj(vec![
+                                ("type", Value::str("string")),
+                                ("description", Value::str("Which role kernel or template, for example builder, critic, scout, debugger, scout_brief.")),
+                            ]),
+                        ),
+                        (
+                            "domain_packs",
+                            Value::obj(vec![
+                                ("type", Value::str("array")),
+                                ("items", Value::obj(vec![("type", Value::str("string"))])),
+                                ("description", Value::str("Optional Relatum <id>#<slug> DomainPack playbook IDs to compose into the role card.")),
+                            ]),
+                        ),
+                        (
+                            "verification_contract",
+                            Value::obj(vec![
+                                ("type", Value::str("object")),
+                                ("description", Value::str("Optional Chisel Contract 5 verification_contract (R0/R1/R2) injected identically into builder, runner, and critic/reviewer cards.")),
+                            ]),
+                        ),
+                    ]),
+                ),
+                ("required", Value::Array(vec![Value::str("kind")])),
+                ("additionalProperties", Value::Bool(false)),
+            ]),
+        ),
         ("annotations", read_only()),
     ])
 }

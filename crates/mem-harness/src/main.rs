@@ -2,6 +2,7 @@
 //! eleven suite tools. See DESIGN.md.
 
 mod agy_install;
+mod doctor_checks;
 
 use mh_core::{config, identity, project, Config};
 use mh_json::Value;
@@ -22,12 +23,12 @@ Usage:
   mem-harness brief [--agent NAME]      print the merged compaction brief
   mem-harness init                      create the Relatum, Libellus and Adsertio stores here if missing
   mem-harness ownership                 print who owns each feature and what is hidden where
-  mem-harness doctor                    check config, project, every backend's binary, readiness, annotations
-                                        and where stores live
+  mem-harness doctor [--json]           check config, project, every backend's binary, readiness, annotations,
+                                        shadow copies and Contract 1 5-state tool_ledger
   mem-harness read-only-tools [--json]  print the allow-list line of read-only tools for an agent definition
-  mem-harness used-tools [--sessions N] [--top N] [--json]
+  mem-harness used-tools [--sessions N] [--top N] [--curated] [--json]
                                         this project's tools by calls in its newest N saved sessions (default
-                                        all kept, 20), and the listed_tools setting of the top N (default 12)
+                                        all kept, 20), or the built-in curated 12-tool shortlist (--curated)
   mem-harness env [--powershell]        print the store variables, to run the tools by hand with the same stores
   mem-harness projects                  list the projects with stores kept by the harness
   mem-harness projects move OLD NEW     carry a renamed or moved project's stores to its new path
@@ -300,7 +301,7 @@ fn parse_hook_args(rest: &[String]) -> Result<(String, String), String> {
 /// Fail-open fallback JSON for AGY when an unexpected error or panic occurs.
 fn agy_fallback(event: &str) -> &'static str {
     match event {
-        "pre-tool" | "stop" => r#"{"decision":"allow"}"#,
+        "pre-tool" | "stop" | "subagent-stop" => r#"{"decision":"allow"}"#,
         _ => "{}",
     }
 }
@@ -441,103 +442,192 @@ fn cmd_ownership() -> Result<(), String> {
 }
 
 fn cmd_doctor(rest: &[String]) -> ExitCode {
-    if let Err(e) = no_args(rest) {
-        eprintln!("mem-harness doctor: {e}");
-        return ExitCode::from(2);
-    }
+    let json = match rest {
+        [] => false,
+        [f] if f == "--json" => true,
+        _ => {
+            eprintln!("mem-harness doctor: takes only --json");
+            return ExitCode::from(2);
+        }
+    };
     let root = match project::root() {
         Ok(r) => r,
         Err(e) => {
-            println!("FAIL project: {e}");
+            if json {
+                println!(
+                    "{}",
+                    Value::obj(vec![("ok", Value::Bool(false)), ("error", Value::str(e)),])
+                        .to_json()
+                );
+            } else {
+                println!("FAIL project: {e}");
+            }
             return ExitCode::FAILURE;
         }
     };
-    println!("project: {}", root.display());
     let cfg = match Config::load(&root) {
-        Ok(c) => {
-            println!("ok   config: {}", c.source);
-            c
-        }
+        Ok(c) => c,
         Err(e) => {
-            println!("FAIL config: {e}");
+            if json {
+                println!(
+                    "{}",
+                    Value::obj(vec![
+                        ("project", Value::str(root.display().to_string())),
+                        ("ok", Value::Bool(false)),
+                        ("error", Value::str(e)),
+                    ])
+                    .to_json()
+                );
+            } else {
+                println!("project: {}", root.display());
+                println!("FAIL config: {e}");
+            }
             return ExitCode::FAILURE;
         }
     };
     let mut ok = true;
-    if !root.join(".git").exists() {
-        println!("warn project: no .git here; Chisel, Probatio and Trammel's ref checks need a git repository");
+    let mut missing_bins: Vec<String> = Vec::new();
+    if !json {
+        println!("project: {}", root.display());
+        println!("ok   config: {}", cfg.source);
+        if !root.join(".git").exists() {
+            println!("warn project: no .git here; Chisel, Probatio and Trammel's ref checks need a git repository");
+        }
     }
     for b in &cfg.backends {
         match project::find_command(&b.command, &root) {
-            Some(p) => println!("ok   {:<9} {}", b.name, p.display()),
+            Some(p) => {
+                if !json {
+                    println!("ok   {:<9} {}", b.name, p.display());
+                }
+            }
             None => {
                 ok = false;
-                println!("FAIL {:<9} `{}` not on PATH or in ~/.cargo/bin; install it or change `command` in harness.json", b.name, b.command);
+                missing_bins.push(format!("{} ({})", b.name, b.command));
+                if !json {
+                    println!("FAIL {:<9} `{}` not on PATH or in ~/.cargo/bin; install it or change `command` in harness.json", b.name, b.command);
+                }
             }
         }
     }
     for (cli, needs) in cfg.cli_commands() {
         if project::find_command(&cli, &root).is_none() {
             ok = false;
-            println!("FAIL cli      `{cli}` not found; needed by {needs}");
+            missing_bins.push(format!("cli {cli} ({needs})"));
+            if !json {
+                println!("FAIL cli      `{cli}` not found; needed by {needs}");
+            }
         }
     }
     for b in &cfg.backends {
         let Some(st) = &b.storage else { continue };
         match cfg.storage_dir(&b.name, &root) {
-            Some(d) => println!(
-                "ok   store     {:<9} {} ({})",
-                b.name,
-                d.display(),
-                st.kind.as_str()
-            ),
+            Some(d) => {
+                if !json {
+                    println!(
+                        "ok   store     {:<9} {} ({})",
+                        b.name,
+                        d.display(),
+                        st.kind.as_str()
+                    );
+                }
+            }
             None => {
                 ok = false;
-                println!(
-                    "FAIL store     {:<9} no home folder to keep its store in",
-                    b.name
-                );
+                if !json {
+                    println!(
+                        "FAIL store     {:<9} no home folder to keep its store in",
+                        b.name
+                    );
+                }
+            }
+        }
+    }
+    // Shadow-copy ban (#9): flag stale workspace-local hook/rule copies.
+    let shadows = doctor_checks::find_shadow_copies(&root);
+    if !json {
+        if shadows.is_empty() {
+            println!("ok   shadows   no workspace-local hook/rule shadow copies found");
+        } else {
+            for s in &shadows {
+                println!("warn shadow    {}: {}", s.path, s.reason);
             }
         }
     }
     // Readiness, not liveness: can each backend answer for this project?
     prepare(&root, &cfg);
-    for r in mh_hooks::ready::check(&cfg, &root) {
-        let tag = if r.ready == Some(true) {
-            "ok  "
-        } else {
-            "warn"
-        };
-        println!("{tag} ready     {}", r.line());
-        if let Some(line) = spend_feed_warning(&r) {
-            println!("{line}");
+    let readiness = mh_hooks::ready::check(&cfg, &root);
+    if !json {
+        for r in &readiness {
+            let tag = if r.ready == Some(true) {
+                "ok  "
+            } else {
+                "warn"
+            };
+            println!("{tag} ready     {}", r.line());
+            if let Some(line) = spend_feed_warning(r) {
+                println!("{line}");
+            }
         }
     }
     // Annotations: the read-only subset needs them (contract C4).
     let lists = list_backends(&cfg, &root);
     let ro = read_only_of(&cfg, &root, &lists);
-    for (name, why) in &ro.unknown {
-        println!("warn annotate   {name}: {why}");
-    }
-    for line in short_list_lines(&cfg, &root, &lists, &ro) {
-        println!("{line}");
-    }
+    let short_lines = short_list_lines(&cfg, &root, &lists, &ro);
     for (name, res) in &lists {
         if let Err(e) = res {
             ok = false;
-            println!("FAIL server    {name}: {e}");
+            if !json {
+                println!("FAIL server    {name}: {e}");
+            }
         }
     }
-    // Store folders left in the project by tools before the harness kept
-    // them elsewhere (the opt-in memory stores are meant to be here).
-    for name in &cfg.git_exclude {
-        let name = name.trim_end_matches('/');
-        let wanted = cfg.stores.iter().any(|st| st.dir == name) || NOT_OLD_STORES.contains(&name);
-        if !wanted && root.join(name).exists() {
-            println!(
-                "warn old store {} is no longer used (its store is kept outside the project now); delete it when you no longer need it",
-                root.join(name).display()
-            );
+    let ledger = doctor_checks::build_doctor_ledger(&cfg, &root, &readiness, &lists, &shadows);
+    if json {
+        let out = Value::obj(vec![
+            ("project", Value::str(root.display().to_string())),
+            ("config", Value::str(cfg.source.clone())),
+            ("ok", Value::Bool(ok)),
+            (
+                "missing_binaries",
+                Value::Array(missing_bins.into_iter().map(Value::str).collect()),
+            ),
+            (
+                "shadow_copies",
+                Value::Array(
+                    shadows
+                        .iter()
+                        .map(doctor_checks::ShadowCopy::to_value)
+                        .collect(),
+                ),
+            ),
+            ("tool_ledger", mh_core::contract::ledger_to_value(&ledger)),
+            ("readiness", mh_hooks::ready::to_json(&readiness)),
+            (
+                "short_list",
+                Value::Array(short_lines.into_iter().map(Value::str).collect()),
+            ),
+        ]);
+        println!("{}", out.to_json());
+    } else {
+        for (name, why) in &ro.unknown {
+            println!("warn annotate   {name}: {why}");
+        }
+        for line in &short_lines {
+            println!("{line}");
+        }
+        // Store folders left in the project by tools before the harness kept
+        // them elsewhere (the opt-in memory stores are meant to be here).
+        for name in &cfg.git_exclude {
+            let name = name.trim_end_matches('/');
+            let wanted =
+                cfg.stores.iter().any(|st| st.dir == name) || NOT_OLD_STORES.contains(&name);
+            if !wanted && root.join(name).exists() {
+                println!(
+                    "warn old store {} is no longer used (its store is kept outside the project now); delete it when you no longer need it",
+                    root.join(name).display()
+                );
+            }
         }
     }
     if ok {
@@ -734,11 +824,13 @@ fn cmd_read_only(rest: &[String]) -> Result<(), String> {
 }
 
 fn cmd_used_tools(rest: &[String]) -> Result<(), String> {
-    let (mut json, mut sessions, mut top) = (false, mh_core::usage::KEEP, USED_TOP);
+    let (mut json, mut curated, mut sessions, mut top) =
+        (false, false, mh_core::usage::KEEP, USED_TOP);
     let mut it = rest.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--json" => json = true,
+            "--curated" => curated = true,
             "--sessions" | "--top" => {
                 let n = it
                     .next()
@@ -755,10 +847,35 @@ fn cmd_used_tools(rest: &[String]) -> Result<(), String> {
             }
             other => {
                 return Err(format!(
-                "unexpected argument {other:?}; used-tools takes --sessions N, --top N and --json"
+                "unexpected argument {other:?}; used-tools takes --sessions N, --top N, --curated and --json"
             ))
             }
         }
+    }
+    if curated {
+        let curated_vals: Vec<Value> = mh_core::CURATED_LISTED_TOOLS
+            .iter()
+            .map(|t| Value::str(*t))
+            .collect();
+        let setting = Value::obj(vec![("listed_tools", Value::Array(curated_vals))]);
+        if json {
+            let out = Value::obj(vec![
+                ("preset", Value::str("curated")),
+                (
+                    "shorthand",
+                    Value::obj(vec![("listed_tools", Value::str("curated"))]),
+                ),
+                ("setting", setting),
+            ]);
+            println!("{}", out.to_json());
+        } else {
+            println!("# Built-in curated 12-tool shortlist (~85-90% smaller tools/list; unlisted tools run via harness_call):");
+            println!(
+                "# Shorthand: {{\"listed_tools\":\"curated\"}}  (or set MEM_HARNESS_SHORTLIST=1)"
+            );
+            println!("{}", setting.to_json());
+        }
+        return Ok(());
     }
     let root = project::root()?;
     let dir = mh_core::inbox::harness_dir(&root)

@@ -25,6 +25,7 @@
 
 use crate::run::CmdOut;
 use mh_json::Value;
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -333,6 +334,176 @@ fn prune(d: &Path) {
             let _ = std::fs::remove_file(e.path());
         }
     }
+}
+
+/// Save a `(Snap, per-file stamp map)` baseline to `path` for post-run
+/// `write_set` / `brief.protected` delta checks.
+pub fn save_scope_baseline(path: &Path, snap: &Snap, files: &BTreeMap<String, String>) {
+    let Some(d) = path.parent() else { return };
+    if make_dir(d).is_err() {
+        return;
+    }
+    let mut body = snap.to_line();
+    body.push('\n');
+    for (p, st) in files {
+        body.push_str(&p.replace(['\t', '\n', '\r'], " "));
+        body.push('\t');
+        body.push_str(&st.replace(['\t', '\n', '\r'], " "));
+        body.push('\n');
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |t| t.subsec_nanos());
+    let tmp = path.with_extension(format!("scope-{}-{nanos}.tmp", std::process::id()));
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(body.as_bytes()));
+    if written.is_err() || rename_retrying(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Load a `(Snap, per-file stamp map)` baseline saved by [`save_scope_baseline`].
+pub fn load_scope_baseline(path: &Path) -> Option<(Snap, BTreeMap<String, String>)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut lines = text.lines();
+    let snap = Snap::from_line(lines.next()?.trim())?;
+    let mut map = BTreeMap::new();
+    for line in lines {
+        if let Some((p, st)) = line.split_once('\t') {
+            if !p.is_empty() {
+                map.insert(p.to_string(), st.to_string());
+            }
+        }
+    }
+    Some((snap, map))
+}
+
+/// Capture `(Snap, per-file stamp map)` for `project` using `--no-optional-locks`
+/// and `--untracked-files=all` so individual file creations/edits inside new
+/// directories are also detected for post-run `write_set` checks.
+pub fn take_with_files(
+    project: &Path,
+    timeout: Duration,
+    run: &Runner,
+) -> Option<(Snap, BTreeMap<String, String>)> {
+    let taken = now_secs();
+    let deadline = Instant::now() + timeout;
+    let git = |args: &[&str]| -> Option<CmdOut> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        let mut all = vec!["--no-optional-locks"];
+        all.extend_from_slice(args);
+        run("git", &all, project, left).ok()
+    };
+    let status = git(&["status", "--porcelain=v1", "-z", "--untracked-files=all"])?;
+    if status.code != Some(0) {
+        return None;
+    }
+    let top = git(&["rev-parse", "--show-toplevel"]).filter(|o| o.code == Some(0))?;
+    let top = PathBuf::from(top.stdout.trim_end_matches(['\n', '\r']));
+    let head = git(&["rev-parse", "-q", "--verify", "HEAD"])?;
+    let head = match (head.code, head.stdout.trim()) {
+        (Some(0), h) if !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()) => h.to_string(),
+        (Some(1), "") => "-".to_string(),
+        _ => return None,
+    };
+    let mut text = status.stdout.clone();
+    let mut files: BTreeMap<String, String> = BTreeMap::new();
+    let mut entries = status.stdout.split('\0').filter(|f| !f.is_empty());
+    while let Some(entry) = entries.next() {
+        let Some(path) = entry.get(3..) else {
+            continue;
+        };
+        let xy = entry.get(..2).unwrap_or("  ");
+        let stamp_of = |p: &str| -> String {
+            match std::fs::symlink_metadata(top.join(p)) {
+                Ok(m) => {
+                    let t = m
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map_or(0, |d| d.as_nanos());
+                    format!("{xy} {} {t}", m.len())
+                }
+                Err(_) => format!("{xy} gone"),
+            }
+        };
+        let norm = path.replace('\\', "/");
+        let st = stamp_of(path);
+        text.push('\0');
+        text.push_str(path);
+        text.push('\0');
+        text.push_str(&st);
+        files.insert(norm, st);
+        if entry.starts_with('R') || entry.starts_with('C') {
+            if let Some(from) = entries.next() {
+                let st2 = stamp_of(from);
+                text.push('\0');
+                text.push_str(from);
+                text.push('\0');
+                text.push_str(&st2);
+                files.insert(from.replace('\\', "/"), st2);
+            }
+        }
+    }
+    Some((
+        Snap {
+            taken,
+            head,
+            tree: hash(text.as_bytes()),
+        },
+        files,
+    ))
+}
+
+/// Compute all project-relative paths mutated between `before_snap` / `before_files`
+/// and the current working tree (including shell edits and commits made since
+/// `before.taken`).
+pub fn mutated_paths(
+    before: Option<&Snap>,
+    before_files: Option<&BTreeMap<String, String>>,
+    now_snap: &Snap,
+    now_files: &BTreeMap<String, String>,
+    project: &Path,
+    timeout: Duration,
+    run: &Runner,
+) -> Vec<String> {
+    let mut changed_paths: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    if let Some(prev) = before_files {
+        for (p, st) in now_files {
+            if prev.get(p) != Some(st) {
+                changed_paths.insert(p.clone());
+            }
+        }
+        for p in prev.keys() {
+            if !now_files.contains_key(p) {
+                changed_paths.insert(p.clone());
+            }
+        }
+    } else {
+        for p in now_files.keys() {
+            changed_paths.insert(p.clone());
+        }
+    }
+    if let Some(b) = before {
+        if b.head != now_snap.head && b.head != "-" && now_snap.head != "-" {
+            let range = format!("{}..{}", b.head, now_snap.head);
+            let args = ["--no-optional-locks", "diff", "--name-only", range.as_str()];
+            if let Ok(out) = run("git", &args, project, timeout) {
+                if out.code == Some(0) {
+                    for l in out.stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                        changed_paths.insert(l.replace('\\', "/"));
+                    }
+                }
+            }
+        }
+    }
+    changed_paths.into_iter().collect()
 }
 
 /// Take a snapshot of `project` and save it as the baseline named by hook

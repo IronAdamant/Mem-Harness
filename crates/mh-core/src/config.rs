@@ -226,6 +226,15 @@ pub struct Ownership {
     pub protect: Vec<String>,
 }
 
+/// A negative trigger on a route (`routes[].do_not_use_for`): when a question
+/// matches `pattern`, the route is demoted and redirected to `route_to`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NegativeTrigger {
+    pub pattern: String,
+    /// Exposed tool name to route to instead (empty means demote only).
+    pub route_to: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct Route {
     pub question: String,
@@ -240,6 +249,10 @@ pub struct Route {
     /// such as a lane's worktree form); `harness_ask` gives it with the
     /// tool. Empty: nothing to add. Not shown in the instructions.
     pub how: String,
+    /// Patterns this route must NOT be used for, with optional `route_to` target.
+    pub do_not_use_for: Vec<NegativeTrigger>,
+    /// Optional route-level default redirect target for flat string `do_not_use_for` entries.
+    pub route_to: String,
 }
 
 /// The `templates` setting: texts `harness_template` returns, with
@@ -267,16 +280,57 @@ pub struct Templates {
     pub roles: BTreeMap<String, String>,
 }
 
+/// The eight immutable Role Kernels composable with Relatum domain playbooks.
+pub const ROLE_KERNELS: &[&str] = &[
+    "coordinator",
+    "scout",
+    "analyst",
+    "debugger",
+    "builder",
+    "runner",
+    "critic",
+    "steward",
+];
+
+/// Curated 12-tool shortlist (`"listed_tools": "curated"` or `MEM_HARNESS_SHORTLIST=1`):
+/// shrinks per-turn `tools/list` by ~85-90% (~144 KB -> ~16-18 KB) while keeping
+/// every other enabled backend tool one call away via `harness_call`.
+pub const CURATED_LISTED_TOOLS: &[&str] = &[
+    "stele_find_references",
+    "stele_find_definition",
+    "stele_impact_radius",
+    "wikifier_get_dependents",
+    "chisel_diff_impact",
+    "adsertio_view",
+    "libellus_note",
+    "libellus_board",
+    "relatum_get",
+    "hub_plan_get",
+    "sigillum_verify",
+    "vigil_stale",
+];
+
 /// Words in an agent type that pick a role card when `templates.roles`
 /// does not name the type: (word, role), first match wins.
 pub const ROLE_WORDS: &[(&str, &str)] = &[
+    ("coordinator", "coordinator"),
+    ("orchestrat", "coordinator"),
+    ("scout", "scout"),
+    ("analyst", "analyst"),
+    ("architect", "analyst"),
+    ("planner", "analyst"),
+    ("debug", "debugger"),
+    ("forensic", "debugger"),
+    ("critic", "critic"),
+    ("steward", "steward"),
+    ("closer", "steward"),
     ("review", "reviewer"),
     ("audit", "reviewer"),
     ("skeptic", "checker"),
     ("check", "checker"),
     ("judge", "checker"),
     ("finish", "finisher"),
-    ("runner", "finisher"),
+    ("runner", "runner"),
     ("build", "builder"),
     ("implement", "builder"),
     ("coder", "builder"),
@@ -341,6 +395,41 @@ impl Templates {
             out.push(text);
         }
         Ok((out.join("\n"), named))
+    }
+
+    /// Compose a Role Kernel card with optional Relatum DomainPack IDs
+    /// (`<id>#<slug>`) and an optional shared Chisel `verification_contract`.
+    pub fn compose_named(
+        &self,
+        kind: &str,
+        on: &dyn Fn(&str) -> bool,
+        domain_packs: &[String],
+        contract: Option<&crate::contract::VerificationContract>,
+        coordinator_non_ic: bool,
+    ) -> Result<(String, Vec<String>), String> {
+        let (mut text, mut named) = self.fill_named(kind, on)?;
+        if kind == "coordinator" && coordinator_non_ic {
+            text.push_str("\n- Non-IC mode active: direct file-write tools (Write, Edit, MultiEdit, NotebookEdit) are stripped and denied by PreToolUse; delegate all code edits to builder subagents.");
+        }
+        let packs: Vec<&str> = domain_packs
+            .iter()
+            .map(|p| p.trim())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if !packs.is_empty() && on("relatum_get") {
+            text.push_str("\n\n## Domain Packs (Relatum)\n- Load each attached domain playbook section verbatim via relatum_get before acting: ");
+            text.push_str(&packs.join(", "));
+            if !named.iter().any(|n| n == "relatum_get") {
+                named.push("relatum_get".to_string());
+            }
+        }
+        if let Some(vc) = contract {
+            if crate::contract::role_gets_verification_contract(kind) {
+                text.push_str("\n\n");
+                text.push_str(&vc.render_card_block());
+            }
+        }
+        Ok((text, named))
     }
 
     /// The role card kind for a sub-agent type: `roles` first (exact, any
@@ -424,6 +513,12 @@ pub struct BriefConfig {
     pub handbacks_keep: u64,
     /// Hand-back files older than this many days are removed.
     pub handbacks_days: u64,
+    /// Non-IC coordinator mode: strips/denies direct file-write tools for the
+    /// main coordinator so all code edits are delegated to builder subagents.
+    pub coordinator_non_ic: bool,
+    /// 0-token conditional root activation: skip harness brief/rule injection
+    /// on pure non-coding, non-repo Q&A prompts.
+    pub conditional_activation: bool,
 }
 
 /// Default `brief.nudge_paths`: configuration, rules and agent definitions.
@@ -675,6 +770,15 @@ impl Config {
         {
             v.set("profile", Value::str(p));
             source = format!("{source} (MEM_HARNESS_PROFILE)");
+        }
+        if matches!(v.get("listed_tools"), None | Some(Value::Null)) {
+            if let Ok(raw) = std::env::var("MEM_HARNESS_SHORTLIST") {
+                let flag = raw.trim().to_ascii_lowercase();
+                if matches!(flag.as_str(), "1" | "true" | "yes" | "curated") {
+                    v.set("listed_tools", Value::str("curated"));
+                    source = format!("{source} (MEM_HARNESS_SHORTLIST)");
+                }
+            }
         }
         let cfg = parse_config(&v, &source).map_err(|e| format!("{source}: {e}"))?;
         cfg.validate().map_err(|e| format!("{source}: {e}"))?;
@@ -1198,6 +1302,20 @@ impl Config {
                     ));
                 }
             }
+            if !r.route_to.is_empty() && !self.names_a_backend(&r.route_to) {
+                return Err(format!(
+                    "route {:?}: route_to {:?} names no backend",
+                    r.question, r.route_to
+                ));
+            }
+            for trig in &r.do_not_use_for {
+                if !trig.route_to.is_empty() && !self.names_a_backend(&trig.route_to) {
+                    return Err(format!(
+                        "route {:?}: do_not_use_for route_to {:?} names no backend",
+                        r.question, trig.route_to
+                    ));
+                }
+            }
         }
         for (kind, lines) in &self.templates.texts {
             for name in lines.iter().flat_map(|l| placeholders(l)) {
@@ -1295,11 +1413,17 @@ pub fn listed_entry_matches(entry: &str, exposed: &str) -> bool {
 }
 
 /// `listed_tools`: a list of exposed names or `<prefix>*` patterns
-/// (letters, digits, `_`, `-`; one `*`, last). An absent key or `null` is
-/// no short list.
+/// (letters, digits, `_`, `-`; one `*`, last), or the exact keyword
+/// `"curated"` (expands to [`CURATED_LISTED_TOOLS`]). An absent key or
+/// `null` is no short list.
 fn listed_tools(v: Option<&Value>) -> Result<Option<Vec<String>>, String> {
     let list = match v {
         None | Some(Value::Null) => return Ok(None),
+        Some(Value::Str(s)) if s == "curated" => {
+            return Ok(Some(
+                CURATED_LISTED_TOOLS.iter().map(|t| t.to_string()).collect(),
+            ))
+        }
         some => str_list(some, "listed_tools")?,
     };
     if list.len() > LISTED_TOOLS_MAX {
@@ -1385,9 +1509,12 @@ fn templates(v: Option<&Value>) -> Result<Templates, String> {
     let mut roles = BTreeMap::new();
     if let Some(r) = v.get("roles") {
         for (kind, role) in r.as_object().ok_or("templates.roles: object expected")? {
-            let role = role.as_str().filter(|s| valid_name(s)).ok_or_else(|| {
-                format!("templates.roles.{kind}: a template kind (a-z, 0-9, '-') expected")
-            })?;
+            let role = role
+                .as_str()
+                .filter(|s| valid_template_name(s))
+                .ok_or_else(|| {
+                    format!("templates.roles.{kind}: a template kind (a-z, 0-9, '-', '_') expected")
+                })?;
             if kind.trim().is_empty() || kind.len() > 64 {
                 return Err(format!(
                     "templates.roles: agent type {kind:?}: 1 to 64 characters"
@@ -1399,9 +1526,9 @@ fn templates(v: Option<&Value>) -> Result<Templates, String> {
     let mut texts = BTreeMap::new();
     if let Some(t) = v.get("texts") {
         for (kind, lines) in t.as_object().ok_or("templates.texts: object expected")? {
-            if !valid_name(kind) {
+            if !valid_template_name(kind) {
                 return Err(format!(
-                    "templates.texts: kind {kind:?}: use a-z, 0-9 and '-'"
+                    "templates.texts: kind {kind:?}: use a-z, 0-9, '-' and '_'"
                 ));
             }
             texts.insert(
@@ -1476,6 +1603,13 @@ fn valid_name(s: &str) -> bool {
         && s.len() <= 32
         && s.bytes()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+}
+
+fn valid_template_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && s.bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_')
 }
 
 fn str_field(v: &Value, key: &str, ctx: &str) -> Result<String, String> {
@@ -1609,6 +1743,8 @@ fn parse_config(v: &Value, _source: &str) -> Result<Config, String> {
             "save_handbacks",
             "handbacks_keep",
             "handbacks_days",
+            "coordinator_non_ic",
+            "conditional_activation",
         ],
         "brief",
     )?;
@@ -1673,6 +1809,8 @@ fn parse_config(v: &Value, _source: &str) -> Result<Config, String> {
         save_handbacks: bool_or(&b, "save_handbacks", true, "brief")?,
         handbacks_keep: int_in(&b, "handbacks_keep", 200, 1, 100_000, "brief")?,
         handbacks_days: int_in(&b, "handbacks_days", 30, 1, 3650, "brief")?,
+        coordinator_non_ic: bool_or(&b, "coordinator_non_ic", false, "brief")?,
+        conditional_activation: bool_or(&b, "conditional_activation", true, "brief")?,
     };
 
     let mut backends = Vec::new();
@@ -1818,7 +1956,58 @@ fn parse_config(v: &Value, _source: &str) -> Result<Config, String> {
             .enumerate()
         {
             let ctx = format!("routes[{i}]");
-            known_keys(r, &["question", "tool", "also", "phrases", "how"], &ctx)?;
+            known_keys(
+                r,
+                &[
+                    "question",
+                    "tool",
+                    "also",
+                    "phrases",
+                    "how",
+                    "do_not_use_for",
+                    "route_to",
+                ],
+                &ctx,
+            )?;
+            let route_to = match r.get("route_to") {
+                None => String::new(),
+                Some(_) => str_field(r, "route_to", &ctx)?,
+            };
+            let mut do_not_use_for = Vec::new();
+            if let Some(neg) = r.get("do_not_use_for") {
+                let items = neg
+                    .as_array()
+                    .ok_or_else(|| format!("{ctx}.do_not_use_for: list expected"))?;
+                for (j, item) in items.iter().enumerate() {
+                    let ictx = format!("{ctx}.do_not_use_for[{j}]");
+                    match item {
+                        Value::Str(s) if !s.trim().is_empty() => {
+                            do_not_use_for.push(NegativeTrigger {
+                                pattern: s.trim().to_string(),
+                                route_to: route_to.clone(),
+                            });
+                        }
+                        Value::Str(_) => {
+                            return Err(format!("{ictx}: pattern must be non-empty"));
+                        }
+                        _ => {
+                            known_keys(item, &["pattern", "route_to"], &ictx)?;
+                            let pat = str_field(item, "pattern", &ictx)?;
+                            if pat.trim().is_empty() {
+                                return Err(format!("{ictx}.pattern: must be non-empty"));
+                            }
+                            let target = match item.get("route_to") {
+                                None => route_to.clone(),
+                                Some(_) => str_field(item, "route_to", &ictx)?,
+                            };
+                            do_not_use_for.push(NegativeTrigger {
+                                pattern: pat.trim().to_string(),
+                                route_to: target,
+                            });
+                        }
+                    }
+                }
+            }
             routes.push(Route {
                 question: str_field(r, "question", &ctx)?,
                 tool: str_field(r, "tool", &ctx)?,
@@ -1828,6 +2017,8 @@ fn parse_config(v: &Value, _source: &str) -> Result<Config, String> {
                     None => String::new(),
                     Some(_) => str_field(r, "how", &ctx)?,
                 },
+                do_not_use_for,
+                route_to,
             });
         }
     }
@@ -2632,5 +2823,87 @@ mod short_list_tests {
         assert!(!listed_entry_matches("vigil_*", "vigilx"));
         assert!(listed_entry_matches("hub_seal_put", "hub_seal_put"));
         assert!(!listed_entry_matches("hub_seal", "hub_seal_put"));
+    }
+
+    #[test]
+    fn curated_shortlist_and_role_kernels_and_negative_triggers_load() {
+        let curated = with_list(r#""curated""#).unwrap();
+        let list = curated.listed_tools.as_ref().unwrap();
+        assert_eq!(list.len(), CURATED_LISTED_TOOLS.len());
+        assert!(curated.short_listed("stele_find_references"));
+        assert!(!curated.short_listed("sigillum_hash"));
+
+        let c = Config::builtin();
+        for kernel in ROLE_KERNELS {
+            assert!(c.templates.texts.contains_key(*kernel), "missing {kernel}");
+            assert_eq!(c.templates.role_for(kernel), Some(*kernel));
+        }
+        assert!(c.templates.texts.contains_key("scout_brief"));
+        assert!(!c.brief.coordinator_non_ic);
+        assert!(c.brief.conditional_activation);
+
+        // Negative triggers present on builtin routes and validated on custom routes.
+        let stele = c
+            .routes
+            .iter()
+            .find(|r| r.tool == "stele_find_references")
+            .unwrap();
+        assert!(!stele.do_not_use_for.is_empty());
+
+        let mut bad = mh_json::parse(DEFAULT_JSON).unwrap();
+        if let Some(Value::Array(routes)) = bad.get_mut("routes") {
+            routes[0].set(
+                "do_not_use_for",
+                mh_json::parse(r#"[{"pattern":"x","route_to":"nosuch_tool"}]"#).unwrap(),
+            );
+        }
+        assert!(Config::from_json(&bad.to_json(), "t")
+            .unwrap_err()
+            .contains("names no backend"));
+
+        // Flat string do_not_use_for with route-level route_to.
+        let mut flat = mh_json::parse(DEFAULT_JSON).unwrap();
+        if let Some(Value::Array(routes)) = flat.get_mut("routes") {
+            routes[1].set("route_to", Value::str("wikifier_why_file"));
+            routes[1].set(
+                "do_not_use_for",
+                mh_json::parse(r#"["file history rationale"]"#).unwrap(),
+            );
+        }
+        let ok = Config::from_json(&flat.to_json(), "t").unwrap();
+        assert_eq!(ok.routes[1].do_not_use_for[0].route_to, "wikifier_why_file");
+
+        // Composable RoleKernel x DomainPack + VerificationContract.
+        let vc = crate::contract::VerificationContract {
+            risk_tier: "R2".into(),
+            elevation_reasons: vec!["auth path".into()],
+            required_oracles: vec!["cargo test".into()],
+            critic_blocking_scope: crate::contract::CriticBlockingScope::for_tier("R2"),
+        };
+        let (builder_card, _) = c
+            .templates
+            .compose_named(
+                "builder",
+                &|_| true,
+                &["_shared/rust#errors".into()],
+                Some(&vc),
+                false,
+            )
+            .unwrap();
+        let (critic_card, _) = c
+            .templates
+            .compose_named(
+                "critic",
+                &|_| true,
+                &["_shared/rust#errors".into()],
+                Some(&vc),
+                false,
+            )
+            .unwrap();
+        let block = vc.render_card_block();
+        assert!(builder_card.contains(&block));
+        assert!(critic_card.contains(&block));
+        assert!(builder_card.contains("_shared/rust#errors"));
+        assert!(critic_card.contains("_shared/rust#errors"));
     }
 }

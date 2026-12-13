@@ -1624,8 +1624,34 @@ impl Shared {
 
     fn run_template(&self, args: &Value) -> Result<Value, String> {
         let kind = Self::string_arg(args, "kind")?;
+        let domain_packs: Vec<String> = args
+            .get("domain_packs")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let inline_vc = args
+            .get("verification_contract")
+            .and_then(mh_core::contract::VerificationContract::from_value);
+        let contract = inline_vc.or_else(|| {
+            self.project.as_deref().and_then(|p| {
+                mh_hooks::gates::load_verification_contract(p, self.data_dir.as_deref(), None)
+            })
+        });
         let on: HashSet<String> = lock(&self.state).catalog.targets.keys().cloned().collect();
-        let text = assist::template(&self.cfg, &|t: &str| on.contains(t), kind)?;
+        let text = assist::template_composed(
+            &self.cfg,
+            &|t: &str| on.contains(t),
+            kind,
+            &domain_packs,
+            contract.as_ref(),
+        )?;
         Ok(text::text_result(text, false))
     }
 
@@ -1673,6 +1699,15 @@ impl Shared {
         v: &Value,
     ) {
         let p = jobs::payload(v);
+        if bare == "diff_impact" && !result_failed(v) {
+            if let (Some(dir), Some(vc)) = (
+                self.data_dir.as_deref(),
+                p.as_ref()
+                    .and_then(mh_core::contract::VerificationContract::from_value),
+            ) {
+                mh_hooks::gates::save_verification_contract(dir, &vc);
+            }
+        }
         let arg_id = args.and_then(|a| a.get("job_id")).and_then(jobs::id_text);
         match bare {
             "job_status" => {
@@ -1986,6 +2021,7 @@ impl Shared {
             )
         };
         let mut backends = Vec::new();
+        let mut ledger: Vec<mh_core::contract::ToolLedgerEntry> = Vec::new();
         for (i, b) in self.backends().iter().enumerate() {
             // Asked without the state lock: a backend may hold its own lock
             // while it reports an event.
@@ -2018,21 +2054,77 @@ impl Shared {
                 .into_iter()
                 .map(Value::str)
                 .collect();
-            let ready = readiness
-                .iter()
-                .find(|r| r.backend == b.name())
-                .map(|r| r.to_value())
-                .unwrap_or_else(|| {
-                    Value::obj(vec![
-                        ("ready", Value::Null),
-                        ("state", Value::str("unknown")),
-                        (
-                            "summary",
-                            Value::str("unknown: the harness has no project folder to ask in"),
-                        ),
-                        ("fix", Value::Null),
-                    ])
-                });
+            let ready_item = readiness.iter().find(|r| r.backend == b.name());
+            let ready = ready_item.map(|r| r.to_value()).unwrap_or_else(|| {
+                Value::obj(vec![
+                    ("ready", Value::Null),
+                    ("state", Value::str("unknown")),
+                    (
+                        "summary",
+                        Value::str("unknown: the harness has no project folder to ask in"),
+                    ),
+                    ("fix", Value::Null),
+                ])
+            });
+            let ver = status
+                .server_info
+                .as_ref()
+                .and_then(|info| info.get("version"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let tool_count = counts.get(i).copied().unwrap_or(0);
+            let (l_status, l_ev) = match state {
+                "starting" => (
+                    mh_core::contract::ToolStatus::NotRun,
+                    "backend server still starting".to_string(),
+                ),
+                "failed" | "down" => {
+                    let msg = error.as_deref().unwrap_or("backend unavailable");
+                    let low = msg.to_ascii_lowercase();
+                    let st = if low.contains("not found")
+                        || low.contains("cannot find")
+                        || low.contains("no such file")
+                    {
+                        mh_core::contract::ToolStatus::NotInstalled
+                    } else if low.contains("unsupported") || low.contains("not a git") {
+                        mh_core::contract::ToolStatus::UnsupportedEnv
+                    } else {
+                        mh_core::contract::ToolStatus::Fail
+                    };
+                    (st, msg.to_string())
+                }
+                _ => match ready_item {
+                    Some(r) if r.ready == Some(false) => {
+                        let st = if matches!(r.state.as_str(), "missing" | "empty") {
+                            mh_core::contract::ToolStatus::NotRun
+                        } else if r.summary.to_ascii_lowercase().contains("not a git")
+                            || r.summary.to_ascii_lowercase().contains("unsupported")
+                        {
+                            mh_core::contract::ToolStatus::UnsupportedEnv
+                        } else {
+                            mh_core::contract::ToolStatus::Fail
+                        };
+                        (st, format!("v{ver} ({tool_count} tools): {}", r.summary))
+                    }
+                    Some(r) if r.ready == Some(true) => (
+                        mh_core::contract::ToolStatus::Pass,
+                        format!("v{ver} ({tool_count} tools): {}", r.summary),
+                    ),
+                    Some(r) => (
+                        mh_core::contract::ToolStatus::Pass,
+                        format!("v{ver} ({tool_count} tools): {}", r.summary),
+                    ),
+                    None => (
+                        mh_core::contract::ToolStatus::Pass,
+                        format!("up v{ver} ({tool_count} tools)"),
+                    ),
+                },
+            };
+            ledger.push(mh_core::contract::ToolLedgerEntry::new(
+                b.name(),
+                l_status,
+                &l_ev,
+            ));
             backends.push(Value::obj(vec![
                 ("name", Value::str(b.name())),
                 ("ready", ready),
@@ -2042,10 +2134,7 @@ impl Shared {
                 ("error", opt(error)),
                 ("exited", opt(slot.exited.clone())),
                 ("server", server),
-                (
-                    "tools",
-                    Value::int(counts.get(i).copied().unwrap_or(0) as i64),
-                ),
+                ("tools", Value::int(tool_count as i64)),
                 ("disabled", Value::Array(disabled)),
                 (
                     "hidden",
@@ -2111,6 +2200,8 @@ impl Shared {
             ("calls_this_session", self.usage_json()),
             ("seal_feed", lock(&self.seal_stats).to_value()),
             ("ownership", Value::Array(ownership)),
+            ("tool_ledger", mh_core::contract::ledger_to_value(&ledger)),
+            ("coordinator_non_ic", Value::Bool(self.cfg.brief.coordinator_non_ic)),
             ("native_tools", Value::int(self.native_defs.len() as i64)),
         ]);
         if let Some(line) = read_only.not_listed_line() {

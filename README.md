@@ -92,10 +92,7 @@ servers or hooks left in place show every tool and the brief twice.
 mem-harness install --host agy
 ```
 
-writes a ready-to-install AGY plugin (`plugin.json`, `mcp_config.json`,
-`hooks.json` running native `mem-harness hook --host agy <event>`, and
-`rules/AGENTS.md`) and prints the `agy plugin validate` and `agy plugin install`
-commands. AGY and Claude Code share the same project stores and memory files.
+writes a ready-to-install AGY plugin (`plugin.json`, `hooks.json` wiring full 9-event lifecycle parity — `SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `SubagentStart`, `SubagentStop`, `PreCompact`, `PostCompact`, `Stop` — straight to native `mem-harness hook --host agy <event>`, and `rules/AGENTS.md`) and prints the `agy mcp add`, `agy plugin validate` and `agy plugin install` commands. AGY and Claude Code share the same project stores and memory files. Keep hook/rule definitions in the installed global plugin rather than workspace-local shadow copies (`mem-harness doctor` flags shadow copies).
 
 ## What survives a compact
 
@@ -350,19 +347,19 @@ what to call if not (for example `stele_index` on an empty index).
 |---|---|
 | `mem-harness brief [--agent NAME]` | Print the brief the hooks inject |
 | `mem-harness ownership` | Which tool owns each feature, and what is hidden where |
-| `mem-harness doctor` | Config, project, every backend binary, each backend's readiness, tools without annotations |
+| `mem-harness doctor [--json]` | Config, project, every backend binary, each backend's readiness, tools without annotations, workspace-local shadow-copy ban, and Contract 1 5-state `tool_ledger` |
 | `mem-harness read-only-tools [--json]` | The allow-list line of read-only tools, to paste into an agent definition, and a reviewer's line that adds Probatio's seeded-fault tools |
-| `mem-harness used-tools [--sessions N] [--top N] [--json]` | This project's tools by calls in its newest N saved sessions (default all kept, 20), and the `listed_tools` setting of the top N (default 12), ready to paste |
+| `mem-harness used-tools [--sessions N] [--top N] [--curated] [--json]` | This project's tools by calls in its newest N saved sessions (default all kept, 20), or the built-in curated 12-tool shortlist (`--curated`), ready to paste |
 | `mem-harness print-config` | The built-in `harness.json` |
 
 In a session:
 
 | Tool | Answers |
 |---|---|
-| `harness_status` | Per backend: `ready` (true, false, or null when it cannot be asked), `state`, `summary`, `fix`; whether its server is up; `tools` (how many are listed of how many are on, and short-list entries that match nothing); `read_only_tools`, `allow_list`, `reviewer_allow_list` and `seeded_fault_tools`; jobs the harness is waiting on; calls this session; `seal_feed` (seals recorded in the hub, and the last one refused) |
-| `harness_ask` | "Which tool answers this?" in your own words; up to three tools, each with its input schema, and `how` to call it where the route says (a lane's worktree form for seeded faults). A tool the short list leaves out comes with the `harness_call` that runs it |
+| `harness_status` | Per backend: `ready` (true, false, or null when it cannot be asked), `state`, `summary`, `fix`; whether its server is up; `tools` (how many are listed of how many are on, and short-list entries that match nothing); `tool_ledger` (Contract 1 5-state `PASS\|FAIL\|NOT_INSTALLED\|UNSUPPORTED_ENV\|NOT_RUN`); `coordinator_non_ic`; `read_only_tools`, `allow_list`, `reviewer_allow_list` and `seeded_fault_tools`; jobs the harness is waiting on; calls this session; `seal_feed` (seals recorded in the hub, and the last one refused) |
+| `harness_ask` | "Which tool answers this?" in your own words; up to three tools, each with its input schema, `how` to call it where the route says, and negative-trigger `do_not_use_for` -> `route_to` rerouting. A tool the short list leaves out comes with the `harness_call` that runs it |
 | `harness_call` | Only with a short list: runs a tool that is on but not listed, `{tool, arguments}`, with the same reply and errors as the tool itself |
-| `harness_template` | Role cards (`builder`, `reviewer`, `finisher`, `checker`), a builder's `handback`, a narrowed `review` brief, the `lead`'s loop, with this session's tool names |
+| `harness_template` | All 8 composable Role Kernels (`coordinator`, `scout`, `analyst`, `debugger`, `builder`, `runner`, `critic`, `steward`), `scout_brief`, and legacy cards (`reviewer`, `finisher`, `checker`, `handback`, `review`, `lead`), optionally composed with Relatum `domain_packs` and Chisel Contract 5 `verification_contract` |
 | `harness_lint_brief` | How much a brief makes an agent read: the files it names, about how many tokens (bytes / 4), the largest |
 | `harness_brief` | The brief, read fresh |
 | `harness_init` | Every missing note, board and claim store at once |
@@ -465,7 +462,9 @@ Brief settings added in 0.6.0 (a project's `.mem-harness/harness.json` may set t
 | `nudge_paths` | `.claude/*`, `AGENTS.md`, `CLAUDE.md`, `.mem-harness/*`, `.swarmnotes/*`, `.github/workflows/*`, ... | Path patterns of configuration, rules and agent definitions; `*` matches anything, `/` included |
 | `decision_words` | `decided`, `decision`, `we chose`, `from now on`, `ruled out`, `dead end`, `do not use`, ... | Whole words or phrases, any case, that make a final message "state a decision" (not in a negation, question, quote or report of a kept decision, nor someone else's; the built-in `decision`, `decided` and `do not use` forms only as a decision made here) |
 | `save_paths` | `*/.claude/projects/*/memory/*`, `HANDOFF.md`, `ROADMAP.md`, `DESIGN.md`, `docs/design/*`, `docs/decisions/*`, `docs/adr/*` (and `*/` forms) | Files that keep decisions: an edit to one counts as a save and is never a rules change (0.7.1) |
-| `protected` | `[]` | Files a lead must never brief an edit to (guards, allow-lists, a gate's tables), as path patterns; listed in the brief |
+| `protected` | `[]` | Files that cannot be edited autonomously (guards, allow-lists, gate tables), as path patterns; listed in the brief and actively hard-denied by `pre-tool` + `SubagentStop` |
+| `coordinator_non_ic` | `false` | Optional Non-IC coordinator mode: strips/denies direct file writes by the coordinator/main agent so code edits go through builder subagents |
+| `conditional_activation` | `true` | 0-token conditional root activation: pure non-coding Q&A prompts skip root brief injection (`{}`) while coding/repo prompts activate normally |
 | `context_check` | `true` | Tell each agent once at `templates.plan_tokens` and once at `handback_tokens` |
 | `feed_spend` | `true` | Feed token use to `libellus spend --stdin` at each stop (only where `.libellus` exists) |
 | `ask_handback` | `true` | Ask a builder once for its `Claims:` and `Untested:` lines at its hand-back |
@@ -547,9 +546,13 @@ is on stays one step away:
   `harness_call` is never in an allow-list: it reaches tools that write.
 
 Measured with the built-in config (all 11 backends, profile `lean`):
-`tools/list` is 139,655 bytes for 157 tools; with a twelve-tool list it is
-16,297 bytes for 19 tools (the 12 and the 7 `harness_*` tools). Measured
-again for 0.12.0, with this round's tool releases.
+`tools/list` is ~139.6 KB full; enabling the built-in curated 12-tool shortlist (`"listed_tools": "curated"`, `MEM_HARNESS_SHORTLIST=1`, or `mem-harness used-tools --curated`) cuts `tools/list` by ~85–90% down to ~16–20 KB while activating `harness_call` for every unlisted enabled backend tool.
+
+### Section 2 evolution (v0.13.0)
+
+- **8 composable Role Kernels (`RoleKernel x DomainPack`)**: `coordinator`, `scout` (+ `scout_brief` requiring `verified_absences` probe proof and `git log -S` / `git blame` fallback), `analyst`, `debugger` (5-part `S <- T <- P <- I <- D` root-cause dossier), `builder`, `runner`, `critic` (dual-input `UNTRUSTED INPUT` review, Writer Pushback Duty, Deterministic Disproof Filters `CONFIRMED`/`NEEDS_PROOF`/`HARDENING` capped at `P2`, Round-2 `RESOLVED | PARTIAL | REGRESSED | OPEN` delta scorecard, `PASS`-on-clean, tri-state `simplicity` verdict), and `steward`, composable with Relatum `<id>#<slug>` DomainPacks while preserving legacy cards (`reviewer`, `finisher`, `checker`, `handback`, `review`, `lead`).
+- **Hard enforcement gates**: `pre-tool` actively denies `brief.protected` writes (no longer advisory-only) and Non-IC coordinator writes (`brief.coordinator_non_ic`); `SubagentStop` compares pre/post git snapshot deltas against declared `write_set` fail-closed (catching shell edits missed by editor-only `PreToolUse`); `Chisel` Contract 5 `verification_contract` (`R0`/`R1`/`R2`) is injected identically into `builder`, `runner`, and `critic`/`reviewer` cards; critic dispatch is short-circuited (`critic_invocations == 0`) while `Trammel`/`Chisel` mechanical gates are red; failed or timed-out subagent IDs are marked `DISPOSED` and refused on resume.
+- **Routing, activation & closure**: `routes[].do_not_use_for` + `route_to` negative triggers demote wrong tools and redirect cleanly in `harness_ask`; `brief.conditional_activation` provides 0-token root activation on non-coding prompts; Two-Phase Closure enforces Phase 1 atomic commit strictly before Phase 2 derived index sync; `mem-harness doctor [--json]` checks workspace-local hook/rule shadow copies (`#9`) and emits the Contract 1 5-state `tool_ledger` (`PASS | FAIL | NOT_INSTALLED | UNSUPPORTED_ENV | NOT_RUN`).
 
 ### Where the tools keep their data
 

@@ -1,11 +1,13 @@
 //! The merged compaction brief and Claude Code / Antigravity (AGY) hook handling.
 
+pub mod activate;
 pub mod agy;
 pub mod background;
 pub mod brief;
 pub mod context;
 pub mod drift;
 pub mod first_edit;
+pub mod gates;
 pub mod handback;
 pub mod hook;
 pub mod hub;

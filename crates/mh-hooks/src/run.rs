@@ -510,7 +510,10 @@ mod windows_tests {
         let t = Instant::now();
         let r = run_command(
             "cmd",
-            &["/c", "start /b ping -n 30 127.0.0.1 >nul & echo hi"],
+            &[
+                "/c",
+                "start /b powershell -NoProfile -NonInteractive -Command Start-Sleep 30 >nul & echo hi",
+            ],
             &cwd,
             Duration::from_secs(1),
         )
@@ -533,7 +536,7 @@ mod windows_tests {
         std::fs::write(
             &script,
             format!(
-                "@start /b cmd /c \"ping -n 3 127.0.0.1 >nul & echo x > {}\"\r\n@ping -n 30 127.0.0.1 >nul\r\n",
+                "@start /b cmd /c \"powershell -NoProfile -NonInteractive -Command Start-Sleep 2 >nul & echo x > {}\"\r\n@powershell -NoProfile -NonInteractive -Command Start-Sleep 30 >nul\r\n",
                 marker.display()
             ),
         )

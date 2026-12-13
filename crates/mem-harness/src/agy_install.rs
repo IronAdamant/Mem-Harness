@@ -9,10 +9,11 @@ const AGY_RULES_MD: &str = "\
 You have the `mem-harness` MCP server connected, fronting 11 std-only Rust agent tools with single-owner deduplication and externalized per-project stores.
 
 ## Core Harness Commands
-- **Readiness & active tools**: `harness_status` (or `harness_brief` after `/compact`).
-- **Find the right tool**: `harness_ask` in plain words; use `harness_call` when a project's `listed_tools` hides a tool.
-- **Role cards & templates**: `harness_template` (`builder`, `reviewer`, `finisher`, `checker`, `handback`, `review`, `lead`).
+- **Readiness & active tools**: `harness_status` (includes Contract 1 5-state `tool_ledger` and `harness_brief` after `/compact`).
+- **Find the right tool**: `harness_ask` in plain words (honors `do_not_use_for` / `route_to` negative triggers); use `harness_call` when a project's `listed_tools` hides a tool.
+- **Role Kernels & templates**: `harness_template` supports all 8 Role Kernels (`coordinator`, `scout`, `analyst`, `debugger`, `builder`, `runner`, `critic`, `steward`), `scout_brief`, and legacy cards (`reviewer`, `finisher`, `checker`, `handback`, `review`, `lead`), composable with Relatum `<id>#<slug>` DomainPacks and Chisel Contract 5 `verification_contract`.
 - **Bootstrap missing memory stores**: `harness_init` (most tools also auto-create their store on first write).
+- **Two-Phase Closure**: Complete Phase 1 (atomic product git commit + durable memory) strictly before Phase 2 (derived index sync).
 
 ## Single-Owner Tool Map
 - **Code search, definitions, references, impact**: `stele_*`
@@ -28,8 +29,9 @@ You have the `mem-harness` MCP server connected, fronting 11 std-only Rust agent
 - **Stuck background process watchman**: `vigil_*`
 
 ## AGY Notes
-- Lifecycle hooks (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop`) run the native `mem-harness hook --host agy` binary directly (no Node.js bridge).
+- Full lifecycle parity (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `SubagentStart`, `SubagentStop`, `PreCompact`, `PostCompact`, `Stop`) runs the native `mem-harness hook --host agy` binary directly (no Node.js bridge).
 - After `/compact`, call `harness_brief` to reload current rules, task board, claims, plan state, and open issues.
+- Never place stale workspace-local hook/rule shadow copies in `.gemini/` or `.claude/` that duplicate the installed global bundle (`mem-harness doctor` flags shadow copies).
 ";
 
 /// Quote a binary path for `cmd /c` (Windows) or `sh -c` (Unix) in AGY `hooks.json`.
@@ -58,6 +60,7 @@ fn handler(exe: &str, event: &str, timeout: i64) -> Value {
 /// Build the AGY `hooks.json` object pointing straight at the native binary.
 pub fn agy_hooks_json(exe: &str) -> Value {
     let edit_matcher = mh_hooks::agy::AGY_GATE_MATCHER;
+    let dispatch_matcher = mh_hooks::agy::AGY_DISPATCH_MATCHER;
     let post_matcher = mh_hooks::agy::AGY_POST_TOOL_MATCHER;
     Value::obj(vec![(
         "mem-harness",
@@ -72,10 +75,16 @@ pub fn agy_hooks_json(exe: &str) -> Value {
             ),
             (
                 "PreToolUse",
-                Value::Array(vec![Value::obj(vec![
-                    ("matcher", Value::str(edit_matcher)),
-                    ("hooks", Value::Array(vec![handler(exe, "pre-tool", 10)])),
-                ])]),
+                Value::Array(vec![
+                    Value::obj(vec![
+                        ("matcher", Value::str(edit_matcher)),
+                        ("hooks", Value::Array(vec![handler(exe, "pre-tool", 10)])),
+                    ]),
+                    Value::obj(vec![
+                        ("matcher", Value::str(dispatch_matcher)),
+                        ("hooks", Value::Array(vec![handler(exe, "pre-tool", 10)])),
+                    ]),
+                ]),
             ),
             (
                 "PostToolUse",
@@ -83,6 +92,22 @@ pub fn agy_hooks_json(exe: &str) -> Value {
                     ("matcher", Value::str(post_matcher)),
                     ("hooks", Value::Array(vec![handler(exe, "post-tool", 10)])),
                 ])]),
+            ),
+            (
+                "SubagentStart",
+                Value::Array(vec![handler(exe, "subagent-start", 15)]),
+            ),
+            (
+                "SubagentStop",
+                Value::Array(vec![handler(exe, "subagent-stop", 15)]),
+            ),
+            (
+                "PreCompact",
+                Value::Array(vec![handler(exe, "pre-compact", 10)]),
+            ),
+            (
+                "PostCompact",
+                Value::Array(vec![handler(exe, "post-compact", 30)]),
             ),
             ("Stop", Value::Array(vec![handler(exe, "stop", 15)])),
         ]),
@@ -150,18 +175,24 @@ mod tests {
         );
         let hooks =
             mh_json::parse(&std::fs::read_to_string(dir.join("hooks.json")).unwrap()).unwrap();
-        assert!(hooks
-            .get("mem-harness")
-            .and_then(|h| h.get("PreInvocation"))
-            .is_some());
-        assert!(hooks
-            .get("mem-harness")
-            .and_then(|h| h.get("PreToolUse"))
-            .is_some());
-        assert!(hooks
-            .get("mem-harness")
-            .and_then(|h| h.get("PostToolUse"))
-            .is_some());
+        let mh = hooks.get("mem-harness").unwrap();
+        for ev in [
+            "SessionStart",
+            "PreInvocation",
+            "PreToolUse",
+            "PostToolUse",
+            "SubagentStart",
+            "SubagentStop",
+            "PreCompact",
+            "PostCompact",
+            "Stop",
+        ] {
+            assert!(mh.get(ev).is_some(), "missing AGY lifecycle event {ev}");
+        }
+        assert_eq!(
+            plugin.get("version").and_then(Value::as_str),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
         assert!(!dir.join("mcp_config.json").exists());
         assert!(dir.join("rules").join("AGENTS.md").is_file());
         let _ = std::fs::remove_dir_all(&dir);

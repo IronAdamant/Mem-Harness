@@ -83,6 +83,9 @@ mod win {
     pub const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
     pub const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
     pub const HANDLE_FLAG_INHERIT: u32 = 1;
+    pub const PROCESS_TERMINATE: u32 = 0x0001;
+    pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    pub const STILL_ACTIVE: u32 = 259;
     /// STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE: (DWORD)-10, -11, -12.
     pub const STD_HANDLES: [u32; 3] = [0xFFFF_FFF6, 0xFFFF_FFF5, 0xFFFF_FFF4];
 
@@ -104,6 +107,9 @@ mod win {
         ) -> BOOL;
         pub fn AssignProcessToJobObject(job: HANDLE, process: HANDLE) -> BOOL;
         pub fn TerminateJobObject(job: HANDLE, exit_code: u32) -> BOOL;
+        pub fn OpenProcess(access: u32, inherit: BOOL, pid: u32) -> HANDLE;
+        pub fn GetExitCodeProcess(process: HANDLE, exit_code: *mut u32) -> BOOL;
+        pub fn TerminateProcess(process: HANDLE, exit_code: u32) -> BOOL;
         pub fn CloseHandle(handle: HANDLE) -> BOOL;
         pub fn GetStdHandle(which: u32) -> HANDLE;
         pub fn SetHandleInformation(handle: HANDLE, mask: u32, flags: u32) -> BOOL;
@@ -311,7 +317,62 @@ pub fn signal(pid: u32, sig: i32) -> bool {
 
 /// Is a process with this id alive (or a zombie not yet reaped)?
 pub fn alive(pid: u32) -> bool {
-    signal(pid, 0)
+    #[cfg(unix)]
+    {
+        signal(pid, 0)
+    }
+    #[cfg(windows)]
+    {
+        if pid == 0 {
+            return false;
+        }
+        // SAFETY: OpenProcess returns null or a valid handle closed before returning.
+        unsafe {
+            let h = win::OpenProcess(win::PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return false;
+            }
+            let mut code: u32 = 0;
+            let ok = win::GetExitCodeProcess(h, &mut code) != 0;
+            win::CloseHandle(h);
+            ok && code == win::STILL_ACTIVE
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+/// Force-terminate a single process by PID (`SIGKILL` on Unix,
+/// `TerminateProcess` on Windows). Returns `false` if already gone or denied.
+pub fn terminate_pid(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        signal(pid, SIGKILL)
+    }
+    #[cfg(windows)]
+    {
+        if pid == 0 {
+            return false;
+        }
+        // SAFETY: OpenProcess returns null or a valid handle closed before returning.
+        unsafe {
+            let h = win::OpenProcess(win::PROCESS_TERMINATE, 0, pid);
+            if h.is_null() {
+                return false;
+            }
+            let ok = win::TerminateProcess(h, 1) != 0;
+            win::CloseHandle(h);
+            ok
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        false
+    }
 }
 
 /// Linux only: make this process the reaper of its orphaned descendants,
@@ -544,7 +605,7 @@ mod windows_tests {
         let mut child = Command::new("cmd")
             .args([
                 "/c",
-                "start /b ping -n 30 127.0.0.1 >nul & ping -n 30 127.0.0.1 >nul",
+                "start /b powershell -NoProfile -NonInteractive -Command Start-Sleep 30 >nul & powershell -NoProfile -NonInteractive -Command Start-Sleep 30 >nul",
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -562,9 +623,16 @@ mod windows_tests {
     #[test]
     fn drop_ends_what_is_left() {
         let job = Job::new(true).expect("job");
-        let mut child = Command::new("ping")
-            .args(["-n", "30", "127.0.0.1"])
+        let mut child = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep 30",
+            ])
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()
             .unwrap();
         assert!(job.assign(&child));

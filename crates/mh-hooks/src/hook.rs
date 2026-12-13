@@ -213,6 +213,107 @@ fn session_of(v: &Value) -> &str {
         .trim()
 }
 
+fn prompt_of(v: &Value) -> Option<&str> {
+    ["prompt", "lastUserInput", "user_prompt"]
+        .iter()
+        .find_map(|k| v.get(k).and_then(Value::as_str).map(str::trim))
+        .filter(|s| !s.is_empty())
+}
+
+fn domain_packs_of(v: &Value) -> Vec<String> {
+    for k in ["domain_packs", "domainPacks", "playbooks"] {
+        if let Some(arr) = v.get(k).and_then(Value::as_array) {
+            return arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+fn check_subagent_scope(
+    cfg: &Config,
+    project: &Path,
+    v: &Value,
+    session: &str,
+    id: &str,
+    deps: &Deps,
+) -> Option<String> {
+    let ws = crate::gates::extract_write_set(v)
+        .or_else(|| crate::gates::load_write_set(&deps.state, session, id));
+    if ws.is_none() && cfg.brief.protected.is_empty() {
+        return None;
+    }
+    let timeout = Duration::from_secs(cfg.brief.command_timeout_s.max(1));
+    let base_file = crate::gates::scope_baseline_file(&deps.state, session, id);
+    let before = crate::snapshot::load_scope_baseline(&base_file);
+    let mut mutated_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    if let Some((now_snap, now_files)) =
+        crate::snapshot::take_with_files(project, timeout, deps.run)
+    {
+        for p in crate::snapshot::mutated_paths(
+            before.as_ref().map(|(s, _)| s),
+            before.as_ref().map(|(_, f)| f),
+            &now_snap,
+            &now_files,
+            project,
+            timeout,
+            deps.run,
+        ) {
+            mutated_set.insert(p);
+        }
+    }
+    let field = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").trim();
+    let tpath = if !field("agent_transcript_path").is_empty() {
+        field("agent_transcript_path")
+    } else {
+        field("transcript_path")
+    };
+    if !tpath.is_empty() {
+        if let Ok(raw) = std::fs::read_to_string(tpath) {
+            let turn = crate::memory::last_turn(&raw, &cfg.brief);
+            for p in turn.paths {
+                let rel = crate::memory::relative_path(project, &p);
+                if !rel.is_empty() {
+                    mutated_set.insert(rel);
+                }
+            }
+        }
+    }
+    let mutated: Vec<String> = mutated_set.into_iter().collect();
+    let (prot_hits, scope_hits) = crate::gates::check_mutated_scope(cfg, ws.as_deref(), &mutated);
+    if prot_hits.is_empty() && scope_hits.is_empty() {
+        crate::gates::clear_write_set(&deps.state, session, id);
+        let _ = std::fs::remove_file(&base_file);
+        return None;
+    }
+    let mut msg = Vec::new();
+    if !prot_hits.is_empty() {
+        msg.push(format!(
+            "brief.protected file(s) mutated: {}",
+            prot_hits.join(", ")
+        ));
+    }
+    if !scope_hits.is_empty() {
+        let allowed = ws
+            .as_deref()
+            .map(|w| w.join(", "))
+            .unwrap_or_else(|| "(none)".into());
+        msg.push(format!(
+            "out-of-scope write_set mutation(s): {} (allowed write_set: [{allowed}])",
+            scope_hits.join(", ")
+        ));
+    }
+    Some(format!(
+        "Mem-Harness (fail-closed SubagentStop scope check): {}. Revert unauthorized changes or report the violation to the coordinator.",
+        msg.join("; ")
+    ))
+}
+
 /// Where the main agent's stop leaves its note for the next prompt: the
 /// session's state folder. `None` without a session id.
 fn note_path(v: &Value, deps: &Deps) -> Option<PathBuf> {
@@ -293,6 +394,14 @@ fn post_tool(cfg: &Config, project: &Path, stdin: &str, deps: &Deps) -> String {
         let (session, kind) = (field("session_id"), field("agent_type"));
         crate::quiet::seen(&deps.state, session, agent, kind, deps.now);
     }
+    crate::gates::observe_post_tool(&deps.state, deps.harness.as_deref(), &v);
+    let timeout = Duration::from_secs(cfg.brief.command_timeout_s.max(1));
+    parts.extend(crate::gates::two_phase_closure_note(
+        field("tool_name"),
+        project,
+        timeout,
+        deps.run,
+    ));
     crate::handback::after_tool(cfg, project, &deps.state, &v, deps.now);
     parts.extend(crate::first_edit::after_tool(
         cfg,
@@ -422,18 +531,27 @@ fn hook_reply(
     deps: &Deps,
 ) -> Result<String, String> {
     match event {
-        "session-start" => Ok(output(
-            "SessionStart",
-            &session_start(cfg, project, stdin, deps),
-        )),
+        "session-start" => {
+            let v = mh_json::parse(stdin.trim()).unwrap_or(Value::Null);
+            if !crate::activate::should_activate(cfg, prompt_of(&v)) {
+                return Ok("{}".to_string());
+            }
+            Ok(output(
+                "SessionStart",
+                &session_start(cfg, project, stdin, deps),
+            ))
+        }
         // UserPromptSubmit: a new turn of the main agent. It says only what
         // the harness itself has to say (jobs that ended, quiet sub-agents),
         // and never fails.
         // The note a decision-only stop left is said here, once, as
         // context: it costs no request of its own.
         "prompt-submit" => {
-            record_baseline(cfg, project, stdin, false);
             let v = mh_json::parse(stdin.trim()).unwrap_or(Value::Null);
+            if !crate::activate::should_activate(cfg, prompt_of(&v)) {
+                return Ok("{}".to_string());
+            }
+            record_baseline(cfg, project, stdin, false);
             let note = note_path(&v, deps).and_then(|p| crate::memory::take_note(&p));
             let parts: Vec<String> = main_news(cfg, project, &v, deps)
                 .into_iter()
@@ -458,7 +576,49 @@ fn hook_reply(
         "post-tool" => Ok(post_tool(cfg, project, stdin, deps)),
         "subagent-start" => {
             let name = subagent_from(stdin)?;
+            let v = mh_json::parse(stdin.trim()).unwrap_or(Value::Null);
+            let session = session_of(&v);
+            let kind = v
+                .get("agent_type")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let id = v.get("agent_id").and_then(Value::as_str).unwrap_or("");
+            if let Some(why) = crate::gates::disposed_reason(&deps.state, session, id) {
+                return Ok(output(
+                    "SubagentStart",
+                    &format!(
+                        "STOP: Subagent `{id}` is {why} and must never be resumed. Exit immediately; the coordinator must spawn a fresh Gen-2 clean-slate subagent with a FailureCapsule."
+                    ),
+                ));
+            }
+            if crate::gates::is_critic_role(cfg, &kind) {
+                if let Some(red_why) =
+                    crate::gates::mechanical_gates_red(&deps.state, session, project)
+                {
+                    return Ok(output(
+                        "SubagentStart",
+                        &format!(
+                            "STOP (Mechanical critic short-circuit, critic_invocations == 0): Trammel/Chisel mechanical gates are red ({red_why}). Do NOT perform prose review; exit immediately so mechanical gates can be fixed first."
+                        ),
+                    ));
+                }
+                crate::gates::note_critic_invocation(&deps.state, session);
+            }
             record_baseline(cfg, project, stdin, true);
+            let ws = crate::gates::extract_write_set(&v);
+            if let Some(ref patterns) = ws {
+                crate::gates::save_write_set(&deps.state, session, id, patterns);
+            }
+            if ws.is_some() || !cfg.brief.protected.is_empty() {
+                let timeout = Duration::from_secs(cfg.brief.command_timeout_s.max(1));
+                if let Some((snap, files)) =
+                    crate::snapshot::take_with_files(project, timeout, deps.run)
+                {
+                    let base = crate::gates::scope_baseline_file(&deps.state, session, id);
+                    crate::snapshot::save_scope_baseline(&base, &snap, &files);
+                }
+            }
             let saved = deps
                 .harness
                 .as_ref()
@@ -469,13 +629,6 @@ fn hook_reply(
                 ready_age: saved.as_ref().map(|(_, age)| *age),
                 ..Extras::default()
             };
-            let v = mh_json::parse(stdin.trim()).unwrap_or(Value::Null);
-            let kind = v
-                .get("agent_type")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            let id = v.get("agent_id").and_then(Value::as_str).unwrap_or("");
             // A builder's start time: its hand-back check counts only the
             // hub seals made after it.
             if cfg.brief.save_handbacks
@@ -483,14 +636,26 @@ fn hook_reply(
                     && crate::hub::backend(cfg).is_some()
                     && cfg.templates.role_for(&kind) == Some("builder"))
             {
-                crate::quiet::started(&deps.state, session_of(&v), id, deps.now);
+                crate::quiet::started(&deps.state, session, id, deps.now);
             }
             if cfg.brief.quiet_minutes > 0 {
-                crate::quiet::seen(&deps.state, session_of(&v), id, &kind, deps.now);
+                crate::quiet::seen(&deps.state, session, id, &kind, deps.now);
             }
-            let card = crate::start::role_card(cfg, deps.harness.as_deref(), &kind)
-                .map(|c| format!("{c}\n\n"))
-                .unwrap_or_default();
+            let domain_packs = domain_packs_of(&v);
+            let contract = crate::gates::load_verification_contract(
+                project,
+                deps.harness.as_deref(),
+                Some(&v),
+            );
+            let card = crate::start::role_card_composed(
+                cfg,
+                deps.harness.as_deref(),
+                &kind,
+                &domain_packs,
+                contract.as_ref(),
+            )
+            .map(|c| format!("{c}\n\n"))
+            .unwrap_or_default();
             let head = format!("{}\n\n{card}", identity_line(&name));
             // The brief takes the room the identity line and card leave.
             let extras = Extras {
@@ -505,7 +670,7 @@ fn hook_reply(
         }
         "pre-compact" => Ok(crate::memory::pre_compact_instructions()),
         "post-compact" => {
-            let report = crate::memory::post_compact(cfg, project, stdin, &crate::run_command)?;
+            let report = crate::memory::post_compact(cfg, project, stdin, deps.run)?;
             if !report.is_empty() {
                 eprintln!("mem-harness post-compact: {report}");
             }
@@ -528,8 +693,10 @@ fn hook_reply(
         }
         "subagent-stop" => {
             let v = mh_json::parse(stdin.trim()).unwrap_or(Value::Null);
+            let session = session_of(&v);
             let id = v.get("agent_id").and_then(Value::as_str).unwrap_or("");
-            let started = crate::quiet::start_of(&deps.state, session_of(&v), id);
+            let kind = v.get("agent_type").and_then(Value::as_str).unwrap_or("");
+            let started = crate::quiet::start_of(&deps.state, session, id);
             // The hand-back first: saved to disk, and the report it holds is
             // what the stop check reads (after a SubagentHandback call the
             // final message is only the closing text).
@@ -540,22 +707,42 @@ fn hook_reply(
                 match crate::handback::at_stop(cfg, project, &deps.state, &v, deps.now, deps.run) {
                     crate::handback::AtStop::Interim(tasks) => {
                         if cfg.brief.quiet_minutes > 0 {
-                            let kind = v.get("agent_type").and_then(Value::as_str).unwrap_or("");
-                            crate::quiet::waiting(
-                                &deps.state,
-                                session_of(&v),
-                                id,
-                                kind,
-                                &tasks,
-                                deps.now,
-                            );
+                            crate::quiet::waiting(&deps.state, session, id, kind, &tasks, deps.now);
                         }
                         feed_spend(cfg, project, stdin, true, deps);
                         return Ok("{}".to_string());
                     }
                     crate::handback::AtStop::Final(r) => r,
                 };
-            crate::quiet::gone(&deps.state, session_of(&v), id);
+            let agent = subagent_name(kind, id);
+            let failed_reason = crate::gates::failed_stop_reason(&v);
+            if let Some(ref why) = failed_reason {
+                crate::gates::mark_disposed(&deps.state, session, id, why);
+                let label = if kind.is_empty() { "subagent" } else { kind };
+                crate::handback::tell_lead(
+                    &deps.state,
+                    session,
+                    &format!(
+                        "- `{agent}` ({label}, agent id {id}) marked DISPOSED ({why}); never resume this session ID — spawn a fresh Gen-2 clean-slate subagent with a FailureCapsule."
+                    ),
+                );
+            }
+            if let Some(scope_err) = check_subagent_scope(cfg, project, &v, session, id, deps) {
+                let label = if kind.is_empty() { "subagent" } else { kind };
+                crate::handback::tell_lead(
+                    &deps.state,
+                    session,
+                    &format!("- `{agent}` ({label}, agent id {id}): {scope_err}"),
+                );
+                if failed_reason.is_none() {
+                    return Ok(Value::obj(vec![
+                        ("decision", Value::str("block")),
+                        ("reason", Value::str(scope_err)),
+                    ])
+                    .to_json());
+                }
+            }
+            crate::quiet::gone(&deps.state, session, id);
             feed_spend(cfg, project, stdin, true, deps);
             let input = match report {
                 Some(r) => {
@@ -568,7 +755,7 @@ fn hook_reply(
             let out =
                 crate::memory::stop_with(cfg, project, &input, true, deps.run, None, started)?;
             if out == "{}" {
-                crate::handback::done(&deps.state, session_of(&v), id);
+                crate::handback::done(&deps.state, session, id);
             }
             Ok(out)
         }

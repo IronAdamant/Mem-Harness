@@ -352,10 +352,28 @@ pub fn tool_on_in(cfg: &Config, harness: Option<&Path>, exposed: &str) -> bool {
 /// "hand back now" from the harness is to be done at once
 /// (`brief.context_check`). No line states a context figure.
 pub fn role_card(cfg: &Config, harness: Option<&Path>, agent_type: &str) -> Option<String> {
+    role_card_composed(cfg, harness, agent_type, &[], None)
+}
+
+/// [`role_card`] composed with optional Relatum `<id>#<slug>` DomainPack IDs
+/// and an optional shared Chisel `verification_contract` (Contract 5).
+pub fn role_card_composed(
+    cfg: &Config,
+    harness: Option<&Path>,
+    agent_type: &str,
+    domain_packs: &[String],
+    contract: Option<&mh_core::contract::VerificationContract>,
+) -> Option<String> {
     let kind = cfg.templates.role_for(agent_type)?;
     let (text, named) = cfg
         .templates
-        .fill_named(kind, &|t| tool_on_in(cfg, harness, t))
+        .compose_named(
+            kind,
+            &|t| tool_on_in(cfg, harness, t),
+            domain_packs,
+            contract,
+            cfg.brief.coordinator_non_ic,
+        )
         .ok()?;
     if text.trim().is_empty() {
         return None;

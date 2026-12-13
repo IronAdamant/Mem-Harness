@@ -151,15 +151,37 @@ pub fn gate(cfg: &Config, project: &Path, stdin: &str, state: &Path, run: &Runne
     let Ok(v) = mh_json::parse(stdin.trim()) else {
         return "{}".to_string();
     };
+    // 1. Subagent dispatch/resume gates (DISPOSED session ban & mechanical critic short-circuit).
+    if let Some(reason) = crate::gates::check_dispatch_gate(cfg, project, state, &v) {
+        return deny(&reason);
+    }
     let tool = v.get("tool_name").and_then(Value::as_str).unwrap_or("");
-    if !GATE_TOOLS.contains(&tool) {
+    let is_edit = GATE_TOOLS.contains(&tool) || cfg.brief.edit_tools.iter().any(|t| t == tool);
+    if !is_edit {
         return "{}".to_string();
     }
-    let Some(program) = program(cfg) else {
-        return "{}".to_string();
-    };
+    // 2. Optional Non-IC coordinator mode: strip/deny direct file writes for coordinator/main.
+    if cfg.brief.coordinator_non_ic {
+        let agent_id = v
+            .get("agent_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let agent_type = v
+            .get("agent_type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let is_coord =
+            agent_id.is_empty() || cfg.templates.role_for(agent_type) == Some("coordinator");
+        if is_coord {
+            return deny(
+                "Non-IC coordinator mode: direct file writes are stripped; delegate code edits to a builder subagent.",
+            );
+        }
+    }
     let input = v.get("tool_input");
-    let path = ["file_path", "notebook_path"]
+    let path = ["file_path", "notebook_path", "path"]
         .iter()
         .find_map(|k| input.and_then(|i| i.get(k)).and_then(Value::as_str))
         .map(str::trim)
@@ -167,16 +189,25 @@ pub fn gate(cfg: &Config, project: &Path, stdin: &str, state: &Path, run: &Runne
     if path.is_empty() {
         return "{}".to_string();
     }
+    let cwd = v.get("cwd").and_then(Value::as_str).unwrap_or("").trim();
+    let (root, file) = project::file_root(Path::new(path), Path::new(cwd), project);
+    // 3. Actively enforce brief.protected (hard deny, even if no hub backend is configured).
+    if let Some((pat, rel)) = crate::protect::matched_pattern(cfg, &root, &file)
+        .or_else(|| crate::protect::matched_pattern(cfg, project, &file))
+    {
+        return deny(&format!(
+            "{rel}: blocked by brief.protected (`{pat}`); protected files cannot be edited autonomously."
+        ));
+    }
+    let Some(program) = program(cfg) else {
+        return "{}".to_string();
+    };
     let session = v
         .get("session_id")
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim();
     let agent = agent_of(cfg, &v);
-    // The file's own project, not the session's: a session in repo A that
-    // writes into repo B is checked against B's plan and locks.
-    let cwd = v.get("cwd").and_then(Value::as_str).unwrap_or("").trim();
-    let (root, file) = project::file_root(Path::new(path), Path::new(cwd), project);
     let mut args: Vec<String> = vec![
         "gate".into(),
         "--agent-id".into(),
@@ -215,8 +246,15 @@ pub fn gate(cfg: &Config, project: &Path, stdin: &str, state: &Path, run: &Runne
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|r| !r.is_empty())
-            .unwrap_or("CoordinationHub denies this write");
-        return deny(reason);
+            .map(str::to_string)
+            .or_else(|| {
+                answer
+                    .as_ref()
+                    .and_then(|a| a.get("scope_violation"))
+                    .map(|sv| format!("scope_violation: {}", sv.to_json()))
+            })
+            .unwrap_or_else(|| "CoordinationHub denies this write".to_string());
+        return deny(&reason);
     }
     allow_warning(
         state,

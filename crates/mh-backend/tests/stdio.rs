@@ -588,15 +588,10 @@ fn alive(pid: i64) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// Is a process with this pid still there (`tasklist`)?
+/// Is a process with this pid still there (`mh_sys::alive`)?
 #[cfg(windows)]
 fn alive(pid: i64) -> bool {
-    let out = std::process::Command::new("tasklist")
-        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
-        .stderr(std::process::Stdio::null())
-        .output()
-        .unwrap();
-    String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
+    u32::try_from(pid).is_ok_and(mh_sys::alive)
 }
 
 /// Drop the backend and check the server is gone.

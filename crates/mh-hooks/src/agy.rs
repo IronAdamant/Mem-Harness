@@ -20,6 +20,9 @@ use std::path::{Path, PathBuf};
 pub const AGY_GATE_MATCHER: &str =
     "write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content";
 
+/// PreToolUse matcher for AGY subagent dispatch/resume tools (DISPOSED & critic short-circuit).
+pub const AGY_DISPATCH_MATCHER: &str = "invoke_subagent|swarm|Agent|Task";
+
 /// PostToolUse matcher for AGY file-editing tools plus `run_command` (for Chisel capture).
 pub const AGY_POST_TOOL_MATCHER: &str =
     "write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|run_command";
@@ -34,6 +37,11 @@ pub fn is_agy_payload(stdin: &str) -> bool {
         || v.get("toolCall").is_some()
         || v.get("invocationNum").is_some()
         || v.get("terminationReason").is_some()
+        || v.get("subagentId").is_some()
+        || v.get("subagentType").is_some()
+        || v.get("compactSummary").is_some()
+        || v.get("agentTranscriptPath").is_some()
+        || v.get("continuationActive").is_some()
 }
 
 /// Extracts the workspace/project directory from an AGY hook stdin payload.
@@ -203,7 +211,57 @@ fn base_claude_stdin(v: &Value, project: &Path) -> Vec<(&'static str, Value)> {
     if !transcript.is_empty() {
         fields.push(("transcript_path", Value::str(transcript)));
     }
+    let agent_id = ["agentId", "subagentId", "agent_id"]
+        .iter()
+        .map(|k| field_str(v, k))
+        .find(|s| !s.is_empty())
+        .unwrap_or("");
+    if !agent_id.is_empty() {
+        fields.push(("agent_id", Value::str(agent_id)));
+    }
+    let agent_type = ["agentType", "subagentType", "agent_type"]
+        .iter()
+        .map(|k| field_str(v, k))
+        .find(|s| !s.is_empty())
+        .unwrap_or("");
+    if !agent_type.is_empty() {
+        fields.push(("agent_type", Value::str(agent_type)));
+    }
     fields
+}
+
+fn copy_opt_field(
+    v: &Value,
+    src_keys: &[&str],
+    dst: &'static str,
+    fields: &mut Vec<(&'static str, Value)>,
+) {
+    for k in src_keys {
+        if let Some(val) = v.get(k) {
+            if !val.is_null() {
+                fields.push((dst, val.clone()));
+                return;
+            }
+        }
+    }
+}
+
+fn agy_stop_reply(out: &str) -> String {
+    let Ok(res) = mh_json::parse(out.trim()) else {
+        return allow_decision();
+    };
+    if res.get("decision").and_then(Value::as_str) == Some("block") {
+        let why = res
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("Mem-Harness requested a follow-up before stopping.");
+        return Value::obj(vec![
+            ("decision", Value::str("continue")),
+            ("reason", Value::str(why)),
+        ])
+        .to_json();
+    }
+    allow_decision()
 }
 
 /// Handle one AGY hook event and return strict AGY protojson for stdout.
@@ -245,6 +303,7 @@ pub fn run_agy_hook_with(
         "session-start" => {
             let mut fields = base_claude_stdin(&v, project);
             fields.push(("source", Value::str("startup")));
+            copy_opt_field(&v, &["prompt", "lastUserInput", "userPrompt"], "prompt", &mut fields);
             let translated = Value::obj(fields).to_json();
             let out = hook::run_hook_with(cfg, project, "session-start", &translated, deps)?;
             Ok(extract_additional_context(&out)
@@ -252,13 +311,19 @@ pub fn run_agy_hook_with(
                 .unwrap_or_else(|| "{}".to_string()))
         }
         "pre-invocation" | "prompt-submit" => {
-            let mut parts = drain_queue(&deps.state, session);
             let inv = v.get("invocationNum").and_then(Value::as_i64).unwrap_or(0);
+            let prompt = ["lastUserInput", "prompt", "userPrompt"]
+                .iter()
+                .map(|k| field_str(&v, k))
+                .find(|s| !s.is_empty());
+            if inv == 0 && !crate::activate::should_activate(cfg, prompt) {
+                return Ok("{}".to_string());
+            }
+            let mut parts = drain_queue(&deps.state, session);
             if inv == 0 {
                 let mut fields = base_claude_stdin(&v, project);
-                let prompt = field_str(&v, "lastUserInput");
-                if !prompt.is_empty() {
-                    fields.push(("prompt", Value::str(prompt)));
+                if let Some(p) = prompt {
+                    fields.push(("prompt", Value::str(p)));
                 }
                 let translated = Value::obj(fields).to_json();
                 let out = hook::run_hook_with(cfg, project, "prompt-submit", &translated, deps)?;
@@ -279,16 +344,27 @@ pub fn run_agy_hook_with(
                 .and_then(Value::as_str)
                 .unwrap_or("");
             let mapped = map_tool_name(raw_name);
-            let path = extract_file_path(tc.and_then(|t| t.get("args")));
-            if path.is_empty() || (mapped != "Write" && mapped != "Edit") {
-                return Ok(allow_decision());
-            }
+            let is_dispatch = crate::gates::DISPATCH_TOOLS.contains(&raw_name)
+                || crate::gates::DISPATCH_TOOLS.contains(&mapped.as_str());
             let mut fields = base_claude_stdin(&v, project);
-            fields.push(("tool_name", Value::str(mapped)));
-            fields.push((
-                "tool_input",
-                Value::obj(vec![("file_path", Value::str(path))]),
-            ));
+            if is_dispatch {
+                fields.push(("tool_name", Value::str(raw_name)));
+                let args = tc
+                    .and_then(|t| t.get("args"))
+                    .cloned()
+                    .unwrap_or_else(|| Value::obj(vec![]));
+                fields.push(("tool_input", args));
+            } else {
+                let path = extract_file_path(tc.and_then(|t| t.get("args")));
+                if path.is_empty() || (mapped != "Write" && mapped != "Edit") {
+                    return Ok(allow_decision());
+                }
+                fields.push(("tool_name", Value::str(mapped)));
+                fields.push((
+                    "tool_input",
+                    Value::obj(vec![("file_path", Value::str(path))]),
+                ));
+            }
             let translated = Value::obj(fields).to_json();
             let out = hook::run_hook_with(cfg, project, "pre-tool", &translated, deps)?;
             let Ok(res) = mh_json::parse(out.trim()) else {
@@ -304,7 +380,7 @@ pub fn run_agy_hook_with(
                     .get("hookSpecificOutput")
                     .and_then(|h| h.get("permissionDecisionReason"))
                     .and_then(Value::as_str)
-                    .unwrap_or("Blocked by Mem-Harness CoordinationHub write gate.");
+                    .unwrap_or("Blocked by Mem-Harness gate.");
                 return Ok(Value::obj(vec![
                     ("decision", Value::str("deny")),
                     ("reason", Value::str(reason)),
@@ -352,11 +428,91 @@ pub fn run_agy_hook_with(
                     Value::obj(vec![("file_path", Value::str(path))]),
                 ));
             }
+            copy_opt_field(
+                &v,
+                &["toolResponse", "toolResult", "tool_response", "result"],
+                "tool_response",
+                &mut fields,
+            );
+            copy_opt_field(&v, &["isError", "is_error"], "is_error", &mut fields);
             let translated = Value::obj(fields).to_json();
             let out = hook::run_hook_with(cfg, project, "post-tool", &translated, deps)?;
             if let Some(ctx) = extract_additional_context(&out) {
                 enqueue(&deps.state, session, &ctx);
             }
+            Ok("{}".to_string())
+        }
+        "subagent-start" => {
+            let mut fields = base_claude_stdin(&v, project);
+            copy_opt_field(&v, &["writeSet", "write_set", "scope"], "write_set", &mut fields);
+            copy_opt_field(
+                &v,
+                &["domainPacks", "domain_packs", "playbooks"],
+                "domain_packs",
+                &mut fields,
+            );
+            copy_opt_field(
+                &v,
+                &["verificationContract", "verification_contract"],
+                "verification_contract",
+                &mut fields,
+            );
+            let translated = Value::obj(fields).to_json();
+            let out = hook::run_hook_with(cfg, project, "subagent-start", &translated, deps)?;
+            Ok(extract_additional_context(&out)
+                .map(|t| inject_system_message(&t))
+                .unwrap_or_else(|| "{}".to_string()))
+        }
+        "subagent-stop" => {
+            let mut fields = base_claude_stdin(&v, project);
+            copy_opt_field(
+                &v,
+                &["agentTranscriptPath", "agent_transcript_path"],
+                "agent_transcript_path",
+                &mut fields,
+            );
+            copy_opt_field(
+                &v,
+                &["lastAssistantMessage", "last_assistant_message"],
+                "last_assistant_message",
+                &mut fields,
+            );
+            copy_opt_field(
+                &v,
+                &["terminationReason", "termination_reason"],
+                "termination_reason",
+                &mut fields,
+            );
+            copy_opt_field(
+                &v,
+                &["continuationActive", "stop_hook_active"],
+                "stop_hook_active",
+                &mut fields,
+            );
+            copy_opt_field(&v, &["failed"], "failed", &mut fields);
+            copy_opt_field(&v, &["timedOut", "timed_out"], "timed_out", &mut fields);
+            copy_opt_field(&v, &["exitCode", "exit_code"], "exit_code", &mut fields);
+            copy_opt_field(&v, &["status"], "status", &mut fields);
+            copy_opt_field(&v, &["writeSet", "write_set", "scope"], "write_set", &mut fields);
+            let translated = Value::obj(fields).to_json();
+            let out = hook::run_hook_with(cfg, project, "subagent-stop", &translated, deps)?;
+            Ok(agy_stop_reply(&out))
+        }
+        "pre-compact" => {
+            let translated = Value::obj(base_claude_stdin(&v, project)).to_json();
+            let out = hook::run_hook_with(cfg, project, "pre-compact", &translated, deps)?;
+            Ok(inject_system_message(&out))
+        }
+        "post-compact" => {
+            let mut fields = base_claude_stdin(&v, project);
+            copy_opt_field(
+                &v,
+                &["compactSummary", "compact_summary", "summary"],
+                "compact_summary",
+                &mut fields,
+            );
+            let translated = Value::obj(fields).to_json();
+            let _ = hook::run_hook_with(cfg, project, "post-compact", &translated, deps)?;
             Ok("{}".to_string())
         }
         "stop" => {
@@ -372,24 +528,10 @@ pub fn run_agy_hook_with(
             fields.push(("stop_hook_active", Value::Bool(active)));
             let translated = Value::obj(fields).to_json();
             let out = hook::run_hook_with(cfg, project, "stop", &translated, deps)?;
-            let Ok(res) = mh_json::parse(out.trim()) else {
-                return Ok(allow_decision());
-            };
-            if res.get("decision").and_then(Value::as_str) == Some("block") {
-                let why = res
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Mem-Harness requested a follow-up before stopping.");
-                return Ok(Value::obj(vec![
-                    ("decision", Value::str("continue")),
-                    ("reason", Value::str(why)),
-                ])
-                .to_json());
-            }
-            Ok(allow_decision())
+            Ok(agy_stop_reply(&out))
         }
         other => Err(format!(
-            "unknown AGY hook event \"{other}\"; use session-start, pre-invocation, pre-tool, post-tool or stop"
+            "unknown AGY hook event \"{other}\"; use session-start, pre-invocation, pre-tool, post-tool, subagent-start, subagent-stop, pre-compact, post-compact or stop"
         )),
     }
 }

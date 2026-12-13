@@ -305,7 +305,7 @@ pub fn to_json(list: &[Readiness]) -> Value {
 mod version_tests {
     use super::*;
 
-    /// The nine tools' real `--version` outputs (round 3 builds).
+    /// The suite tools' real `--version` outputs (round 3 builds).
     #[test]
     fn versions_are_read_from_json_before_the_first_number() {
         let out = |s: &str| CmdOut {

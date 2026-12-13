@@ -110,40 +110,113 @@ pub fn ask(
             out.push(answer(token, "named in the question", "", def, false));
         }
     }
+    enum Candidate {
+        Route(usize),
+        Redirect {
+            target: String,
+            from: String,
+            pattern: String,
+        },
+    }
     let q = words(question);
     let qtext = question.to_lowercase();
-    let mut scored: Vec<(usize, usize)> = cfg
-        .routes
-        .iter()
-        .enumerate()
-        .map(|(i, r)| {
-            let best = std::iter::once(&r.question)
-                .chain(&r.phrases)
-                .map(|p| score(&q, &qtext, p))
-                .max()
-                .unwrap_or(0);
-            (best, i)
-        })
-        .filter(|(s, _)| *s >= 2)
-        .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-    let top = scored.first().map(|s| s.0).unwrap_or(0);
-    'routes: for (s, i) in &scored {
+    let mut ranked: Vec<(usize, usize, Candidate)> = Vec::new();
+    let mut matched_any = false;
+    for (i, r) in cfg.routes.iter().enumerate() {
+        let best = std::iter::once(&r.question)
+            .chain(&r.phrases)
+            .map(|p| score(&q, &qtext, p))
+            .max()
+            .unwrap_or(0);
+        // Honor optional `do_not_use_for` + `route_to` negative triggers (IDEA-02).
+        let best_neg = r
+            .do_not_use_for
+            .iter()
+            .map(|nt| {
+                let s = score(&q, &qtext, &nt.pattern);
+                let exact = qtext.contains(&nt.pattern.to_lowercase());
+                let p_words = words(&nt.pattern).len().max(1);
+                let hit_words = words(&nt.pattern).iter().filter(|w| q.contains(w)).count();
+                (s, exact, hit_words * 2 >= p_words, nt)
+            })
+            .max_by_key(|(s, exact, half, _)| (*exact, *half, *s));
+        if let Some((neg_s, exact, half_match, nt)) = best_neg {
+            if exact || (half_match && neg_s >= 4 && neg_s >= best) {
+                matched_any = true;
+                let target = if !nt.route_to.is_empty() {
+                    nt.route_to.as_str()
+                } else {
+                    r.route_to.as_str()
+                };
+                if !target.is_empty() {
+                    ranked.push((
+                        neg_s,
+                        i,
+                        Candidate::Redirect {
+                            target: target.to_string(),
+                            from: r.tool.clone(),
+                            pattern: nt.pattern.clone(),
+                        },
+                    ));
+                }
+                continue;
+            }
+        }
+        if best >= 2 {
+            matched_any = true;
+            ranked.push((best, i, Candidate::Route(i)));
+        }
+    }
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let top = ranked.first().map(|s| s.0).unwrap_or(0);
+    let mut rerouted: Vec<Value> = Vec::new();
+    'routes: for (s, _, cand) in &ranked {
         // Weak matches far below the best one are noise.
         if *s * 2 < top {
             break;
         }
-        let r = &cfg.routes[*i];
-        for name in std::iter::once(&r.tool).chain(&r.also) {
-            if out.len() >= ASK_MAX {
-                break 'routes;
+        match cand {
+            Candidate::Redirect {
+                target,
+                from,
+                pattern,
+            } => {
+                rerouted.push(Value::obj(vec![
+                    ("from", Value::str(from.clone())),
+                    ("to", Value::str(target.clone())),
+                    ("matched_do_not_use_for", Value::str(pattern.clone())),
+                ]));
+                if out.len() >= ASK_MAX {
+                    continue;
+                }
+                let Some(def) = tools.get(target) else {
+                    continue;
+                };
+                if !seen.insert(target.clone()) {
+                    continue;
+                }
+                let (answers, how) = cfg
+                    .routes
+                    .iter()
+                    .find(|r| r.tool == *target)
+                    .map(|r| (r.question.clone(), r.how.as_str()))
+                    .unwrap_or_else(|| (format!("rerouted from {from} ({pattern})"), ""));
+                out.push(answer(target, &answers, how, def, listed(target)));
             }
-            let Some(def) = tools.get(name) else { continue };
-            if !seen.insert(name.clone()) {
-                continue;
+            Candidate::Route(i) => {
+                let r = &cfg.routes[*i];
+                for name in std::iter::once(&r.tool).chain(&r.also) {
+                    if out.len() >= ASK_MAX {
+                        break 'routes;
+                    }
+                    let Some(def) = tools.get(name) else { continue };
+                    if !seen.insert(name.clone()) {
+                        continue;
+                    }
+                    let how = if *name == r.tool { r.how.as_str() } else { "" };
+                    out.push(answer(name, &r.question, how, def, listed(name)));
+                }
             }
-            let how = if *name == r.tool { r.how.as_str() } else { "" };
-            out.push(answer(name, &r.question, how, def, listed(name)));
         }
     }
     if out.is_empty() {
@@ -163,7 +236,7 @@ pub fn ask(
                 // first moment, seen 8 Dec) or is off. "Ask again in other
                 // words" would be wrong then. The tool is not named: one
                 // that is off is never offered.
-                Value::str(if scored.is_empty() {
+                Value::str(if !matched_any {
                     "no route matched; ask again in other words, or pick from these"
                 } else {
                     "a route matched, but its tool is not loaded: the backend is still starting or is switched off; call harness_status, then ask again, or pick from these"
@@ -172,23 +245,44 @@ pub fn ask(
             ("routes", Value::Array(menu)),
         ]);
     }
-    Value::obj(vec![
+    let mut res = Value::obj(vec![
         ("question", Value::str(question)),
         ("tools", Value::Array(out)),
-    ])
+    ]);
+    if !rerouted.is_empty() {
+        res.set("rerouted", Value::Array(rerouted));
+    }
+    res
 }
 
-/// `harness_template`: the text of `kind` with tool names filled in. A
-/// line naming a tool that is not on in this session is left out, so the
-/// text never points at a missing tool; with a short list (`listed_tools`)
-/// a last line names the tools it hides and says to run them through
-/// `harness_call`.
-pub fn template(cfg: &Config, on: &dyn Fn(&str) -> bool, kind: &str) -> Result<String, String> {
-    let (text, named) = cfg.templates.fill_named(kind, on)?;
+/// `harness_template`: the text of `kind` with tool names filled in,
+/// composed with optional Relatum `<id>#<slug>` DomainPack IDs and an
+/// optional shared Chisel `verification_contract` (Contract 5). A line
+/// naming a tool that is not on in this session is left out; with a short
+/// list (`listed_tools`) a last line names hidden tools via `harness_call`.
+pub fn template_composed(
+    cfg: &Config,
+    on: &dyn Fn(&str) -> bool,
+    kind: &str,
+    domain_packs: &[String],
+    contract: Option<&mh_core::contract::VerificationContract>,
+) -> Result<String, String> {
+    let (text, named) = cfg.templates.compose_named(
+        kind,
+        on,
+        domain_packs,
+        contract,
+        cfg.brief.coordinator_non_ic,
+    )?;
     Ok(match cfg.unlisted_line(&named) {
         Some(line) => format!("{text}\n{line}"),
         None => text,
     })
+}
+
+#[cfg(test)]
+fn template(cfg: &Config, on: &dyn Fn(&str) -> bool, kind: &str) -> Result<String, String> {
+    template_composed(cfg, on, kind, &[], None)
 }
 
 fn group(n: u64) -> String {
@@ -763,5 +857,52 @@ mod tests {
         assert!(v.to_json().contains("src/gone.rs"));
         assert!(v.to_json().contains("folders_not_counted"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn negative_triggers_demote_wrong_route_and_redirect_to_route_to() {
+        let cfg = Config::builtin();
+        let tools = defs(&cfg);
+
+        // Private note to self triggers relatum_new's do_not_use_for -> libellus_note.
+        let v = ask(&cfg, &tools, &all, "private note to self or dead end");
+        assert_eq!(first_tool(&v), "libellus_note", "{}", v.to_json());
+        let rerouted = v
+            .get("rerouted")
+            .and_then(Value::as_array)
+            .expect("rerouted present");
+        assert!(
+            rerouted.iter().any(|r| {
+                r.get("from").and_then(Value::as_str) == Some("relatum_new")
+                    && r.get("to").and_then(Value::as_str) == Some("libellus_note")
+            }),
+            "{}",
+            v.to_json()
+        );
+
+        // Git commit history / rationale triggers stele_find_references's do_not_use_for -> wikifier_why_file.
+        let v2 = ask(
+            &cfg,
+            &tools,
+            &all,
+            "git commit history or file change rationale",
+        );
+        assert_eq!(first_tool(&v2), "wikifier_why_file", "{}", v2.to_json());
+
+        // Template composition attaches DomainPacks & identical verification_contract.
+        let vc = mh_core::contract::VerificationContract::from_value(
+            &mh_json::parse(r#"{"risk_tier":"R1","required_oracles":["cargo test"]}"#).unwrap(),
+        )
+        .unwrap();
+        let b =
+            template_composed(&cfg, &all, "builder", &["r-7#rust-std".into()], Some(&vc)).unwrap();
+        let c =
+            template_composed(&cfg, &all, "critic", &["r-7#rust-std".into()], Some(&vc)).unwrap();
+        assert!(b.contains("r-7#rust-std") && c.contains("r-7#rust-std"));
+        assert!(
+            b.contains("## Verification Contract (Chisel)")
+                && c.contains("## Verification Contract (Chisel)")
+        );
+        assert!(b.contains("risk_tier: R1") && c.contains("risk_tier: R1"));
     }
 }

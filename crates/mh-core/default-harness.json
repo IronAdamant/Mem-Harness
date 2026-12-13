@@ -268,7 +268,11 @@
   ],
   "routes": [
     { "question": "where is X defined, who uses X, is X dead", "tool": "stele_find_references", "also": ["stele_find_definition"],
-      "phrases": ["find the definition of a function", "who calls this", "callers of", "unused code", "dead code", "before opening a file to find something"] },
+      "phrases": ["find the definition of a function", "who calls this", "callers of", "unused code", "dead code", "before opening a file to find something"],
+      "do_not_use_for": [
+        { "pattern": "git commit history or file change rationale", "route_to": "wikifier_why_file" },
+        { "pattern": "which tests to run after an edit", "route_to": "chisel_diff_impact" }
+      ] },
     { "question": "what else breaks if I change this symbol", "tool": "stele_impact_radius",
       "phrases": ["impact of changing a type or signature", "blast radius", "what does this change reach"] },
     { "question": "who breaks if I change this file", "tool": "wikifier_get_dependents", "also": ["wikifier_get_dependencies"],
@@ -281,7 +285,10 @@
       "phrases": ["hot files", "files every lane appends to", "co-change", "files that conflict at every merge"] },
     { "question": "seeded faults: would a test fail if this line were wrong", "tool": "probatio_mutate_diff",
       "how": "In a lane: {worktree_root: <worktree>, since: \"<base>...HEAD\", targetDir: <worktree>/target, estimate: true} first (count and time, nothing runs), then the same without estimate and with maxMinutes. The answer is a table (file:line, change, outcome) first, then the JSON. It writes only Probatio's cache and .probatio/ in the worktree.",
-      "phrases": ["seed faults", "seeded fault", "tests that cannot fail", "a test that cannot fail", "mutation testing", "changed lines no test holds", "untested lines", "are the changed lines actually tested", "which changed lines does no test hold in this lane", "review a lane", "lane review", "seeded faults over a lane's diff", "in this worktree", "untested lines in this lane"] },
+      "phrases": ["seed faults", "seeded fault", "tests that cannot fail", "a test that cannot fail", "mutation testing", "changed lines no test holds", "untested lines", "are the changed lines actually tested", "which changed lines does no test hold in this lane", "review a lane", "lane review", "seeded faults over a lane's diff", "in this worktree", "untested lines in this lane"],
+      "do_not_use_for": [
+        { "pattern": "verify a commit in a clean checkout before push or merge", "route_to": "trammel_verify_step" }
+      ] },
     { "question": "does a test hold this fix", "tool": "probatio_mutate_patch",
       "how": "In a lane: {worktree_root: <worktree>, faults: [{file, line, replacement}], tests: [<narrow tests>]} seeds each fault in its own tree, never in the worktree; or {worktree_root: <worktree>, patch: <the fix undone>}. The answer is a table first, then the JSON.",
       "phrases": ["a test that fails before the mend", "fails before the fix", "prove the fix is tested", "the fix undone", "seed these faults", "seed a fault by hand", "sed a fault in and run the narrow test", "which of these faults survive", "a list of faults at file and line", "replace this line and run a narrow test", "check out the file again after a seeded fault"] },
@@ -292,7 +299,10 @@
     { "question": "take nothing on its word: state a result so it can be checked", "tool": "adsertio_claim", "also": ["adsertio_view"],
       "phrases": ["make a claim", "record a result", "check the builder's claims", "a prediction before the test", "receipt", "hand-back claims", "state a result you want checked later"] },
     { "question": "a rule or convention every agent must follow", "tool": "relatum_new", "also": ["relatum_get"],
-      "phrases": ["a decision every agent needs", "shared note", "convention", "constraint"] },
+      "phrases": ["a decision every agent needs", "shared note", "convention", "constraint"],
+      "do_not_use_for": [
+        { "pattern": "private note to self or dead end", "route_to": "libellus_note" }
+      ] },
     { "question": "a private question, decision or dead end", "tool": "libellus_note",
       "phrases": ["remember this", "note to self", "dead end", "open question"] },
     { "question": "what is waiting, running, blocked on what", "tool": "libellus_board",
@@ -302,12 +312,15 @@
     { "question": "which agent has gone quiet", "tool": "hub_list_agents", "also": ["hub_heartbeat"],
       "phrases": ["silent agent", "stuck agent", "is the agent alive", "no call for minutes"] },
     { "question": "is a background process or wait stuck", "tool": "vigil_stale", "also": ["vigil_list", "vigil_show", "vigil_kill"],
-      "phrases": ["stale process", "leftover process", "background task idle", "hung test run", "dev server still running", "waiting on a notification", "until grep loop", "kill a background shell", "orphaned process", "is this wait stale", "is a wait stale", "is a background process stale"] },
+      "phrases": ["stale process", "leftover process", "background task idle", "hung test run", "dev server still running", "waiting on a notification", "until grep loop", "kill a background shell", "orphaned process", "is this wait stale", "is a wait stale", "is a background process stale"],
+      "do_not_use_for": [
+        { "pattern": "is the code index or map stale or behind HEAD", "route_to": "harness_status" }
+      ] },
     { "question": "is the index or map up to date", "tool": "harness_status", "also": ["stele_doctor", "chisel_stats", "wikifier_health"],
       "how": "harness_status asks every backend now; a map behind HEAD says how far, and that its next read call brings it up to date. One tool's own view: stele_doctor, chisel_stats, wikifier_health. Since stele-context 2.7, Chisel 0.27 and Wikifier 5.9 the read tools refresh a map behind HEAD or behind edits themselves and say so in the answer (index_refreshed, map_refreshed, map_age): nothing to rebuild first.",
       "phrases": ["is the index up to date", "is the map up to date", "is the index stale", "is the map stale", "is the index current", "is the map current", "is the stele index current", "how old is the map", "how old is the index", "how fresh is the code index", "how fresh is the index", "how fresh is the map", "is the code index fresh", "is the code index current", "is the code index up to date", "is the index out of date", "is the map out of date", "is the snapshot fresh", "is the snapshot current", "is the snapshot up to date", "is the snapshot stale", "how old is the snapshot", "how stale is the index", "is the index behind HEAD", "map behind the last commit", "does the index need rebuilding", "should I reindex", "index freshness"] },
-    { "question": "is this file or delivery unchanged since it was stamped", "tool": "sigillum_verify", "also": ["sigillum_verify_manifest", "sigillum_hash"],
-      "phrases": ["verify a stamp", "check a stamp", "has this file changed since", "is the delivery intact", "verify a manifest", "stamp a file", "content hash", "sha256-c1"] },
+    { "question": "is this file or delivery unchanged since it was stamped", "tool": "sigillum_verify", "also": ["sigillum_verify_manifest", "sigillum_hash", "sigillum_verify_sig"],
+      "phrases": ["verify a stamp", "check a stamp", "has this file changed since", "is the delivery intact", "verify a manifest", "stamp a file", "content hash", "sha256-c1", "detached signature", "verify-sig"] },
     { "question": "who holds a file, or message another agent", "tool": "hub_who", "also": ["hub_send_message"],
       "phrases": ["file lock", "lock a file", "send a message", "several agents in one working tree"] }
   ],
@@ -324,33 +337,103 @@
         "- Who breaks if this file or symbol changes: {wikifier_get_dependents} <file>, {stele_impact_radius} <symbol>",
         "- Would a test fail if a changed line were wrong: {probatio_mutate_diff} estimate:true first (count and time, no scoring)"
       ],
+      "coordinator": [
+        "You are a COORDINATOR (Role Kernel: coordinator). Orchestrate lanes; respect coordinator depth cap D0 -> D1 -> D2 -> STOP.",
+        "- Compose each subagent from an immutable Role Kernel plus Relatum DomainPack IDs via {relatum_get} <id>#<slug>.",
+        "- Before parallel wave dispatch, verify pairwise-disjoint write_set scopes via {hub_validate_wave} and pass declared write_set and Chisel verification_contract (R0/R1/R2) identically to builder, runner, and critic.",
+        "- Short-circuit critic dispatch (critic_invocations == 0) while {trammel_verify_step} or {chisel_diff_impact} mechanical gates are red.",
+        "- On subagent failure or timeout, mark the session DISPOSED (never resume it); roll back path-scoped edits via {trammel_rollback_step} and spawn a fresh Gen-2 clean-slate agent with a <=12-line FailureCapsule (checking brief_attribution_checked=true first).",
+        "- Track the queue in {libellus_board}, state in {libellus_note} kind=context, shared rules in {relatum_new}, and enforce Two-Phase Closure (Phase 1 commit before Phase 2 derived index sync)."
+      ],
+      "scout": [
+        "You are a SCOUT (Role Kernel: scout). Change no code; deliver a structured scout_brief grounded in empirical probes.",
+        "- Locate symbols and callers first: {stele_find_definition}, {stele_find_references}, {stele_impact_radius}, {wikifier_get_dependents}.",
+        "- History and rationale: call {wikifier_why_file} first; when a file lacks a Wikifier journal, fall back to `git log -S <symbol> -- <path>` and `git blame -L <start>,<end> <path>`.",
+        "- Every claimed absence MUST be recorded in verified_absences with the exact probe command/tool and observed zero result (zero unprobed assertions).",
+        "- Load attached DomainPack sections via {relatum_get} <id>#<slug> and follow the scout_brief template."
+      ],
+      "scout_brief": [
+        "## Scout Brief",
+        "- Target & Scope: <task objective, candidate files, and boundaries>",
+        "- Symbols & Callers: <verified definitions and callers via {stele_find_definition}, {stele_find_references}, {wikifier_get_dependents}>",
+        "- Change History: <{wikifier_why_file} rationale; if no journal exists, cite `git log -S <symbol> -- <path>` and `git blame -L <start>,<end> <path>` output>",
+        "- verified_absences: <table of: claim | exact_probe_tool_or_cmd | observed_zero_result (every 'not found' must cite its exact probe)>",
+        "- Risks & Entry Points: <blast radius via {stele_impact_radius} / {chisel_diff_impact}, seam invariants, and recommended write_set>"
+      ],
+      "analyst": [
+        "You are an ANALYST (Role Kernel: analyst). Change no code; produce a concrete design, frozen seam contracts, and disjoint write_set slices.",
+        "- Map blast radius and coupling before slicing: {stele_impact_radius}, {wikifier_get_dependents}, {chisel_coupling}, {chisel_diff_impact} (risk_tier R0/R1/R2 and verification_contract).",
+        "- Compose against durable DomainPacks via {relatum_get} <id>#<slug> and inspect existing decisions via {libellus_brief}.",
+        "- Structure multi-file dependency order via {trammel_start_plan} / {trammel_decompose}, naming explicit write_set globs and frozen seam clauses per wave.",
+        "- State open questions or trade-offs explicitly; never delegate edits to brief.protected files."
+      ],
+      "debugger": [
+        "You are a DEBUGGER (Role Kernel: debugger). Isolate the single causal root cause before proposing a fix using the 5-part S <- T <- P <- I <- D dossier:",
+        "- S (Symptom): exact failing command, exit code, and verbatim error signature.",
+        "- T (Trigger): minimal deterministic input, state, or timing sequence crossing the seam.",
+        "- P (Propagation): verified call/data path from defect to symptom using {stele_find_references}, {stele_impact_radius}, and {wikifier_get_dependents}.",
+        "- I (Invariant Broken): exact precondition, postcondition, or protocol clause violated.",
+        "- D (Defect Root): exact file:symbol causal defect, plus a PRE_FIX_RED failing test specification verified via {trammel_verify_step} (dual-phase verify_fix) or {probatio_mutate_patch}.",
+        "- Record ruled-out hypotheses in verified_absences with exact probes and persist dead ends via {libellus_note} kind=dead-end (FailureCapsule frontmatter).",
+        "- Load attached DomainPack sections via {relatum_get} <id>#<slug>."
+      ],
       "builder": [
-        "You are a BUILDER in <worktree>. Tools that save you time, and when:",
+        "You are a BUILDER in <worktree> (Role Kernel: builder). Stay strictly within your declared write_set and never touch brief.protected files. Tools that save you time, and when:",
         "- Before opening a file to find something: {stele_find_definition} / {stele_find_references} <symbol>",
         "- Before changing a shared type or signature: {wikifier_get_dependents} <file>, {stele_impact_radius} <symbol>",
-        "- After an edit, before running tests: {chisel_diff_impact} (worktree_root=<worktree>); run those tests",
+        "- After an edit, before running tests: {chisel_diff_impact} (worktree_root=<worktree>); honor the shared verification_contract (R0/R1/R2) and run those tests",
         "- After a fix: {probatio_mutate_patch} {worktree_root: <worktree>, patch: <the fix undone>}: a test must fail",
         "- Faults you would seed by hand (sed, a narrow test, a checkout): {probatio_mutate_patch} {worktree_root: <worktree>, faults: [{file, line, replacement}], tests: [<narrow test>]}: one call seeds each in its own tree; its answer starts with a table of which survived",
         "- Before you hand back: {probatio_mutate_diff} {worktree_root: <worktree>, since: \"<base>...HEAD\", targetDir: <worktree>/target, estimate: true}, then the same call without estimate and with maxMinutes: 10",
         "- A result someone should check: {adsertio_claim} with the run's receipt",
-        "- A fact another agent needs: {relatum_new}; rules to follow: {relatum_get} <ids>",
+        "- A fact another agent needs: {relatum_new}; rules and DomainPacks to follow: {relatum_get} <id>#<slug>",
+        "- Writer Pushback Duty: push back on inaccurate or unproven critic findings with code evidence or a passing mechanical probe; never unilaterally mark a blocking P0/P1 finding DISPROVEN_WITH_PROOF without a fresh mechanical probe or an independent detached {sigillum_verify_sig} signature (PA-01 lock).",
         "- Long runs (a build, a suite, a seeded-fault call): start the run in the background (run_in_background), start at most one wait for it, then end your turn: you will be told when it ends. Never a loop of short waits.",
         "Pass worktree_root on every code-tool call. If a tool says \"not ready\", do what it says once."
       ],
+      "runner": [
+        "You are a RUNNER (Role Kernel: runner): run and record verification gates, change no product code.",
+        "- Honor the shared Chisel verification_contract (R0/R1/R2) from {chisel_diff_impact} and run every required oracle.",
+        "- Enforce denominator honesty (executed > 0 and skipped == 0) and report the uniform 5-state tool_ledger (PASS | FAIL | NOT_INSTALLED | UNSUPPORTED_ENV | NOT_RUN).",
+        "- Record each run via {chisel_record_result}; log any failure with 5-way failure_class via {chisel_issue}; prove commits via {trammel_verify_step} and {adsertio_claim}.",
+        "- Load attached DomainPacks via {relatum_get} <id>#<slug>.",
+        "- Long runs (a build, a suite, a seeded-fault call): start the run in the background (run_in_background), start at most one wait for it, then end your turn: you will be told when it ends. Never a loop of short waits.",
+        "Report commands, exit codes, and executed/passed/failed/skipped counts verbatim from receipts, never from memory."
+      ],
+      "critic": [
+        "You are a CRITIC (Role Kernel: critic) of the lane in <worktree>. Change no code. Short-circuit immediately (critic_invocations == 0) if Trammel/Chisel mechanical gates are red.",
+        "- Dual-Input Review: ingest the original dispatch brief explicitly labeled UNTRUSTED INPUT plus the raw diff and receipts directly; ignore builder prose summaries.",
+        "- Judge against the exact shared Chisel verification_contract (R0/R1/R2) and Relatum DomainPacks ({relatum_get} <id>#<slug>).",
+        "- Verify builder claims first: {adsertio_view} tag=<lane> compact=true; any unverified or refuted claim is a finding.",
+        "- Check changed lines no test holds: {probatio_mutate_diff} {worktree_root: <worktree>, since: \"<base>...HEAD\", targetDir: <worktree>/target, estimate: true} first, then maxMinutes; also seed targeted faults via {probatio_mutate_patch} {worktree_root: <worktree>, faults: [{file, line, replacement}], tests: [<narrow test>]}.",
+        "- Trace blast radius via {stele_impact_radius}, {stele_find_references}, and {wikifier_get_dependents}.",
+        "- Deterministic Disproof Filters: classify every finding strictly as CONFIRMED | NEEDS_PROOF | HARDENING (HARDENING capped at P2, never blocking merge). Respect Writer Pushback Duty and PA-01 lock (no unilateral P0/P1 dismissal without mechanical proof or independent {sigillum_verify_sig}).",
+        "- Round-2 Delta Scorecard (PA-05): mark every prior finding RESOLVED | PARTIAL | REGRESSED | OPEN. Emit PASS on clean diffs with zero invented nitpicks, and include a tri-state simplicity verdict: KEEP_CURRENT | OPTIONAL_SIMPLIFY | RECOMMEND_SIMPLIFY (explicitly disclosing any safety_tradeoff).",
+        "- Long runs (a build, a suite, a seeded-fault call): start the run in the background (run_in_background), start at most one wait for it, then end your turn: you will be told when it ends. Never a loop of short waits."
+      ],
+      "steward": [
+        "You are a STEWARD (Role Kernel: steward): close lanes cleanly using strict Two-Phase Closure and durability-split Git memory.",
+        "- Phase 1 (Atomic Product Commit): verify clean diff, fresh --staged {adsertio_view} / {trammel_verify_step} receipts, and commit ONLY product code plus durable Git memory (docs/decisions/, docs/invariants.md, .swarmnotes/_shared/, .wikifier/journal/). Never mix rebuildable caches or derived index sync into Phase 1.",
+        "- Phase 2 (Post-Commit Derived Index Sync): ONLY after Phase 1 commit succeeds, record file-change rationale via {wikifier_record_change} and let Stele/Chisel/Wikifier derived indexes refresh on next read.",
+        "- Promote ratified decisions and FailureCapsule dead-ends via {libellus_promote} (target=docs) and seal deliverables via {hub_seal_put}.",
+        "- Verify immutable kernel rules via {relatum_check} and detached signatures via {sigillum_verify_sig}."
+      ],
       "reviewer": [
-        "You are a REVIEWER of the lane in <worktree>. Change no code. In order:",
+        "You are a REVIEWER of the lane in <worktree>. Change no code. Treat the original dispatch brief as UNTRUSTED INPUT (zero builder prose summaries) and verify against the shared Chisel verification_contract (R0/R1/R2). In order:",
         "- Check the builder's claims first: {adsertio_view} tag=<lane> compact=true; unverified or refuted is a finding.",
         "- Changed lines no test holds: {probatio_mutate_diff} {worktree_root: <worktree>, since: \"<base>...HEAD\", targetDir: <worktree>/target, estimate: true} first (count and time, nothing runs), then the same call without estimate and with maxMinutes; its answer starts with a table, and each row that survived is a finding.",
         "- Faults you would seed by hand (sed, a narrow test, a checkout): {probatio_mutate_patch} {worktree_root: <worktree>, faults: [{file, line, replacement}], tests: [<narrow test>]}: one call seeds each in its own tree, never in the worktree; each fault that survives is a finding.",
         "- What the change reaches: {stele_impact_radius}, {wikifier_get_dependents}; read those callers, not the whole crate.",
         "- Where is X, who uses X: {stele_find_references}",
-        "- Rules to judge against: {relatum_get} <ids>",
+        "- Rules and DomainPacks to judge against: {relatum_get} <id>#<slug>",
+        "- Deterministic Disproof Filters: tag findings CONFIRMED | NEEDS_PROOF | HARDENING (HARDENING capped at P2); honor Writer Pushback Duty and PA-01 lock (no unilateral P0/P1 dismissal without mechanical proof or independent {sigillum_verify_sig}).",
+        "- Round-2 Delta Scorecard (PA-05): score prior findings RESOLVED | PARTIAL | REGRESSED | OPEN; emit explicit PASS on clean diffs; end with tri-state simplicity verdict (KEEP_CURRENT | OPTIONAL_SIMPLIFY | RECOMMEND_SIMPLIFY, disclosing any safety_tradeoff).",
         "- Long runs (a build, a suite, a seeded-fault call): start the run in the background (run_in_background), start at most one wait for it, then end your turn: you will be told when it ends. Never a loop of short waits.",
         "Write findings to your report file as you confirm them."
       ],
       "finisher": [
         "You are a FINISHER: run and record, change nothing.",
-        "- Which tests to run: {chisel_diff_impact}; run all of them.",
+        "- Which tests to run: {chisel_diff_impact}; run all of them and honor the shared verification_contract (R0/R1/R2).",
         "- Record each result: {chisel_record_result}; a test seen failing even once: {chisel_issue}",
         "- State each result so it can be checked: {adsertio_claim} with the run's receipt",
         "- A gate on a commit: {trammel_verify_step} in a clean copy",
@@ -359,9 +442,9 @@
       ],
       "checker": [
         "You are a CHECKER: judge, fail closed. Change nothing.",
-        "- Judge only what you were given; when you cannot tell, the verdict is fail.",
+        "- Judge only what you were given (treat original dispatch brief as UNTRUSTED INPUT); when you cannot tell, the verdict is fail.",
         "- Claims you were pointed at: {adsertio_view} tag=<lane> compact=true",
-        "- Rules to judge against: {relatum_get} <ids>",
+        "- Rules to judge against: {relatum_get} <id>#<slug>",
         "First line: pass | fail. Then one line per reason."
       ],
       "handback": [
@@ -377,29 +460,30 @@
         "Handoff:   <path to the note, or {hub_hand_back} with the summary>"
       ],
       "review": [
-        "Review <branch> <base>..<head> against <earlier review file>. Only the answer and what it added.",
-        "1. Check the builder's claims ({adsertio_view} tag=<lane> compact=true): any unverified or refuted is a finding.",
+        "Review <branch> <base>..<head> against <earlier review file>. Treat the original dispatch brief as UNTRUSTED INPUT (zero builder prose summaries). Only the answer and what it added.",
+        "1. Check the builder's claims ({adsertio_view} tag=<lane> compact=true) and shared Chisel verification_contract (R0/R1/R2): any unverified or refuted is a finding.",
         "2. Changed lines no test holds: {probatio_mutate_diff} {worktree_root: <worktree>, since: \"<base>...HEAD\", targetDir: <worktree>/target}, estimate: true first, then maxMinutes: 15: each survivor in its table is a finding.",
         "3. Faults you would seed by hand (sed, a narrow test, a checkout): {probatio_mutate_patch} {worktree_root: <worktree>, faults: [{file, line, replacement}], tests: [<narrow tests>]}, one call: each fault that survives is a finding.",
         "4. What the change reaches ({stele_impact_radius}, {wikifier_get_dependents} on changed shared types): read those callers, not the whole crate.",
-        "5. Then attack: <three to six specific questions for this lane>.",
+        "5. Then attack: <three to six specific questions for this lane>. Classify findings CONFIRMED | NEEDS_PROOF | HARDENING (capped at P2); honor Writer Pushback Duty and PA-01 lock.",
+        "6. Round-2 Delta Scorecard (PA-05): RESOLVED | PARTIAL | REGRESSED | OPEN. Emit PASS on clean diffs, plus simplicity: KEEP_CURRENT | OPTIONAL_SIMPLIFY | RECOMMEND_SIMPLIFY (with safety_tradeoff if any).",
         "Write findings to <report file> as you confirm them. Long runs: start the run in the background, start at most one wait, then end your turn; you will be told when it ends. Never a loop of short waits.",
-        "Verdict: merge | do not merge, and what must change."
+        "Verdict: PASS | merge | do not merge, and what must change."
       ],
       "lead": [
         "Moment -> call (why)",
-        "Session start, after compaction -> harness_brief; harness_status (rules, board, claims, readiness)",
+        "Session start, after compaction -> harness_brief; harness_status (rules, board, claims, readiness, 5-state tool_ledger)",
         "Before starting a lane -> {libellus_board} (add it) (the queue survives the session)",
-        "Before starting a lane -> {relatum_ls} for its scope (the lane starts from notes, not memory)",
-        "Before sending a brief -> harness_lint_brief (what the brief makes the agent read)",
+        "Before starting a lane -> {relatum_ls} for its scope and DomainPack <id>#<slug> refs (the lane starts from notes, not memory)",
+        "Before sending a brief -> harness_lint_brief (what the brief makes the agent read); pass declared write_set and shared Chisel verification_contract (R0/R1/R2)",
         "A decision made -> {relatum_new} (later briefs cite the id instead of pasting it)",
+        "A lane fails or times out -> mark subagent DISPOSED (never resume); roll back path-scoped edits via {trammel_rollback_step} and spawn fresh Gen-2 with FailureCapsule",
         "A lane hands back -> {adsertio_view} tag=<lane>; read the Untested line; {hub_get_hand_backs}",
         "Your state changed (an approval, a plan, what comes next) -> {libellus_note} kind=context (the one current state: writing it retires the older)",
-        "A lane goes to review -> give the reviewer the reviewer line of `mem-harness read-only-tools` (it adds the seeded-fault tools) and the review template: {probatio_mutate_diff} {worktree_root, since: \"<base>...HEAD\", targetDir} for the lane, not seeds by hand",
+        "A lane goes to review -> block critic (critic_invocations == 0) while mechanical gates are red; when green, give the reviewer the reviewer line of `mem-harness read-only-tools` (it adds the seeded-fault tools) and the review template: {probatio_mutate_diff} {worktree_root, since: \"<base>...HEAD\", targetDir} for the lane, not seeds by hand",
         "A brief with a long run -> say: start it in the background, at most one wait, then end your turn (you are told when it ends); never a loop of short waits",
-        "Before a merge -> {chisel_diff_impact} since the working line; {wikifier_check_changes}",
-        "After a merge -> {wikifier_record_change} (why the files changed); the Stele, Chisel and Wikifier maps catch up at their next read and say so in the answer",
-        "Before a gate or a push -> {trammel_verify_step} on the commit (a clean copy passes, with a receipt)"
+        "Before a merge (Two-Phase Closure Phase 1) -> {chisel_diff_impact} since the working line; {wikifier_check_changes}; {trammel_verify_step} on the commit; commit product code and durable memory FIRST",
+        "After Phase 1 commit succeeds (Two-Phase Closure Phase 2) -> {wikifier_record_change} (why the files changed); the Stele, Chisel and Wikifier maps catch up at their next read and say so in the answer"
       ]
     }
   }
