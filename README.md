@@ -113,7 +113,7 @@ Prints backup commands (`*.bak-mem-harness-<date>`), `claude mcp add --scope use
 mem-harness install --host agy
 ```
 
-Writes a ready-to-install AGY plugin (`plugin.json`, `hooks.json` with full 9-event lifecycle parity to `mem-harness hook --host agy <event>`, and `rules/AGENTS.md`) and prints `agy mcp add`, `agy plugin validate`, and `agy plugin install`. Keep hook/rule definitions in the installed global plugin — never workspace-local shadow copies (`mem-harness doctor` flags shadow copies).
+Writes a ready-to-install AGY plugin (`plugin.json`, `hooks.json` with full 9-event lifecycle parity running native `mem-harness hook --host agy <event>`, and `rules/AGENTS.md`) and prints the `agy mcp add`, `agy plugin validate`, and `agy plugin install` commands (the MCP server is registered globally via `agy mcp add` so AGY launches it in the active workspace rather than the plugin directory). AGY and Claude Code share the same project stores and memory files. Keep hook/rule definitions in the installed global plugin — never workspace-local shadow copies (`mem-harness doctor` flags shadow copies).
 
 ### Manual MCP Entry (Other Hosts)
 
