@@ -658,8 +658,7 @@ pub fn parse_agy_turn_line(v: &Value, brief: &BriefConfig, turn: &mut Turn) -> b
                             .is_some_and(|t| matches_save_tool(&t, &brief.save_tools));
                     turn.edited |= edit;
                     turn.shell |= is_shell;
-                    turn.saved |=
-                        matches_save_tool(name, &brief.save_tools) || saved_via_harness;
+                    turn.saved |= matches_save_tool(name, &brief.save_tools) || saved_via_harness;
                     if is_shell {
                         let cmd = args
                             .and_then(|a| a.get("CommandLine").or_else(|| a.get("command")))

@@ -43,9 +43,9 @@ fn hook_command(exe: &str, event: &str) -> String {
             format!("{exe} hook --host agy {event}")
         }
     } else if !exe.is_empty()
-        && exe
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'+' | b'@' | b':'))
+        && exe.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'+' | b'@' | b':')
+        })
     {
         format!("{exe} hook --host agy {event}")
     } else {
