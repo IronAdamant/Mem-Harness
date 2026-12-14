@@ -110,15 +110,15 @@ fn cli_pre_tool_denies_protected_and_windows_ntfs_aliases_for_claude_and_agy() {
     let proj = dir.join("proj");
     let cfg = write_config(&dir);
 
-    let mut deny_paths = vec![
+    let base_paths = [
         "ci/gate/policy.toml".to_string(),
         "ci/sub/../gate/policy.toml".to_string(),
     ];
 
     #[cfg(windows)]
-    {
+    let extra_paths: Vec<String> = {
         let upper_proj = proj.to_string_lossy().to_uppercase();
-        deny_paths.extend([
+        vec![
             "ci/gate/policy.toml.".to_string(),
             "ci/gate/policy.toml ".to_string(),
             "ci/gate/policy.toml. ".to_string(),
@@ -131,8 +131,12 @@ fn cli_pre_tool_denies_protected_and_windows_ntfs_aliases_for_claude_and_agy() {
                 r"\\?\{}\CI\GATE\POLICY.TOML.::$DATA",
                 proj.to_string_lossy()
             ),
-        ]);
-    }
+        ]
+    };
+    #[cfg(not(windows))]
+    let extra_paths: Vec<String> = Vec::new();
+
+    let deny_paths: Vec<String> = base_paths.into_iter().chain(extra_paths).collect();
 
     for path in &deny_paths {
         let claude_out =
