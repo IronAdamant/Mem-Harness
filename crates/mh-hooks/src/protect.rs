@@ -133,6 +133,30 @@ mod tests {
             assert!(matched_pattern(&single, &proj, Path::new("a::$DATA")).is_some());
             assert!(matched_pattern(&single, &proj, Path::new("./a:ads")).is_some());
         }
+        #[cfg(target_os = "macos")]
+        {
+            // macOS APFS default case-insensitive variants and symlinked /var vs /private/var paths.
+            assert!(matched_pattern(&cfg, &proj, Path::new("CI/GATE/POLICY.TOML")).is_some());
+            assert!(matched_pattern(
+                &cfg,
+                &proj,
+                &proj.join("CI").join("GATE").join("POLICY.TOML")
+            )
+            .is_some());
+            let canon = proj.canonicalize().unwrap();
+            let upper_abs = format!(
+                "{}/CI/GATE/POLICY.TOML",
+                canon.to_string_lossy().to_uppercase()
+            );
+            assert!(matched_pattern(&cfg, &canon, Path::new(&upper_abs)).is_some());
+            // Symlinked /var path matched against canonical /private/var root even for a new file.
+            assert!(matched_pattern(
+                &cfg,
+                &canon,
+                &proj.join("ci").join("gate").join("new_policy.toml")
+            )
+            .is_some());
+        }
         let _ = std::fs::remove_dir_all(&proj);
     }
 }

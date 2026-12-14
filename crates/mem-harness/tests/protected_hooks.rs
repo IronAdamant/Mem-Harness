@@ -133,7 +133,28 @@ fn cli_pre_tool_denies_protected_and_windows_ntfs_aliases_for_claude_and_agy() {
             ),
         ]
     };
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let extra_paths: Vec<String> = {
+        let canon_proj = proj.canonicalize().unwrap();
+        let upper_proj = canon_proj.to_string_lossy().to_uppercase();
+        vec![
+            "CI/GATE/POLICY.TOML".to_string(),
+            "Ci/Gate/Policy.TOML".to_string(),
+            format!("{upper_proj}/ci/gate/policy.toml"),
+            format!("{upper_proj}/CI/GATE/POLICY.TOML"),
+            proj.join("CI")
+                .join("GATE")
+                .join("POLICY.TOML")
+                .to_string_lossy()
+                .into_owned(),
+            proj.join("ci")
+                .join("gate")
+                .join("new_policy.toml")
+                .to_string_lossy()
+                .into_owned(),
+        ]
+    };
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     let extra_paths: Vec<String> = Vec::new();
 
     let deny_paths: Vec<String> = base_paths.into_iter().chain(extra_paths).collect();

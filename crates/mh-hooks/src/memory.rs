@@ -910,22 +910,27 @@ pub fn nudge_text(stores: &[mh_core::StoreSpec], agent: &str, present: &[&str]) 
     nudge_reason(stores, agent, present, "this turn changed files")
 }
 
-/// Strip `base` from `candidate` (case-insensitively and with Windows NTFS
-/// prefix, ADS, and trailing-dot/space normalization on Windows).
+/// Strip `base` from `candidate`, normalizing `.` / `..` segments and matching
+/// case-insensitively on Windows (NTFS, with prefix/ADS/trailing-dot stripping)
+/// and macOS (APFS default case-insensitive).
 fn strip_prefix_norm(candidate: &Path, base: &Path) -> Option<String> {
     let cand = mh_core::project::plain(candidate.to_path_buf());
     let root = mh_core::project::plain(base.to_path_buf());
-    if !cfg!(windows) {
-        return cand
-            .strip_prefix(&root)
-            .ok()
-            .map(|r| r.to_string_lossy().replace('\\', "/"));
-    }
     let a = mh_core::config::normalize_match_path(&cand.to_string_lossy());
     let b = mh_core::config::normalize_match_path(&root.to_string_lossy());
     let b = b.trim_end_matches('/');
     if b.is_empty() {
         return None;
+    }
+    if !cfg!(any(windows, target_os = "macos")) {
+        return a.strip_prefix(b).and_then(|rest| {
+            if rest.is_empty() {
+                Some(String::new())
+            } else {
+                rest.strip_prefix('/')
+                    .map(|s| s.trim_start_matches('/').to_string())
+            }
+        });
     }
     // Walk character-by-character so case folding with differing byte
     // lengths can never slice mid-UTF-8 character.
@@ -943,6 +948,31 @@ fn strip_prefix_norm(candidate: &Path, base: &Path) -> Option<String> {
     }
 }
 
+/// Resolve symlinks on the longest existing ancestor of an absolute `path`
+/// (e.g., macOS `/var` -> `/private/var` or `/tmp` -> `/private/tmp`),
+/// re-attaching any non-existent trailing components unchanged.
+fn canonicalize_existing_ancestor(path: &Path) -> Option<std::path::PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    if let Ok(c) = path.canonicalize() {
+        return Some(c);
+    }
+    let mut cur = path.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while let (Some(parent), Some(name)) = (cur.parent().map(Path::to_path_buf), cur.file_name()) {
+        tail.push(name.to_os_string());
+        cur = parent;
+        if let Ok(mut resolved) = cur.canonicalize() {
+            for seg in tail.iter().rev() {
+                resolved.push(seg);
+            }
+            return Some(resolved);
+        }
+    }
+    None
+}
+
 /// A path an edit tool named, relative to `project` with `/` (as given
 /// when it is not under the project).
 pub fn relative_path(project: &Path, p: &str) -> String {
@@ -952,6 +982,15 @@ pub fn relative_path(project: &Path, p: &str) -> String {
         .or_else(|| canon.as_deref().and_then(|c| strip_prefix_norm(path, c)))
     {
         return rel;
+    }
+    if let Some(resolved) = canonicalize_existing_ancestor(path) {
+        if let Some(rel) = strip_prefix_norm(&resolved, project).or_else(|| {
+            canon
+                .as_deref()
+                .and_then(|c| strip_prefix_norm(&resolved, c))
+        }) {
+            return rel;
+        }
     }
     let plain = mh_core::project::plain(path.to_path_buf())
         .to_string_lossy()

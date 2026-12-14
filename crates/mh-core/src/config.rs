@@ -701,12 +701,10 @@ pub fn normalize_match_path(path: &str) -> String {
     normalize_match_path_for(path, cfg!(windows))
 }
 
-/// Core path glob matcher with explicit Windows/NTFS vs POSIX semantics.
+/// Core path glob matcher with explicit case-folding and Windows NTFS semantics.
 /// `*` matches any run of characters including `/`; a pattern ending in `/*`
-/// also matches the folder's own path. When `ignore_case` is true, Windows NTFS
-/// normalization (case-insensitivity, ADS suffix stripping, and trailing `.` /
-/// ASCII space stripping per segment) is applied.
-pub fn path_matches_with_case(pattern: &str, path: &str, ignore_case: bool) -> bool {
+/// also matches the folder's own path.
+pub fn path_matches_for(pattern: &str, path: &str, ignore_case: bool, windows_ntfs: bool) -> bool {
     fn glob(p: &[u8], s: &[u8]) -> bool {
         let (mut pi, mut si, mut star, mut mark) = (0, 0, None, 0);
         while si < s.len() {
@@ -727,8 +725,8 @@ pub fn path_matches_with_case(pattern: &str, path: &str, ignore_case: bool) -> b
         }
         p[pi..].iter().all(|c| *c == b'*')
     }
-    let pat_norm = normalize_match_path_for(pattern, ignore_case);
-    let path_norm = normalize_match_path_for(path, ignore_case);
+    let pat_norm = normalize_match_path_for(pattern, windows_ntfs);
+    let path_norm = normalize_match_path_for(path, windows_ntfs);
     let (pat_s, path_s) = if ignore_case {
         (pat_norm.to_lowercase(), path_norm.to_lowercase())
     } else {
@@ -740,14 +738,30 @@ pub fn path_matches_with_case(pattern: &str, path: &str, ignore_case: bool) -> b
             .is_some_and(|dir| glob(dir.as_bytes(), path_s.as_bytes()))
 }
 
+/// Core path glob matcher with explicit Windows/NTFS vs POSIX semantics.
+/// `*` matches any run of characters including `/`; a pattern ending in `/*`
+/// also matches the folder's own path. When `ignore_case` is true, Windows NTFS
+/// normalization (case-insensitivity, ADS suffix stripping, and trailing `.` /
+/// ASCII space stripping per segment) is applied.
+pub fn path_matches_with_case(pattern: &str, path: &str, ignore_case: bool) -> bool {
+    path_matches_for(pattern, path, ignore_case, ignore_case)
+}
+
 /// Whether `path` (relative, `/`-separated) matches `pattern`: `*` matches
 /// any run of characters including `/`; every other character is literal;
 /// a pattern ending in `/*` also matches the folder's own path. On Windows
 /// (NTFS), matching is case-insensitive and strips Alternate Data Stream
-/// suffixes (`:...`) and trailing `.` / ASCII spaces per segment; elsewhere
-/// matching is exact POSIX. Patterns are paths, never prose.
+/// suffixes (`:...`) and trailing `.` / ASCII spaces per segment; on macOS
+/// (APFS default), matching is case-insensitive while keeping POSIX literal
+/// dots and colons; elsewhere matching is exact POSIX. Patterns are paths,
+/// never prose.
 pub fn path_matches(pattern: &str, path: &str) -> bool {
-    path_matches_with_case(pattern, path, cfg!(windows))
+    path_matches_for(
+        pattern,
+        path,
+        cfg!(any(windows, target_os = "macos")),
+        cfg!(windows),
+    )
 }
 
 /// A path pattern as `nudge_paths` and `protected` take them: relative,
@@ -2885,7 +2899,14 @@ mod round3_tests {
                 );
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            assert!(path_matches("CLAUDE.md", "claude.md"));
+            assert!(path_matches("ci/gate/*.toml", "CI/GATE/POLICY.TOML"));
+            assert!(!path_matches("ci/gate/*.toml", "ci/gate/policy.toml."));
+            assert!(!path_matches("ci/gate/*.toml", "ci/gate/policy.toml:ads"));
+        }
+        #[cfg(all(not(windows), not(target_os = "macos")))]
         {
             assert!(!path_matches("CLAUDE.md", "claude.md"));
             assert!(!path_matches("ci/gate/*.toml", "ci/gate/policy.toml."));
