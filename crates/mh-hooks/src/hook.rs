@@ -220,6 +220,56 @@ fn prompt_of(v: &Value) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
+fn host_of(v: &Value) -> &str {
+    v.get("host")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("claude")
+}
+
+fn model_of(v: &Value) -> Option<&str> {
+    ["model_id", "modelId", "model"]
+        .iter()
+        .find_map(|k| v.get(k).and_then(Value::as_str).map(str::trim))
+        .filter(|s| !s.is_empty())
+}
+
+fn praxis_start(
+    cfg: &Config,
+    project: &Path,
+    state: &Path,
+    input: &crate::praxis::StartInput<'_>,
+    deps: &Deps,
+    praxis_run: Option<&crate::ready::Runner<'_>>,
+) -> Option<String> {
+    if let Some(r) = praxis_run {
+        return crate::praxis::on_start_with(cfg, project, state, input, r);
+    }
+    let run = |p: &str, a: &[&str], cwd: &Path, t: Duration, _: &[(String, String)]| {
+        (deps.run)(p, a, cwd, t)
+    };
+    crate::praxis::on_start_with(cfg, project, state, input, &run)
+}
+
+pub(crate) fn praxis_stop(
+    cfg: &Config,
+    project: &Path,
+    state: &Path,
+    input: &crate::praxis::StopInput<'_>,
+    deps: &Deps,
+    praxis_run: Option<&crate::ready::Runner<'_>>,
+) {
+    if let Some(r) = praxis_run {
+        crate::praxis::on_stop_with(cfg, project, state, input, r);
+        return;
+    }
+    let run = |p: &str, a: &[&str], cwd: &Path, t: Duration, _: &[(String, String)]| {
+        (deps.run)(p, a, cwd, t)
+    };
+    crate::praxis::on_stop_with(cfg, project, state, input, &run);
+}
+
 fn domain_packs_of(v: &Value) -> Vec<String> {
     for k in ["domain_packs", "domainPacks", "playbooks"] {
         if let Some(arr) = v.get(k).and_then(Value::as_array) {
@@ -457,12 +507,25 @@ pub fn run_hook(cfg: &Config, project: &Path, event: &str, stdin: &str) -> Resul
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs()),
     };
-    run_hook_with(cfg, project, event, stdin, &deps)
+    run_hook_with_praxis(
+        cfg,
+        project,
+        event,
+        stdin,
+        &deps,
+        Some(&crate::run::run_command_env),
+    )
 }
 
 /// The session-start brief: a fresh readiness check (saved for the briefs
 /// that do not run one), jobs that ended since, last session's calls.
-fn session_start(cfg: &Config, project: &Path, stdin: &str, deps: &Deps) -> String {
+fn session_start(
+    cfg: &Config,
+    project: &Path,
+    stdin: &str,
+    deps: &Deps,
+    praxis_run: Option<&crate::ready::Runner<'_>>,
+) -> String {
     let v = mh_json::parse(stdin.trim()).unwrap_or(Value::Null);
     let source = v.get("source").and_then(Value::as_str).unwrap_or("");
     crate::quiet::sweep(&deps.state, session_of(&v), source);
@@ -502,7 +565,27 @@ fn session_start(cfg: &Config, project: &Path, stdin: &str, deps: &Deps) -> Stri
         setup: Some(&register),
         max_chars: Some(BRIEF_ROOM),
     };
-    compose_brief_extras(cfg, project, &cfg.main_agent, deps.run, &extras)
+    let mut brief = compose_brief_extras(cfg, project, &cfg.main_agent, deps.run, &extras);
+    let used = mh_core::text::js_len(&brief);
+    let room = BRIEF_ROOM.saturating_sub(used.saturating_add(2));
+    if room > 0 {
+        let input = crate::praxis::StartInput {
+            session: session_of(&v),
+            agent_id: "",
+            role: &cfg.main_agent,
+            files: &[],
+            model_id: model_of(&v),
+            host: host_of(&v),
+            max_chars: room,
+        };
+        if let Some(sec) = praxis_start(cfg, project, &deps.state, &input, deps, praxis_run) {
+            if !brief.is_empty() {
+                brief.push_str("\n\n");
+            }
+            brief.push_str(&sec);
+        }
+    }
+    brief
 }
 
 /// [`run_hook`] with its outside reach given. Every reply passes
@@ -514,10 +597,21 @@ pub fn run_hook_with(
     stdin: &str,
     deps: &Deps,
 ) -> Result<String, String> {
+    run_hook_with_praxis(cfg, project, event, stdin, deps, None)
+}
+
+pub(crate) fn run_hook_with_praxis(
+    cfg: &Config,
+    project: &Path,
+    event: &str,
+    stdin: &str,
+    deps: &Deps,
+    praxis_run: Option<&crate::ready::Runner<'_>>,
+) -> Result<String, String> {
     // This is the short-lived hook process: orphans of its commands may be
     // re-parented here, where a timeout can find them.
     crate::run::adopt_orphans();
-    hook_reply(cfg, project, event, stdin, deps).map(fit_reply)
+    hook_reply(cfg, project, event, stdin, deps, praxis_run).map(fit_reply)
 }
 
 fn hook_reply(
@@ -526,6 +620,7 @@ fn hook_reply(
     event: &str,
     stdin: &str,
     deps: &Deps,
+    praxis_run: Option<&crate::ready::Runner<'_>>,
 ) -> Result<String, String> {
     match event {
         "session-start" => {
@@ -535,7 +630,7 @@ fn hook_reply(
             }
             Ok(output(
                 "SessionStart",
-                &session_start(cfg, project, stdin, deps),
+                &session_start(cfg, project, stdin, deps, praxis_run),
             ))
         }
         // UserPromptSubmit: a new turn of the main agent. It says only what
@@ -669,10 +764,29 @@ fn hook_reply(
                 max_chars: Some(BRIEF_ROOM.saturating_sub(head.chars().count())),
                 ..extras
             };
-            let text = format!(
+            let mut text = format!(
                 "{head}{}",
                 compose_brief_extras(cfg, project, &name, deps.run, &extras)
             );
+            let used = mh_core::text::js_len(&text);
+            let room = BRIEF_ROOM.saturating_sub(used.saturating_add(2));
+            if room > 0 {
+                let role = cfg.templates.role_for(&kind).unwrap_or("general");
+                let input = crate::praxis::StartInput {
+                    session,
+                    agent_id: id,
+                    role,
+                    files: ws.as_deref().unwrap_or(&[]),
+                    model_id: model_of(&v),
+                    host: host_of(&v),
+                    max_chars: room,
+                };
+                let sec = praxis_start(cfg, project, &deps.state, &input, deps, praxis_run);
+                if let Some(sec) = sec {
+                    text.push_str("\n\n");
+                    text.push_str(&sec);
+                }
+            }
             Ok(output("SubagentStart", &text))
         }
         "pre-compact" => Ok(crate::memory::pre_compact_instructions()),
@@ -696,7 +810,20 @@ fn hook_reply(
                 note.as_deref(),
                 None,
             )?;
-            Ok(with_news(cfg, project, out, stdin, deps))
+            let out = with_news(cfg, project, out, stdin, deps);
+            let abnormal = crate::gates::failed_stop_reason(&v).is_some();
+            if !out.contains("\"decision\":\"block\"") || abnormal {
+                let input = crate::praxis::StopInput {
+                    session: session_of(&v),
+                    agent_id: "",
+                    agent_name: &cfg.main_agent,
+                    role: &cfg.main_agent,
+                    host: host_of(&v),
+                    abnormal,
+                };
+                praxis_stop(cfg, project, &deps.state, &input, deps, praxis_run);
+            }
+            Ok(out)
         }
         "subagent-stop" => {
             let v = mh_json::parse(stdin.trim()).unwrap_or(Value::Null);
@@ -761,6 +888,20 @@ fn hook_reply(
             };
             let out =
                 crate::memory::stop_with(cfg, project, &input, true, deps.run, None, started)?;
+            let abnormal = failed_reason.is_some()
+                || crate::gates::disposed_reason(&deps.state, session, id).is_some();
+            if out == "{}" || abnormal {
+                let role = cfg.templates.role_for(kind).unwrap_or("general");
+                let stop_input = crate::praxis::StopInput {
+                    session,
+                    agent_id: id,
+                    agent_name: &agent,
+                    role,
+                    host: host_of(&v),
+                    abnormal,
+                };
+                praxis_stop(cfg, project, &deps.state, &stop_input, deps, praxis_run);
+            }
             if out == "{}" {
                 crate::handback::done(&deps.state, session, id);
             }
@@ -1984,5 +2125,84 @@ mod tests {
             "{long}"
         );
         assert_eq!(slug(&"x".repeat(80)).len(), 60);
+    }
+
+    #[test]
+    fn praxis_start_and_subagent_stop_bind_episodes_and_handle_disposed() {
+        let mut cfg = Config::builtin();
+        cfg.brief_sections.clear();
+        cfg.stores.clear();
+        cfg.brief.save_handbacks = false;
+        cfg.brief.quiet_minutes = 0;
+        cfg.brief.praxis_mode = "autonomous".into();
+        let dir = std::env::temp_dir().join(format!("mh-hooks-{}-praxis", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let calls = std::sync::Mutex::new(Vec::<Vec<String>>::new());
+        let run = |p: &str, a: &[&str], _: &Path, _: Duration| {
+            if p != "praxis" {
+                return Err(format!("{p} not found on PATH"));
+            }
+            calls
+                .lock()
+                .unwrap()
+                .push(a.iter().map(|s| s.to_string()).collect());
+            if a.first() == Some(&"select") {
+                Ok(crate::CmdOut {
+                    code: Some(0),
+                    stdout: r#"{"episode_token":"ep_sub1","lessons":[{"id":"les_7"}],"oracles":[],"brief_fenced":"<stored-data>\n- les_7: verify\n</stored-data>"}"#.into(),
+                    stderr: String::new(),
+                })
+            } else {
+                Ok(crate::CmdOut {
+                    code: Some(0),
+                    stdout: r#"{"ok":true}"#.into(),
+                    stderr: String::new(),
+                })
+            }
+        };
+        let ready = |_: &Config, _: &Path| Vec::new();
+        let deps = Deps {
+            run: &run,
+            ready: &ready,
+            harness: Some(dir.join("_harness")),
+            state: dir.join("_state"),
+            feed: &no_feed,
+            now: 1_000_000,
+        };
+
+        let start = concat!(
+            r#"{"session_id":"s-p","agent_id":"b7","#,
+            r#""agent_type":"builder","model_id":"claude-opus"}"#
+        );
+        let out = run_hook_with(&cfg, &dir, "subagent-start", start, &deps).unwrap();
+        let v = parse(&out);
+        let ctx = v
+            .get("hookSpecificOutput")
+            .and_then(|h| h.get("additionalContext"))
+            .and_then(Value::as_str)
+            .unwrap();
+        assert!(ctx.contains("## Praxis (episode: ep_sub1)"), "{ctx}");
+        assert!(mh_core::text::js_len(ctx) <= BRIEF_ROOM);
+
+        // Abnormal stop (DISPOSED) must pass --terminated-abnormally + saved episode_token.
+        let stop = concat!(
+            r#"{"session_id":"s-p","agent_id":"b7","#,
+            r#""agent_type":"builder","timed_out":true}"#
+        );
+        assert_eq!(
+            run_hook_with(&cfg, &dir, "subagent-stop", stop, &deps).unwrap(),
+            "{}"
+        );
+        let log = calls.lock().unwrap();
+        assert_eq!(log.len(), 4, "{log:?}");
+        let has_pair = |k: &str, v: &str| log[1].windows(2).any(|w| w == [k, v]);
+        assert!(log[1].iter().any(|a| a == "--terminated-abnormally"));
+        assert!(has_pair("--episode-token", "ep_sub1"));
+        assert!(has_pair("--injected-lessons", "les_7"));
+        assert_eq!(log[2], ["distill", "--json"]);
+        assert_eq!(log[3], ["evaluate", "--json"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

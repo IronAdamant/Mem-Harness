@@ -6,7 +6,7 @@ use std::path::Path;
 const AGY_RULES_MD: &str = "\
 # Mem-Harness (AGY Integration)
 
-You have the `mem-harness` MCP server connected, fronting 11 std-only Rust agent tools with single-owner deduplication and externalized per-project stores.
+You have the `mem-harness` MCP server connected, fronting 14 std-only Rust agent tools (sharing the `Velum` core) with single-owner deduplication and externalized per-project stores.
 
 ## Core Harness Commands
 - **Readiness & active tools**: `harness_status` (includes Contract 1 5-state `tool_ledger` and `harness_brief` after `/compact`).
@@ -27,6 +27,9 @@ You have the `mem-harness` MCP server connected, fronting 11 std-only Rust agent
 - **Live locks, messages, hand-backs, plan gates & seals**: `hub_*` (pass `agent_id=\"main\"` unless assigned another name)
 - **Canonical content hashes & manifests**: `sigillum_*`
 - **Stuck background process watchman**: `vigil_*`
+- **Cross-project bitemporal semantic memory, rooms, docs & personal skills**: `mnema_*`
+- **Macro architecture knowledge graph, Leiden communities, Brandes God Nodes & cross-modal SQL/Terraform/COBOL impact**: `atlas_*`
+- **External-RSI lesson lifecycle, reusable verification oracles & survivor-driven minimal test-plan**: `praxis_*`
 
 ## AGY Notes
 - Full lifecycle parity (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `SubagentStart`, `SubagentStop`, `PreCompact`, `PostCompact`, `Stop`) runs the native `mem-harness hook --host agy` binary directly (no Node.js bridge).
@@ -133,7 +136,7 @@ pub fn write_plugin(dir: &Path, exe: &str) -> Result<(), String> {
         (
             "description",
             Value::str(
-                "Native lifecycle hooks and rules fronting eleven std-only Rust agent tools.",
+                "Native lifecycle hooks and rules fronting fourteen std-only Rust agent tools.",
             ),
         ),
         (

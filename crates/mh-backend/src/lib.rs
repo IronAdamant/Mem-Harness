@@ -1,5 +1,5 @@
 //! Backends: the things the proxy fronts. Today every backend is a stdio
-//! MCP server (one of the eleven suite tools). The trait is the seam for
+//! MCP server (one of the fourteen suite tools). The trait is the seam for
 //! later kinds (HTTP MCP, external APIs) without touching the proxy.
 
 use mh_json::Value;

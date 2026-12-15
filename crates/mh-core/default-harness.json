@@ -31,7 +31,8 @@
     "budget_chars": 8000,
     "command_timeout_s": 10,
     "nudge_on_stop": true,
-    "save_unrecorded_on_compact": true
+    "save_unrecorded_on_compact": true,
+    "praxis_mode": "shadow"
   },
   "stores": [
     { "tool": "relatum", "dir": ".swarmnotes", "env": "SWARMNOTES_DIR", "init": ["relatum", "init"],
@@ -41,7 +42,7 @@
     { "tool": "adsertio", "dir": ".adsertio", "env": "ADSERTIO_DIR", "init": ["adsertio", "init"],
       "save_hint": "adsertio_claim for a result" }
   ],
-  "git_exclude": [".stele-context", ".chisel", ".trammel", ".coordinationhub", ".wikifier_staging", ".swarmnotes", ".libellus", ".adsertio", ".probatio", ".swarmwork"],
+  "git_exclude": [".stele-context", ".chisel", ".trammel", ".coordinationhub", ".wikifier_staging", ".swarmnotes", ".libellus", ".adsertio", ".probatio", ".swarmwork", ".atlas", ".praxis"],
   "brief_sections": [
     { "name": "libellus_brief", "parse": "libellus", "command": "libellus", "args": ["brief", "--agent", "{agent}"], "weight": 50 },
     { "name": "relatum_ls", "parse": "relatum-rules", "weight": 20 },
@@ -194,6 +195,44 @@
       "strip_prefix": "vigil_",
       "disable": [],
       "role": "stale background processes: idle groups an agent waits on, waits that cannot finish, leftovers; reports with evidence, kills on request; its own state folder outside any repository"
+    },
+    {
+      "name": "mnema",
+      "kind": "stdio-mcp",
+      "ready": { "command": ["mnema", "ready", "--json"], "since": "0.1.0" },
+      "command": "mnema-mcp",
+      "args": [],
+      "env": {},
+      "disable_env": "",
+      "strip_prefix": "mnema_",
+      "disable": [],
+      "role": "cross-project bitemporal semantic memory, rooms, docs, and personal skills"
+    },
+    {
+      "name": "atlas",
+      "kind": "stdio-mcp",
+      "storage": { "kind": "cache", "env": "ATLAS_DIR" },
+      "ready": { "command": ["atlas", "ready", "--json"], "since": "0.1.0" },
+      "command": "atlas-mcp",
+      "args": [],
+      "env": { "ATLAS_MEM_HARNESS_MODE": "1" },
+      "disable_env": "",
+      "strip_prefix": "atlas_",
+      "disable": [],
+      "role": "macro architecture knowledge graph, Leiden communities, Brandes God Nodes, cross-modal SQL/Terraform/COBOL impact"
+    },
+    {
+      "name": "praxis",
+      "kind": "stdio-mcp",
+      "storage": { "kind": "data", "env": "PRAXIS_DIR" },
+      "ready": { "command": ["praxis", "ready", "--json"], "since": "0.1.0" },
+      "command": "praxis-mcp",
+      "args": [],
+      "env": {},
+      "disable_env": "PRAXIS_DISABLE",
+      "strip_prefix": "praxis_",
+      "disable": [],
+      "role": "autonomous External-RSI lesson lifecycle, reusable verification oracles, survivor-driven minimal test-plan"
     }
   ],
   "ownership": [
@@ -264,6 +303,27 @@
       "owner": "adsertio",
       "why": "verdicts are computed from evidence, never remembered",
       "disable": {}
+    },
+    {
+      "feature": "cross-project-semantic-memory",
+      "protect": ["recall", "remember"],
+      "owner": "mnema",
+      "why": "cross-project bitemporal semantic memory, rooms, docs, and personal skills live only in Mnema",
+      "disable": {}
+    },
+    {
+      "feature": "macro-architecture-graph",
+      "protect": ["query_subgraph", "diff_impact", "cross_impact"],
+      "owner": "atlas",
+      "why": "macro architecture communities, Brandes God Nodes, and cross-modal SQL/Terraform/COBOL impact live only in Atlas",
+      "disable": {}
+    },
+    {
+      "feature": "rsi-lesson-lifecycle",
+      "protect": ["select", "ingest", "test_plan"],
+      "owner": "praxis",
+      "why": "causal lesson lifecycle, canary fitness, reusable oracle packs, and survivor-driven minimal test plans live only in Praxis",
+      "disable": {}
     }
   ],
   "routes": [
@@ -301,10 +361,16 @@
     { "question": "a rule or convention every agent must follow", "tool": "relatum_new", "also": ["relatum_get"],
       "phrases": ["a decision every agent needs", "shared note", "convention", "constraint"],
       "do_not_use_for": [
-        { "pattern": "private note to self or dead end", "route_to": "libellus_note" }
+        { "pattern": "private note to self or dead end", "route_to": "libellus_note" },
+        { "pattern": "cross-project semantic recall", "route_to": "mnema_recall" },
+        { "pattern": "task lessons oracles or minimal test plan", "route_to": "praxis_select" }
       ] },
     { "question": "a private question, decision or dead end", "tool": "libellus_note",
-      "phrases": ["remember this", "note to self", "dead end", "open question"] },
+      "phrases": ["remember this", "note to self", "dead end", "open question"],
+      "do_not_use_for": [
+        { "pattern": "cross-project semantic recall", "route_to": "mnema_recall" },
+        { "pattern": "task lessons oracles or minimal test plan", "route_to": "praxis_select" }
+      ] },
     { "question": "what is waiting, running, blocked on what", "tool": "libellus_board",
       "phrases": ["task board", "queue of lanes", "todo list", "what is blocked", "work queue"] },
     { "question": "hand back so it survives a restart", "tool": "hub_hand_back", "also": ["hub_get_hand_backs"],
@@ -322,7 +388,28 @@
     { "question": "is this file or delivery unchanged since it was stamped", "tool": "sigillum_verify", "also": ["sigillum_verify_manifest", "sigillum_hash", "sigillum_verify_sig"],
       "phrases": ["verify a stamp", "check a stamp", "has this file changed since", "is the delivery intact", "verify a manifest", "stamp a file", "content hash", "sha256-c1", "detached signature", "verify-sig"] },
     { "question": "who holds a file, or message another agent", "tool": "hub_who", "also": ["hub_send_message"],
-      "phrases": ["file lock", "lock a file", "send a message", "several agents in one working tree"] }
+      "phrases": ["file lock", "lock a file", "send a message", "several agents in one working tree"] },
+    { "question": "recall cross-project memory, docs, or personal skills", "tool": "mnema_recall", "also": ["mnema_remember"],
+      "phrases": ["cross-project semantic memory", "semantic recall across repos", "bitemporal memory", "mnema rooms", "personal skills", "remember across projects"],
+      "do_not_use_for": [
+        { "pattern": "private note task board or spend", "route_to": "libellus_note" },
+        { "pattern": "project rule or convention", "route_to": "relatum_new" },
+        { "pattern": "task lessons oracles or test plan", "route_to": "praxis_select" }
+      ] },
+    { "question": "macro architecture graph, God Nodes, or cross-modal impact", "tool": "atlas_query_subgraph", "also": ["atlas_diff_impact", "atlas_cross_impact"],
+      "phrases": ["architecture communities", "Leiden communities", "Brandes God Nodes", "cross-modal SQL Terraform COBOL impact", "macro knowledge graph", "cross-repo architecture impact"],
+      "do_not_use_for": [
+        { "pattern": "single-repo symbol callers or definition", "route_to": "stele_find_references" },
+        { "pattern": "single-repo file importers or dependents", "route_to": "wikifier_get_dependents" },
+        { "pattern": "which tests to run after an edit", "route_to": "chisel_diff_impact" }
+      ] },
+    { "question": "which lessons or oracles apply, or minimal test-plan", "tool": "praxis_select", "also": ["praxis_test_plan", "praxis_ingest", "praxis_oracle"],
+      "phrases": ["which lessons or oracles apply to this task", "do I need new tests", "minimal test plan", "survivor-driven test plan", "record learning episode", "reusable oracle pack", "canary lesson lifecycle"],
+      "do_not_use_for": [
+        { "pattern": "private note task board or spend", "route_to": "libellus_note" },
+        { "pattern": "project rule or convention", "route_to": "relatum_new" },
+        { "pattern": "cross-project semantic recall", "route_to": "mnema_recall" }
+      ] }
   ],
   "templates": {
     "plan_tokens": 300000,

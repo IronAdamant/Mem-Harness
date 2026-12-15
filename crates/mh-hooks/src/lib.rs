@@ -12,6 +12,7 @@ pub mod handback;
 pub mod hook;
 pub mod hub;
 pub mod memory;
+pub mod praxis;
 pub mod protect;
 pub mod quiet;
 pub mod ready;

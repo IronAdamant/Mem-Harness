@@ -5,7 +5,7 @@ use mh_core::Config;
 use mh_json::Value;
 
 /// The most `instructions` may hold; Claude Code shows it in every session.
-pub const INSTRUCTIONS_MAX: usize = 2000;
+pub const INSTRUCTIONS_MAX: usize = 2600;
 
 /// The `instructions` of the `initialize` reply: who owns each feature,
 /// which tool answers which question, and the rule to re-read claims and

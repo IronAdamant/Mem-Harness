@@ -66,35 +66,40 @@ fn versions_match_across_cargo_server_and_npm_manifests() {
 }
 
 #[test]
-fn docs_and_config_agree_on_eleven_backends_ten_ownerships_and_eight_role_kernels() {
+fn docs_and_config_agree_on_fourteen_backends_thirteen_ownerships_and_eight_role_kernels() {
     let cfg = Config::builtin();
-    assert_eq!(cfg.backends.len(), 11, "must front all 11 backends");
+    assert_eq!(cfg.backends.len(), 14, "must front all 14 backends");
     assert_eq!(
         cfg.ownership.len(),
-        10,
-        "must preserve all 10 single-owner deduplication entries"
+        13,
+        "must preserve all 13 single-owner deduplication entries"
     );
 
     let readme = read("README.md");
     assert!(
-        readme.contains("eleven std-only"),
-        "README must state eleven tools"
+        readme.contains("fourteen std-only"),
+        "README must state fourteen tools"
     );
     assert!(
-        !readme.contains("ten std-only"),
-        "README must not contain stale 'ten std-only'"
+        !readme.contains("eleven std-only") && !readme.contains("ten std-only"),
+        "README must not contain stale backend counts"
     );
+    for tool in ["Mnema", "Atlas", "Praxis", "Velum"] {
+        assert!(readme.contains(tool), "README.md missing `{tool}`");
+    }
 
     let backend_lib = read("crates/mh-backend/src/lib.rs");
     assert!(
-        !backend_lib.contains("nine suite tools"),
-        "mh-backend lib.rs still has stale 'nine suite tools'"
+        !backend_lib.contains("eleven suite tools") && !backend_lib.contains("nine suite tools"),
+        "mh-backend lib.rs still has stale suite tool count"
     );
 
     let server_raw = read("server.json");
     assert!(
-        server_raw.contains("eleven") && !server_raw.contains("ten std-only"),
-        "server.json must describe eleven suite tools"
+        server_raw.contains("fourteen")
+            && !server_raw.contains("eleven")
+            && !server_raw.contains("ten std-only"),
+        "server.json must describe fourteen suite tools"
     );
 
     // Every Role Kernel + scout_brief + legacy cards must exist in builtin config and README.

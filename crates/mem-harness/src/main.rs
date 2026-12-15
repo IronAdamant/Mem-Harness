@@ -1,5 +1,5 @@
 //! `mem-harness`: one MCP server and one set of hooks in front of the
-//! eleven suite tools. See DESIGN.md.
+//! fourteen suite tools. See DESIGN.md.
 
 mod agy_install;
 mod doctor_checks;
@@ -28,7 +28,7 @@ Usage:
   mem-harness read-only-tools [--json]  print the allow-list line of read-only tools for an agent definition
   mem-harness used-tools [--sessions N] [--top N] [--curated] [--json]
                                         this project's tools by calls in its newest N saved sessions (default
-                                        all kept, 20), or the built-in curated 12-tool shortlist (--curated)
+                                        all kept, 20), or the built-in curated 17-tool shortlist (--curated)
   mem-harness env [--powershell]        print the store variables, to run the tools by hand with the same stores
   mem-harness projects                  list the projects with stores kept by the harness
   mem-harness projects move OLD NEW     carry a renamed or moved project's stores to its new path
@@ -872,7 +872,7 @@ fn cmd_used_tools(rest: &[String]) -> Result<(), String> {
             ]);
             println!("{}", out.to_json());
         } else {
-            println!("# Built-in curated 12-tool shortlist (~85-90% smaller tools/list; unlisted tools run via harness_call):");
+            println!("# Built-in curated 17-tool shortlist (~85% smaller tools/list; unlisted tools run via harness_call):");
             println!(
                 "# Shorthand: {{\"listed_tools\":\"curated\"}}  (or set MEM_HARNESS_SHORTLIST=1)"
             );

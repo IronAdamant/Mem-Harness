@@ -1,6 +1,6 @@
 # Mem-Harness — Agent Contract (`AGENTS.md`)
 
-Mem-Harness (`v0.13.0`) is the **orchestration proxy, lifecycle hook host, single-owner deduplicator, and hard enforcement gatekeeper** of the IronAdamant suite. It fronts all **eleven std-only** Rust tools (`stele`, `wikifier`, `chisel`, `trammel`, `probatio`, `hub`, `relatum`, `libellus`, `adsertio`, `sigillum`, `vigil`) as one stdio MCP server (`mem-harness mcp`) and one set of native lifecycle hooks (`mem-harness hook [--host claude|agy] <event>`) for Claude Code and Antigravity (AGY).
+Mem-Harness (`v0.13.0`) is the **orchestration proxy, lifecycle hook host, single-owner deduplicator, and hard enforcement gatekeeper** of the IronAdamant suite. It fronts all **fourteen std-only** Rust tools (`stele`, `wikifier`, `chisel`, `trammel`, `probatio`, `hub`, `relatum`, `libellus`, `adsertio`, `sigillum`, `vigil`, `mnema`, `atlas`, `praxis`, with `Velum` as the shared pure-`std` core) as one stdio MCP server (`mem-harness mcp`) and one set of native lifecycle hooks (`mem-harness hook [--host claude|agy] <event>`) for Claude Code and Antigravity (AGY).
 
 Read [DESIGN.md](DESIGN.md) for historical design rationale and [README.md](README.md) for user setup and reference.
 
@@ -12,10 +12,10 @@ Read [DESIGN.md](DESIGN.md) for historical design rationale and [README.md](READ
 | --- | --- |
 | `crates/mh-json` | Strict, zero-dep JSON `Value`, parser, and serializer preserving raw number text for exact JSON-RPC ID and argument passthrough |
 | `crates/mh-sys` | **Sole `unsafe` crate**: OS process groups (`signal_group`, `signal`), Linux `PR_SET_PDEATHSIG`/subreaper, descendant enumeration, Windows kill-on-close Job Objects and non-inherited stdio handles |
-| `crates/mh-core` | `default-harness.json` (embedded), `config.rs` (3-layer config, 10 ownership bindings, `ROLE_KERNELS`, `CURATED_LISTED_TOOLS`, `normalize_ntfs_segment` & `strip_windows_device_prefix`), `contract.rs` (Contract 1 `tool_ledger`, Contract 5 `VerificationContract`), `identity.rs`, `project.rs`, `storage.rs`, `inbox.rs`, `usage.rs`, `offered.rs`, `text.rs` |
+| `crates/mh-core` | `default-harness.json` (embedded), `config.rs` (3-layer config, 13 ownership bindings, `ROLE_KERNELS`, 17-tool `CURATED_LISTED_TOOLS`, `brief.praxis_mode`, `normalize_ntfs_segment` & `strip_windows_device_prefix`), `contract.rs` (Contract 1 `tool_ledger`, Contract 5 `VerificationContract`), `identity.rs`, `project.rs`, `storage.rs`, `inbox.rs`, `usage.rs`, `offered.rs`, `text.rs` |
 | `crates/mh-backend` | `Backend` trait, `stdio.rs` (`StdioBackend` spawning/supervising child MCP servers with computed `*_DISABLE` and store envs), `bin/mh-fake-mcp.rs` test double |
 | `crates/mh-adapters` | Direct read-only native readers (`relatum.rs` for `.swarmnotes/` rules and seal-open verification) |
-| `crates/mh-hooks` | `hook.rs` (Claude Code & AGY dispatcher), `agy.rs` (AGY protojson protocol & JSONL transcript parser), `activate.rs` (0-token conditional root activation), `gates.rs` (`DISPOSED` subagent tracking, mechanical critic short-circuit, `write_set` enforcement, Contract 5 contract persistence, Two-Phase Closure warning), `protect.rs` (active `brief.protected` hard-deny), `snapshot.rs` (pre/post git working-tree delta snapshots), `brief.rs`, `start.rs`, `memory.rs`, `handback.rs`, `background.rs`, `context.rs`, `drift.rs`, `first_edit.rs`, `hub.rs`, `quiet.rs`, `ready.rs`, `spend.rs`, `stores.rs`, `run.rs` |
+| `crates/mh-hooks` | `hook.rs` (Claude Code & AGY dispatcher), `agy.rs` (AGY protojson protocol & JSONL transcript parser), `activate.rs` (0-token conditional root activation), `praxis.rs` (Praxis External-RSI Start/Stop episode binding, `select`/`ingest`/`distill`/`evaluate` integration), `gates.rs` (`DISPOSED` subagent tracking, mechanical critic short-circuit, `write_set` enforcement, Contract 5 contract persistence, Two-Phase Closure warning), `protect.rs` (active `brief.protected` hard-deny), `snapshot.rs` (pre/post git working-tree delta snapshots), `brief.rs`, `start.rs`, `memory.rs`, `handback.rs`, `background.rs`, `context.rs`, `drift.rs`, `first_edit.rs`, `hub.rs`, `quiet.rs`, `ready.rs`, `spend.rs`, `stores.rs`, `run.rs` |
 | `crates/mh-proxy` | `server.rs` (stdio MCP multiplexer, `listed_tools` shortlist, `harness_call`), `catalog.rs` (tool routing, `hide_tools`/`only_tools`, `ignored_disable` audit), `assist.rs` (`harness_ask` with `do_not_use_for` negative triggers, `harness_template` RoleKernel x DomainPack x VerificationContract composition, `harness_lint_brief`), `jobs.rs` (async job watcher -> inbox), `seals.rs` (ordered Libellus/Relatum seal feed to CoordinationHub), `text.rs` |
 | `crates/mem-harness` | Binary CLI (`main.rs`), `agy_install.rs` (AGY plugin bundle generator), `doctor_checks.rs` (shadow-copy ban + Contract 1 `tool_ledger`), integration tests (`doc_parity.rs`, `hub_wiring.rs`, `install_paths.rs`, `protected_hooks.rs`, `zero_deps.rs`) |
 
@@ -29,12 +29,12 @@ Read [DESIGN.md](DESIGN.md) for historical design rationale and [README.md](READ
    - Every `[dependencies]` entry in each crate's `Cargo.toml` must actually be used in code.
 2. **Rust-only shipping code:** Do not add runtime shell/Python/JS scripts outside the existing `npm/` platform launchers.
 3. **Isolated `unsafe`:** All `unsafe` blocks and OS FFI calls MUST stay exclusively inside `crates/mh-sys/src/lib.rs`.
-4. **11 backends, 10 single-owner bindings, `0 ignored_disable`:**
-   - `Config::builtin().backends.len() == 11` (`stele`, `wikifier`, `chisel`, `trammel`, `probatio`, `hub`, `relatum`, `libellus`, `adsertio`, `sigillum`, `vigil`).
-   - `Config::builtin().ownership.len() == 10`: `locks` (`hub`), `messages` (`hub`), `task-board` (`libellus`), `sub-agent-registry` (`host`), `rules` (`relatum`), `private-notes` (`libellus`), `shared-notes` (`relatum`), `file-change-journal` (`wikifier`), `plan-handoff-notes` (`trammel`), `claims` (`adsertio`).
+4. **14 backends, 13 single-owner bindings, `0 ignored_disable`:**
+   - `Config::builtin().backends.len() == 14` (`stele`, `wikifier`, `chisel`, `trammel`, `probatio`, `hub`, `relatum`, `libellus`, `adsertio`, `sigillum`, `vigil`, `mnema`, `atlas`, `praxis`).
+   - `Config::builtin().ownership.len() == 13`: `locks` (`hub`), `messages` (`hub`), `task-board` (`libellus`), `sub-agent-registry` (`host`), `rules` (`relatum`), `private-notes` (`libellus`), `shared-notes` (`relatum`), `file-change-journal` (`wikifier`), `plan-handoff-notes` (`trammel`), `claims` (`adsertio`), `cross-project-semantic-memory` (`mnema`), `macro-architecture-graph` (`atlas`), `rsi-lesson-lifecycle` (`praxis`).
    - Every backend's `*_DISABLE` env var is computed from `ownership` + `profile` + `backend.disable`; trimming an owner's `protect` tool or targeting a backend without `disable_env` is a hard config error.
    - At runtime, `mh-proxy/src/catalog.rs` checks whether any backend still offers a tool it was told to disable and surfaces any leak in `harness_status` under `ignored_disable` (**invariant: `ignored_disable` must be empty across all backends**).
-5. **Project config security boundary:** `<project>/.mem-harness/harness.json` may ONLY set `PROJECT_KEYS` (`profile`, `brief`, `main_agent`, `listed_tools`). Unknown keys are hard errors at every layer; untrusted repos can never inject commands, routes, or prompt prose.
+5. **Project config security boundary:** `<project>/.mem-harness/harness.json` may ONLY set `PROJECT_KEYS` (`profile`, `brief`, `main_agent`, `listed_tools`). Unknown keys are hard errors at every layer; untrusted repos can never inject commands, routes, or prompt prose. `brief.praxis_mode` is strictly validated as `"off" | "shadow" | "canary" | "autonomous"` (default `"shadow"`).
 6. **Windows NTFS path normalization (`mh-core::config` & `mh-hooks::protect`):**
    - Path comparisons for `brief.protected` and declared `write_set` MUST normalize through `strip_windows_device_prefix` (`\\?\`, `\\.\`, `\\?\UNC\`), `normalize_ntfs_segment` (strip NTFS Alternate Data Streams `::$DATA`/`:ads` while preserving drive prefixes like `C:`, trim trailing `.` and ASCII spaces while preserving `.` and `..`), and case-insensitive matching on Windows. Never bypass `normalize_match_path` when checking write permissions.
 7. **Hook safety, budgets & hidden token policy:**
@@ -43,8 +43,8 @@ Read [DESIGN.md](DESIGN.md) for historical design rationale and [README.md](READ
    - `harness_call` must NEVER appear in `allow_list` or `reviewer_allow_list` (it reaches write tools).
 8. **Doc & manifest parity (`crates/mem-harness/tests/doc_parity.rs`):**
    - `Cargo.toml`, `server.json`, and all 6 `npm/mem-harness*/package.json` files must share the exact workspace version (`0.13.0`).
-   - `README.md` MUST contain `"eleven std-only"`, MUST NOT contain `"ten std-only"`, and MUST mention every Role Kernel (`` `coordinator` ``, `` `scout` ``, `` `analyst` ``, `` `debugger` ``, `` `builder` ``, `` `runner` ``, `` `critic` ``, `` `steward` ``) and every extra template (`` `scout_brief` ``, `` `reviewer` ``, `` `finisher` ``, `` `checker` ``, `` `handback` ``, `` `review` ``, `` `lead` ``).
-   - `server.json` must describe eleven tools and never `"ten std-only"`.
+   - `README.md` MUST contain `"fourteen std-only"`, MUST NOT contain `"eleven std-only"` or `"ten std-only"`, and MUST mention `Mnema`, `Atlas`, `Praxis`, `Velum`, every Role Kernel (`` `coordinator` ``, `` `scout` ``, `` `analyst` ``, `` `debugger` ``, `` `builder` ``, `` `runner` ``, `` `critic` ``, `` `steward` ``), and every extra template (`` `scout_brief` ``, `` `reviewer` ``, `` `finisher` ``, `` `checker` ``, `` `handback` ``, `` `review` ``, `` `lead` ``).
+   - `server.json` must describe fourteen tools and never `"eleven"` or `"ten std-only"`.
 
 ---
 
@@ -53,9 +53,13 @@ Read [DESIGN.md](DESIGN.md) for historical design rationale and [README.md](READ
 - **8 Composable Role Kernels (`mh-core/default-harness.json`, `mh-proxy/src/assist.rs`):**
   - `ROLE_KERNELS`: `coordinator`, `scout`, `analyst`, `debugger`, `builder`, `runner`, `critic`, `steward` (+ `scout_brief` and legacy cards `reviewer`, `finisher`, `checker`, `handback`, `review`, `lead`).
   - `harness_template` composes `RoleKernel` + optional Relatum `domain_packs` (`<id>#<slug>`) + optional Chisel Contract 5 `verification_contract` (`R0`/`R1`/`R2`, `critic_blocking_scope`).
-- **Curated 12-Tool Shortlist (`CURATED_LISTED_TOOLS` in `mh-core/src/config.rs`):**
+- **Curated 17-Tool Shortlist (`CURATED_LISTED_TOOLS` in `mh-core/src/config.rs`):**
   - Enabled via `"listed_tools": "curated"`, `MEM_HARNESS_SHORTLIST=1`, or pasted from `mem-harness used-tools --curated`.
-  - Shrinks `tools/list` ~88% (~139.6 KB -> ~16–20 KB) while activating `harness_call {tool, arguments}` for every unlisted enabled tool.
+  - Shrinks `tools/list` ~85% while activating `harness_call {tool, arguments}` for every unlisted enabled tool.
+- **Praxis External-RSI Lifecycle Hooks (`mh-hooks/src/praxis.rs`):**
+  - Controlled via `brief.praxis_mode` (`"off" | "shadow" | "canary" | "autonomous"`, default `"shadow"`).
+  - `SessionStart` / `SubagentStart` runs `praxis select` (strictly capped within `BRIEF_ROOM` = 9,500 chars) and persists `(episode_token, injected_lessons)` per `(session, agent_id)`.
+  - `Stop` / `SubagentStop` runs `praxis ingest --from-siblings` (or `--terminated-abnormally` on failure/timeout/`DISPOSED`, with `--shadow` in shadow mode, followed by `praxis distill` and `praxis evaluate` in `canary`/`autonomous`). Degrades silently if `praxis` is absent (zero hook errors, zero Stop blocking).
 - **Hard Enforcement Gates (`mh-hooks/src/gates.rs`, `protect.rs`, `snapshot.rs`):**
   - `PreToolUse` hard-denies edits matching `brief.protected`, direct writes when `brief.coordinator_non_ic: true`, CoordinationHub locked/superseded files (`coordinationhub gate`), resuming a `DISPOSED` subagent ID, and critic/reviewer dispatch when `.mechanical-gates.json` / `.swarmwork/mechanical_gates.json` is red (`critic_invocations == 0`).
   - `SubagentStart` captures pre-run per-file scope snapshots and persists declared `write_set`; `SubagentStop` diffs post-run git state fail-closed against `write_set` and `brief.protected`, catching shell writes missed by editor-only `PreToolUse`.
@@ -102,4 +106,4 @@ Key targeted suites:
 - **Windows upgrade locking:** Close Claude Code / AGY before replacing a running `mem-harness.exe`.
 - **No double MCP registration:** Never register individual backend MCP servers alongside `mem-harness` in Claude Code or AGY (tools appear twice). Exception: keep Vigil's hooks (`vigil hook <event>`) installed separately because Mem-Harness does not run Vigil's hooks.
 - **No workspace shadow copies:** Keep AGY/Claude Code `mem-harness` hooks and rules strictly in the global install/plugin; workspace-local copies cause duplicate fires and are flagged by `mem-harness doctor`.
-- **Environment propagation:** Every child backend server and CLI command launched by Mem-Harness receives `MEM_HARNESS=1`, `MEM_HARNESS_TOOL_PREFIX`, and every backend's external store env var (`STELE_CONTEXT_STORAGE_DIR`, `CHISEL_STORAGE_DIR`, `TRAMMEL_DB_PATH`, etc.) so Adsertio resolves moved stores automatically.
+- **Environment propagation:** Every child backend server and CLI command launched by Mem-Harness receives `MEM_HARNESS=1`, `MEM_HARNESS_TOOL_PREFIX`, and every backend's external store env var (`STELE_CONTEXT_STORAGE_DIR`, `ATLAS_DIR`, `CHISEL_STORAGE_DIR`, `TRAMMEL_DB_PATH`, `PRAXIS_DIR`, etc.) so Adsertio and Praxis resolve moved sibling stores automatically.

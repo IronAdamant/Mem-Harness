@@ -1645,13 +1645,21 @@ impl Shared {
             })
         });
         let on: HashSet<String> = lock(&self.state).catalog.targets.keys().cloned().collect();
-        let text = assist::template_composed(
+        let mut text = assist::template_composed(
             &self.cfg,
             &|t: &str| on.contains(t),
             kind,
             &domain_packs,
             contract.as_ref(),
         )?;
+        if self.cfg.brief.praxis_mode != "off" && on.contains("praxis_select") {
+            if let Some(project) = self.project.as_deref() {
+                if let Some(sec) = mh_hooks::praxis::template_section(&self.cfg, project, kind) {
+                    text.push_str("\n\n");
+                    text.push_str(&sec);
+                }
+            }
+        }
         Ok(text::text_result(text, false))
     }
 

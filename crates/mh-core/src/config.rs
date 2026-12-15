@@ -292,9 +292,9 @@ pub const ROLE_KERNELS: &[&str] = &[
     "steward",
 ];
 
-/// Curated 12-tool shortlist (`"listed_tools": "curated"` or `MEM_HARNESS_SHORTLIST=1`):
-/// shrinks per-turn `tools/list` by ~85-90% (~144 KB -> ~16-18 KB) while keeping
-/// every other enabled backend tool one call away via `harness_call`.
+/// Curated 17-tool shortlist (`"listed_tools": "curated"` or `MEM_HARNESS_SHORTLIST=1`):
+/// shrinks per-turn `tools/list` by ~85% while keeping every other enabled
+/// backend tool one call away via `harness_call`.
 pub const CURATED_LISTED_TOOLS: &[&str] = &[
     "stele_find_references",
     "stele_find_definition",
@@ -308,6 +308,11 @@ pub const CURATED_LISTED_TOOLS: &[&str] = &[
     "hub_plan_get",
     "sigillum_verify",
     "vigil_stale",
+    "mnema_recall",
+    "atlas_query_subgraph",
+    "atlas_diff_impact",
+    "praxis_select",
+    "praxis_test_plan",
 ];
 
 /// Words in an agent type that pick a role card when `templates.roles`
@@ -519,6 +524,9 @@ pub struct BriefConfig {
     /// 0-token conditional root activation: skip harness brief/rule injection
     /// on pure non-coding, non-repo Q&A prompts.
     pub conditional_activation: bool,
+    /// Praxis External-RSI hook lifecycle mode: `off`, `shadow` (default),
+    /// `canary`, or `autonomous`.
+    pub praxis_mode: String,
 }
 
 /// Default `brief.nudge_paths`: configuration, rules and agent definitions.
@@ -1900,6 +1908,7 @@ fn parse_config(v: &Value, _source: &str) -> Result<Config, String> {
             "handbacks_days",
             "coordinator_non_ic",
             "conditional_activation",
+            "praxis_mode",
         ],
         "brief",
     )?;
@@ -1925,6 +1934,15 @@ fn parse_config(v: &Value, _source: &str) -> Result<Config, String> {
         Some(x) => match x.as_str() {
             Some(s @ ("rules" | "edits")) => s.to_string(),
             _ => return Err("brief.nudge_when: \"rules\" or \"edits\" expected".into()),
+        },
+    };
+    const PRAXIS_MODE_ERR: &str =
+        "brief.praxis_mode: \"off\", \"shadow\", \"canary\" or \"autonomous\" expected";
+    let praxis_mode = match b.get("praxis_mode") {
+        None => "shadow".to_string(),
+        Some(x) => match x.as_str() {
+            Some(s @ ("off" | "shadow" | "canary" | "autonomous")) => s.to_string(),
+            _ => return Err(PRAXIS_MODE_ERR.into()),
         },
     };
     let decision_words = match b.get("decision_words") {
@@ -1966,6 +1984,7 @@ fn parse_config(v: &Value, _source: &str) -> Result<Config, String> {
         handbacks_days: int_in(&b, "handbacks_days", 30, 1, 3650, "brief")?,
         coordinator_non_ic: bool_or(&b, "coordinator_non_ic", false, "brief")?,
         conditional_activation: bool_or(&b, "conditional_activation", true, "brief")?,
+        praxis_mode,
     };
 
     let mut backends = Vec::new();
@@ -2313,9 +2332,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builtin_is_valid_and_has_eleven_backends() {
+    fn builtin_is_valid_and_has_fourteen_backends() {
         let c = Config::builtin();
-        assert_eq!(c.backends.len(), 11);
+        assert_eq!(c.backends.len(), 14);
+        assert_eq!(c.ownership.len(), 13);
+        assert_eq!(c.brief.praxis_mode, "shadow");
         // Sigillum: stateless, no store, no switch, no owned feature; its
         // tools keep one prefix (sigillum_verify, not sigillum_sigillum_verify).
         let s = c.backend("sigillum").unwrap();
@@ -2345,6 +2366,58 @@ mod tests {
         );
         assert!(!c.ownership.iter().any(|o| o.owner == "vigil"));
         assert!(c.routes.iter().any(|r| r.tool == "vigil_stale"));
+        // Mnema (#12): global cross-project store (~/.mnema), owns cross-project-semantic-memory.
+        let m = c.backend("mnema").unwrap();
+        assert!(m.storage.is_none());
+        assert_eq!(m.disable_env, "");
+        assert_eq!(c.exposed_name("mnema", "mnema_recall"), "mnema_recall");
+        assert_eq!(
+            m.ready.as_ref().unwrap().command,
+            ["mnema", "ready", "--json"]
+        );
+        assert!(c
+            .ownership
+            .iter()
+            .any(|o| o.feature == "cross-project-semantic-memory" && o.owner == "mnema"));
+        assert!(c.routes.iter().any(|r| r.tool == "mnema_recall"));
+        // Atlas (#13): externalized cache store (ATLAS_DIR), owns macro-architecture-graph.
+        let a = c.backend("atlas").unwrap();
+        let a_st = a.storage.as_ref().unwrap();
+        assert_eq!(a_st.kind, crate::storage::Kind::Cache);
+        assert_eq!(a_st.env, "ATLAS_DIR");
+        assert!(a
+            .env
+            .iter()
+            .any(|(k, v)| k == "ATLAS_MEM_HARNESS_MODE" && v == "1"));
+        assert_eq!(
+            c.exposed_name("atlas", "atlas_query_subgraph"),
+            "atlas_query_subgraph"
+        );
+        assert_eq!(
+            a.ready.as_ref().unwrap().command,
+            ["atlas", "ready", "--json"]
+        );
+        assert!(c
+            .ownership
+            .iter()
+            .any(|o| o.feature == "macro-architecture-graph" && o.owner == "atlas"));
+        assert!(c.routes.iter().any(|r| r.tool == "atlas_query_subgraph"));
+        // Praxis (#14): externalized data store (PRAXIS_DIR), owns rsi-lesson-lifecycle.
+        let p = c.backend("praxis").unwrap();
+        let p_st = p.storage.as_ref().unwrap();
+        assert_eq!(p_st.kind, crate::storage::Kind::Data);
+        assert_eq!(p_st.env, "PRAXIS_DIR");
+        assert_eq!(p.disable_env, "PRAXIS_DISABLE");
+        assert_eq!(c.exposed_name("praxis", "praxis_select"), "praxis_select");
+        assert_eq!(
+            p.ready.as_ref().unwrap().command,
+            ["praxis", "ready", "--json"]
+        );
+        assert!(c
+            .ownership
+            .iter()
+            .any(|o| o.feature == "rsi-lesson-lifecycle" && o.owner == "praxis"));
+        assert!(c.routes.iter().any(|r| r.tool == "praxis_select"));
     }
 
     #[test]
@@ -2660,7 +2733,7 @@ mod review_tests {
             assert!(!r.since.is_empty());
             assert_eq!(c.backend_of_cli(&r.command[0]).unwrap().name, b.name);
         }
-        for want in [".probatio", ".swarmwork"] {
+        for want in [".probatio", ".swarmwork", ".atlas", ".praxis"] {
             assert!(c.git_exclude.iter().any(|g| g == want), "{want}");
         }
         for kind in [
@@ -2745,16 +2818,22 @@ mod review_tests {
         // It may pick a profile and change brief settings, merged by key.
         std::fs::write(
             &overlay,
-            r#"{"profile":"full","brief":{"nudge_on_stop":false}}"#,
+            r#"{"profile":"full","brief":{"nudge_on_stop":false,"praxis_mode":"autonomous"}}"#,
         )
         .unwrap();
         let c = Config::load(&project).unwrap();
         assert_eq!(c.profile, "full");
         assert!(!c.brief.nudge_on_stop);
+        assert_eq!(c.brief.praxis_mode, "autonomous");
         assert_eq!(c.brief.budget_chars, 8000);
-        assert_eq!(c.backends.len(), 11);
+        assert_eq!(c.backends.len(), 14);
         assert!(c.source.contains(" + "), "{}", c.source);
         assert_eq!(c.listed_tools, None);
+
+        // Invalid brief.praxis_mode fails closed in project overlays.
+        std::fs::write(&overlay, r#"{"brief":{"praxis_mode":"yolo"}}"#).unwrap();
+        let e = Config::load(&project).unwrap_err();
+        assert!(e.contains("praxis_mode"), "{e}");
 
         // And the short list, which only hides tools from the list.
         std::fs::write(&overlay, r#"{"listed_tools":["vigil_*","libellus_note"]}"#).unwrap();
@@ -2848,8 +2927,14 @@ mod round3_tests {
             r#"{"protected":["../x"]}"#,
             r#"{"nudge_paths":["a\nb"]}"#,
             r#"{"nudge_when":"always"}"#,
+            r#"{"praxis_mode":"invalid"}"#,
+            r#"{"praxis_mode":true}"#,
         ] {
             assert!(with_brief(bad).is_err(), "{bad}");
+        }
+        for mode in ["off", "shadow", "canary", "autonomous"] {
+            let c = with_brief(&format!(r#"{{"praxis_mode":"{mode}"}}"#)).unwrap();
+            assert_eq!(c.brief.praxis_mode, mode);
         }
     }
 
@@ -3099,7 +3184,13 @@ mod short_list_tests {
         let curated = with_list(r#""curated""#).unwrap();
         let list = curated.listed_tools.as_ref().unwrap();
         assert_eq!(list.len(), CURATED_LISTED_TOOLS.len());
+        assert_eq!(list.len(), 17);
         assert!(curated.short_listed("stele_find_references"));
+        assert!(curated.short_listed("mnema_recall"));
+        assert!(curated.short_listed("atlas_query_subgraph"));
+        assert!(curated.short_listed("atlas_diff_impact"));
+        assert!(curated.short_listed("praxis_select"));
+        assert!(curated.short_listed("praxis_test_plan"));
         assert!(!curated.short_listed("sigillum_hash"));
 
         let c = Config::builtin();

@@ -208,7 +208,16 @@ fn base_claude_stdin(v: &Value, project: &Path) -> Vec<(&'static str, Value)> {
     let mut fields = vec![
         ("session_id", Value::str(field_str(v, "conversationId"))),
         ("cwd", Value::str(cwd)),
+        ("host", Value::str("agy")),
     ];
+    let model = ["modelId", "model_id", "model"]
+        .iter()
+        .map(|k| field_str(v, k))
+        .find(|s| !s.is_empty())
+        .unwrap_or("");
+    if !model.is_empty() {
+        fields.push(("model_id", Value::str(model)));
+    }
     let transcript = field_str(v, "transcriptPath");
     if !transcript.is_empty() {
         fields.push(("transcript_path", Value::str(transcript)));
@@ -287,7 +296,14 @@ pub fn run_agy_hook(
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs()),
     };
-    run_agy_hook_with(cfg, project, event, stdin, &deps)
+    run_agy_hook_inner(
+        cfg,
+        project,
+        event,
+        stdin,
+        &deps,
+        Some(&crate::run::run_command_env),
+    )
 }
 
 /// [`run_agy_hook`] with external dependencies injected for unit tests.
@@ -298,6 +314,17 @@ pub fn run_agy_hook_with(
     stdin: &str,
     deps: &Deps,
 ) -> Result<String, String> {
+    run_agy_hook_inner(cfg, project, event, stdin, deps, None)
+}
+
+fn run_agy_hook_inner(
+    cfg: &Config,
+    project: &Path,
+    event: &str,
+    stdin: &str,
+    deps: &Deps,
+    praxis_run: Option<&crate::ready::Runner<'_>>,
+) -> Result<String, String> {
     let v = mh_json::parse(stdin.trim()).unwrap_or_else(|_| Value::obj(vec![]));
     let session = field_str(&v, "conversationId");
 
@@ -307,7 +334,14 @@ pub fn run_agy_hook_with(
             fields.push(("source", Value::str("startup")));
             copy_opt_field(&v, &["prompt", "lastUserInput", "userPrompt"], "prompt", &mut fields);
             let translated = Value::obj(fields).to_json();
-            let out = hook::run_hook_with(cfg, project, "session-start", &translated, deps)?;
+            let out = hook::run_hook_with_praxis(
+                cfg,
+                project,
+                "session-start",
+                &translated,
+                deps,
+                praxis_run,
+            )?;
             Ok(extract_additional_context(&out)
                 .map(|t| inject_system_message(&t))
                 .unwrap_or_else(|| "{}".to_string()))
@@ -488,7 +522,14 @@ pub fn run_agy_hook_with(
                 &mut fields,
             );
             let translated = Value::obj(fields).to_json();
-            let out = hook::run_hook_with(cfg, project, "subagent-start", &translated, deps)?;
+            let out = hook::run_hook_with_praxis(
+                cfg,
+                project,
+                "subagent-start",
+                &translated,
+                deps,
+                praxis_run,
+            )?;
             Ok(extract_additional_context(&out)
                 .map(|t| inject_system_message(&t))
                 .unwrap_or_else(|| "{}".to_string()))
@@ -525,7 +566,14 @@ pub fn run_agy_hook_with(
             copy_opt_field(&v, &["status"], "status", &mut fields);
             copy_opt_field(&v, &["writeSet", "write_set", "scope"], "write_set", &mut fields);
             let translated = Value::obj(fields).to_json();
-            let out = hook::run_hook_with(cfg, project, "subagent-stop", &translated, deps)?;
+            let out = hook::run_hook_with_praxis(
+                cfg,
+                project,
+                "subagent-stop",
+                &translated,
+                deps,
+                praxis_run,
+            )?;
             Ok(agy_stop_reply(&out))
         }
         "pre-compact" => {
@@ -548,6 +596,17 @@ pub fn run_agy_hook_with(
         "stop" => {
             let reason = field_str(&v, "terminationReason");
             if !reason.is_empty() && reason != "NO_TOOL_CALL" {
+                if crate::gates::failed_stop_reason(&v).is_some() {
+                    let stop_input = crate::praxis::StopInput {
+                        session,
+                        agent_id: "",
+                        agent_name: &cfg.main_agent,
+                        role: &cfg.main_agent,
+                        host: "agy",
+                        abnormal: true,
+                    };
+                    hook::praxis_stop(cfg, project, &deps.state, &stop_input, deps, praxis_run);
+                }
                 return Ok(allow_decision());
             }
             let mut fields = base_claude_stdin(&v, project);
@@ -557,7 +616,8 @@ pub fn run_agy_hook_with(
                 .unwrap_or(false);
             fields.push(("stop_hook_active", Value::Bool(active)));
             let translated = Value::obj(fields).to_json();
-            let out = hook::run_hook_with(cfg, project, "stop", &translated, deps)?;
+            let out =
+                hook::run_hook_with_praxis(cfg, project, "stop", &translated, deps, praxis_run)?;
             Ok(agy_stop_reply(&out))
         }
         other => Err(format!(

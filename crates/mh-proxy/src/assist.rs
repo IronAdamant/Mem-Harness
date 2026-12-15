@@ -905,4 +905,64 @@ mod tests {
         );
         assert!(b.contains("risk_tier: R1") && c.contains("risk_tier: R1"));
     }
+
+    #[test]
+    fn mnema_atlas_and_praxis_routes_and_negative_triggers() {
+        let cfg = Config::builtin();
+        let tools = defs(&cfg);
+
+        for (q, want) in [
+            (
+                "recall cross-project semantic memory across repos",
+                "mnema_recall",
+            ),
+            (
+                "macro architecture Leiden communities and Brandes God Nodes",
+                "atlas_query_subgraph",
+            ),
+            (
+                "which lessons or oracles apply to this task",
+                "praxis_select",
+            ),
+            ("do I need new tests or minimal test plan", "praxis_select"),
+        ] {
+            let v = ask(&cfg, &tools, &all, q);
+            assert_eq!(first_tool(&v), want, "{q}: {}", v.to_json());
+        }
+
+        // Negative triggers redirect away from atlas/mnema/praxis to the single owner.
+        for (q, want, from) in [
+            (
+                "single-repo symbol callers or definition",
+                "stele_find_references",
+                "atlas_query_subgraph",
+            ),
+            (
+                "single-repo file importers or dependents",
+                "wikifier_get_dependents",
+                "atlas_query_subgraph",
+            ),
+            (
+                "cross-project semantic recall",
+                "mnema_recall",
+                "praxis_select",
+            ),
+            ("project rule or convention", "relatum_new", "mnema_recall"),
+        ] {
+            let v = ask(&cfg, &tools, &all, q);
+            assert_eq!(first_tool(&v), want, "{q}: {}", v.to_json());
+            let rerouted = v
+                .get("rerouted")
+                .and_then(Value::as_array)
+                .expect("rerouted present");
+            assert!(
+                rerouted.iter().any(|r| {
+                    r.get("from").and_then(Value::as_str) == Some(from)
+                        && r.get("to").and_then(Value::as_str) == Some(want)
+                }),
+                "{q}: {}",
+                v.to_json()
+            );
+        }
+    }
 }

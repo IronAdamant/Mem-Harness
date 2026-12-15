@@ -184,6 +184,7 @@ fn subagent_stop_flags_shell_mutated_out_of_scope_write_set_fail_closed() {
     cfg.brief.save_handbacks = false;
     cfg.brief.quiet_minutes = 0;
     cfg.brief.protected = vec!["ci/gate/*.toml".into()];
+    cfg.brief.praxis_mode = "off".into();
     cfg.stores.clear();
 
     let ready = |_: &Config, _: &Path| Vec::<Readiness>::new();

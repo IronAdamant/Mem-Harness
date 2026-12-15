@@ -16,9 +16,16 @@ use mh_json::Value;
 use std::path::Path;
 use std::time::Duration;
 
-/// The states of contract C1, plus the harness's own `unknown`.
+/// The states of contract C1, plus `constitution_tampered` and the harness's own `unknown`.
 pub const STATES: &[&str] = &[
-    "ready", "empty", "missing", "stale", "building", "damaged", "unknown",
+    "ready",
+    "empty",
+    "missing",
+    "stale",
+    "building",
+    "damaged",
+    "constitution_tampered",
+    "unknown",
 ];
 
 /// Longest `summary` or `fix` kept from a tool's answer (`harness_status`
@@ -337,6 +344,9 @@ mod version_tests {
             ("chisel 0.27.0", (0, 27, 0)),
             ("wikifier 5.9.0", (5, 9, 0)),
             (r#"{"name":"libellus","version":"1.9.0"}"#, (1, 9, 0)),
+            ("mnema 0.1.0\n", (0, 1, 0)),
+            ("atlas 0.1.0\n", (0, 1, 0)),
+            ("praxis 0.1.0\n", (0, 1, 0)),
         ] {
             assert_eq!(version_of(&out(text)), Some(want), "{text}");
         }
@@ -447,6 +457,22 @@ mod tests {
             lazy.line(),
             "libellus: ready (missing): no store yet; the first note creates it"
         );
+        // Praxis constitution_tampered is preserved honestly (never collapsed to unknown).
+        let tampered = parse(
+            "praxis",
+            "praxis",
+            "0.1.0",
+            out(
+                0,
+                "{\"ready\":false,\"state\":\"constitution_tampered\",\"summary\":\"constitution digest mismatch\",\"fix\":\"praxis doctor --json\"}",
+                "",
+            ),
+        );
+        assert_eq!(tampered.ready, Some(false));
+        assert_eq!(tampered.state, "constitution_tampered");
+        assert!(tampered
+            .line()
+            .starts_with("praxis: not ready (constitution_tampered):"));
     }
 
     /// An older tool is never sent `ready` (Trammel 4.5 would run it as a
@@ -511,7 +537,7 @@ mod tests {
             "{:?}",
             t.elapsed()
         );
-        assert_eq!(list.len(), 11);
+        assert_eq!(list.len(), 14);
         assert!(list.iter().all(|r| r.ready == Some(true)));
         let seen = seen.lock().unwrap();
         let hub = seen
@@ -531,6 +557,25 @@ mod tests {
             "MEM_HARNESS_TOOL_PREFIX",
         ] {
             assert!(stele.2.iter().any(|(ek, _)| ek == k), "{k}");
+        }
+        let atlas = seen
+            .iter()
+            .find(|(p, a, _)| p == "atlas" && a[0] == "ready")
+            .unwrap();
+        for k in [
+            "ATLAS_DIR",
+            "ATLAS_MEM_HARNESS_MODE",
+            "MEM_HARNESS",
+            "MEM_HARNESS_TOOL_PREFIX",
+        ] {
+            assert!(atlas.2.iter().any(|(ek, _)| ek == k), "{k}");
+        }
+        let praxis = seen
+            .iter()
+            .find(|(p, a, _)| p == "praxis" && a[0] == "ready")
+            .unwrap();
+        for k in ["PRAXIS_DIR", "MEM_HARNESS", "MEM_HARNESS_TOOL_PREFIX"] {
+            assert!(praxis.2.iter().any(|(ek, _)| ek == k), "{k}");
         }
     }
 }

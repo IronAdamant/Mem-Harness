@@ -113,6 +113,19 @@ fn launch_adds_the_store_by_variable_or_flag() {
     for pair in cfg.backend_env("relatum") {
         assert!(env.contains(&pair), "{pair:?} missing from {env:?}");
     }
+    // Atlas uses cache storage (ATLAS_DIR); Praxis uses data storage (PRAXIS_DIR).
+    let (s, env) = cfg.launch(&spec("atlas"), &root);
+    let want = storage::store_dir(Kind::Cache, &root, "atlas").unwrap();
+    assert!(env
+        .iter()
+        .any(|(k, v)| k == "ATLAS_DIR" && Path::new(v) == want));
+    assert_eq!(s.args, spec("atlas").args);
+    let (s, env) = cfg.launch(&spec("praxis"), &root);
+    let want = storage::store_dir(Kind::Data, &root, "praxis").unwrap();
+    assert!(env
+        .iter()
+        .any(|(k, v)| k == "PRAXIS_DIR" && Path::new(v) == want));
+    assert_eq!(s.args, spec("praxis").args);
     // Commands the harness runs get every store variable.
     let vars: Vec<String> = cfg.storage_env(&root).into_iter().map(|(k, _)| k).collect();
     assert_eq!(
@@ -120,7 +133,9 @@ fn launch_adds_the_store_by_variable_or_flag() {
         [
             "STELE_CONTEXT_STORAGE_DIR",
             "CHISEL_STORAGE_DIR",
-            "TRAMMEL_DB_PATH"
+            "TRAMMEL_DB_PATH",
+            "ATLAS_DIR",
+            "PRAXIS_DIR"
         ]
     );
 }

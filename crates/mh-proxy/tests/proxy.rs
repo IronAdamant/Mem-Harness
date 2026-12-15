@@ -618,8 +618,12 @@ fn builtin_config_instructions_fit() {
         .as_str()
         .unwrap()
         .to_string();
-    assert!(ins.len() < 2000, "{} bytes", ins.len());
+    let max = mh_proxy::INSTRUCTIONS_MAX;
+    assert!(ins.len() <= max, "{} bytes", ins.len());
     assert!(ins.contains("task-board: libellus"));
+    assert!(ins.contains("cross-project-semantic-memory: mnema"));
+    assert!(ins.contains("macro-architecture-graph: atlas"));
+    assert!(ins.contains("rsi-lesson-lifecycle: praxis"));
     assert!(
         ins.contains("which tests do I need to run for what I just changed -> chisel_diff_impact")
     );
@@ -632,6 +636,9 @@ fn builtin_config_instructions_fit() {
         "check the commit before a push or merge, keep the receipt -> trammel_verify_step",
         "hand back so it survives a restart -> hub_hand_back",
         "which agent has gone quiet -> hub_list_agents",
+        "-> mnema_recall",
+        "-> atlas_query_subgraph",
+        "-> praxis_select",
         "several agents share one working tree; with a worktree each, skip them",
         "harness_ask",
     ] {

@@ -1,6 +1,6 @@
 # Mem-Harness design
 
-A harness around Claude Code and Antigravity (AGY) that fronts eleven std-only Rust tools as one MCP
+A harness around Claude Code and Antigravity (AGY) that fronts fourteen std-only Rust tools as one MCP
 server and one set of hooks. Goal: less drift and hallucination, and
 memories that survive compaction.
 
@@ -47,6 +47,9 @@ session): the proxy writes both, the hooks read them.
 - private notes: Libellus (Stele `notes`, `kv` off); shared notes: Relatum
 - per-file change journal: Wikifier; per-plan handoff notes: Trammel
 - claims: Adsertio, plus a `relatum:` adapter
+- cross-project semantic memory: Mnema (global `~/.mnema` store)
+- macro architecture knowledge graph: Atlas (rebuildable cache via `ATLAS_DIR`)
+- autonomous External-RSI lesson lifecycle & reusable oracles: Praxis (durable data via `PRAXIS_DIR`)
 
 ## Naming
 
@@ -102,11 +105,12 @@ deleted). The harness gives it `<base>/<project id>/<backend>`:
 
 - `cache`: the OS cache folder (`~/Library/Caches/mem-harness`,
   `$XDG_CACHE_HOME/mem-harness` or `~/.cache/mem-harness`,
-  `%LOCALAPPDATA%\mem-harness\cache`). Only stele's index, which is the
-  large part (gigabytes on linux or rust) and rebuilt if the system clears
-  it.
-- `data`: `~/.mem-harness/projects`. chisel (test results and issues, not
-  only analysis), trammel (plans) and coordinationhub (locks, messages).
+  `%LOCALAPPDATA%\mem-harness\cache`). Stele's code index and Atlas's
+  architecture graph (`ATLAS_DIR`), both large and rebuildable if the system
+  clears them.
+- `data`: `~/.mem-harness/projects`. Chisel (test results and issues, not
+  only analysis), Trammel (plans), CoordinationHub (locks, messages), and
+  Praxis (`PRAXIS_DIR`, causal lesson WAL and verified oracle ledger).
 
 The project id is the folder name and an FNV-1a hash of the canonical path,
 so checkouts and worktrees never share a store, and nothing depends on git.
@@ -1006,6 +1010,40 @@ and a harness hook that started Vigil would add a process start to every
 tool call for every user, Vigil or not. Each Vigil hook does local file
 work only and never starts CoordinationHub. `vigil watch` is not a tool: it
 runs as a background task, so the agent starts it from Bash.
+
+## Mnema, Atlas, and Praxis as backends (+ Velum shared core)
+
+- **`mnema` (#12):** stdio backend (`mnema-mcp`, `ready: mnema ready --json`,
+  `strip_prefix: "mnema_"`). Stores cross-project bitemporal semantic memory,
+  rooms, docs, and personal skills globally at `~/.mnema` (`MNEMA_HOME`),
+  outside any repository, so it sets no per-project `storage`. Owns
+  `cross-project-semantic-memory` (`protect: ["recall", "remember"]`).
+- **`atlas` (#13):** stdio backend (`atlas-mcp`, `ready: atlas ready --json`,
+  `strip_prefix: "atlas_"`, `env: { "ATLAS_MEM_HARNESS_MODE": "1" }`). Keeps
+  its rebuildable macro architecture graph outside the repo via `storage:
+  { kind: "cache", env: "ATLAS_DIR" }` and adds `".atlas"` to `git_exclude`.
+  Owns `macro-architecture-graph` (`protect: ["query_subgraph",
+  "diff_impact", "cross_impact"]`).
+- **`praxis` (#14):** stdio backend (`praxis-mcp`, `ready: praxis ready --json`,
+  `strip_prefix: "praxis_"`, `disable_env: "PRAXIS_DISABLE"`). Embeds the
+  verbatim `Velum` pure-`std` core and keeps its durable WAL and oracle store
+  outside the repo via `storage: { kind: "data", env: "PRAXIS_DIR" }` with
+  `".praxis"` in `git_exclude`. Owns `rsi-lesson-lifecycle` (`protect:
+  ["select", "ingest", "test_plan"]`). `mh_hooks::ready::STATES` includes
+  `"constitution_tampered"` so Praxis tamper reports are surfaced honestly.
+- **Praxis hook lifecycle (`mh_hooks::praxis`):** controlled by
+  `brief.praxis_mode` (`"off" | "shadow" | "canary" | "autonomous"`, default
+  `"shadow"`, validated fail-closed across user and project overlays).
+  `SessionStart` and `SubagentStart` invoke `praxis select --budget-bytes 2400
+  --json` with `Config::launch` env (`PRAXIS_DIR`, sibling stores,
+  `MEM_HARNESS=1`), persist `(episode_token, injected_lessons)` keyed by
+  `(session, agent_id)`, and append a compact fenced section strictly inside
+  `BRIEF_ROOM` (9,500 chars). `Stop` and `SubagentStop` load and clear the
+  binding and invoke `praxis ingest --from-siblings` (or
+  `--terminated-abnormally` on failure/timeout/`DISPOSED`, with `--shadow` in
+  shadow mode; followed by `praxis distill --json` and `praxis evaluate
+  --json` in `canary`/`autonomous`). Missing `praxis` binaries degrade
+  silently without hook errors or Stop blocking.
 
 ## Claims about rules
 
