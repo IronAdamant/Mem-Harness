@@ -249,12 +249,88 @@ fn index_line(dir: &Path, line: &str) {
     }
 }
 
-/// Write one hand-back: the text alone, to a new file in [`DIR`] named
-/// `<time>-<slug of the description, else the agent's name>.md`, and its
-/// line in [`INDEX`] (agent, type, agent id, time, where the text came
-/// from). Written to a temporary file first and renamed into place, the
-/// rename retried while Windows holds the fresh file. Never overwrites a
-/// file.
+/// What a saved text is. With "paused" (a stop to wait on its own
+/// background run: nothing saved) and "stopped" (stopped by its lead),
+/// these are the words the harness uses for a sub-agent's state in the
+/// lead's lines, the saved file's name and the quiet list.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    /// The agent's report: its last message or `SubagentHandback` call.
+    HandedBack,
+    /// The host's summary of an agent's context at a compaction (its
+    /// summary agent has no type, and the text opens with `<summary>`).
+    CompactionSummary,
+    /// The host's short summary of the session (a summary agent with no
+    /// type and no record).
+    SessionRecap,
+}
+
+impl Kind {
+    /// The word in the file's name.
+    pub fn word(self) -> &'static str {
+        match self {
+            Kind::HandedBack => "handed-back",
+            Kind::CompactionSummary => "compaction-summary",
+            Kind::SessionRecap => "session-recap",
+        }
+    }
+
+    /// What `text` from `who` is. Only the host's own summary agents have
+    /// no type.
+    pub fn of(who: &Who, text: &str) -> Kind {
+        if !who.kind.trim().is_empty() {
+            Kind::HandedBack
+        } else if text.trim_start().starts_with("<summary>") {
+            Kind::CompactionSummary
+        } else {
+            Kind::SessionRecap
+        }
+    }
+}
+
+/// The opening words of each kind's header line.
+const HEADS: [&str; 3] = ["Handed back by ", "Compaction summary ", "Session recap "];
+
+/// The one header line of a saved file.
+fn header(kind: Kind, who: &Who, time: &str, from: &str) -> String {
+    match kind {
+        Kind::HandedBack => {
+            let mut about = vec![plain(&who.kind)];
+            if !who.desc.is_empty() {
+                about.push(format!("\"{}\"", plain(&who.desc)));
+            }
+            about.retain(|s| !s.is_empty());
+            let about = if about.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", about.join(", "))
+            };
+            format!(
+                "{}`{}`{about} at {time}, from {}.",
+                HEADS[0],
+                plain(&who.name),
+                plain(from)
+            )
+        }
+        Kind::CompactionSummary => format!(
+            "{}(the host's summary of an agent's context when it was compacted; not a report), by the host's summary agent `{}` at {time}.",
+            HEADS[1],
+            plain(&who.name)
+        ),
+        Kind::SessionRecap => format!(
+            "{}(the host's short summary of the session; not a report), by the host's summary agent `{}` at {time}.",
+            HEADS[2],
+            plain(&who.name)
+        ),
+    }
+}
+
+/// Write one saved text: its header line, then the text, to a new file in
+/// [`DIR`] named `<time>-<kind word>-<slug of the description, else the
+/// agent's name>.md`, and its line in [`INDEX`] (agent, type, agent id,
+/// time, where the text came from). Written to a temporary file first and
+/// renamed into place, the rename retried while Windows holds the fresh
+/// file. Never overwrites a file.
 pub fn write(
     project: &Path,
     who: &Who,
@@ -262,14 +338,25 @@ pub fn write(
     from: &str,
     now: u64,
 ) -> Result<PathBuf, String> {
+    write_kind(project, who, Kind::of(who, text), text, from, now)
+}
+
+fn write_kind(
+    project: &Path,
+    who: &Who,
+    kind: Kind,
+    text: &str,
+    from: &str,
+    now: u64,
+) -> Result<PathBuf, String> {
     let dir = project.join(DIR);
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let time = mh_core::inbox::utc(UNIX_EPOCH + Duration::from_secs(now));
-    let body = format!("{}\n", text.trim_end());
+    let body = format!("{}\n{}\n", header(kind, who, &time, from), text.trim_end());
     let label = Some(slug(&who.desc))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| clean(&who.name));
-    let base = format!("{}-{label}", stamp(now));
+    let base = format!("{}-{}-{label}", stamp(now), kind.word());
     let tmp = dir.join(format!(".{base}.tmp-{}", std::process::id()));
     std::fs::OpenOptions::new()
         .write(true)
@@ -315,10 +402,14 @@ pub fn write(
     ))
 }
 
-/// The text of a hand-back file (the whole file).
+/// The text of a saved file, without its header line.
 pub fn text_of(file: &Path) -> Option<String> {
     let t = std::fs::read_to_string(file).ok()?;
-    Some(t.trim_end().to_string())
+    let body = match t.split_once('\n') {
+        Some((head, rest)) if HEADS.iter().any(|h| head.starts_with(h)) => rest,
+        _ => t.as_str(),
+    };
+    Some(body.trim_end().to_string())
 }
 
 /// Remove hand-backs past `keep` (oldest first) or older than `days`, and
@@ -465,26 +556,302 @@ fn claim_head(p: &Path) -> Option<(String, bool)> {
     Some((author?, evidence))
 }
 
-/// The lead's line for one saved hand-back.
-fn news_line(cfg: &Config, project: &Path, who: &Who, file: &Path, since: Option<u64>) -> String {
-    let rel = file
-        .strip_prefix(project)
-        .unwrap_or(file)
-        .to_string_lossy()
-        .replace('\\', "/");
+/// "`name` (type, "description")" for the lead's lines.
+fn named(who: &Who) -> String {
     let kind = match (who.kind.is_empty(), who.desc.is_empty()) {
         (true, true) => String::new(),
         (false, true) => format!(" ({})", plain(&who.kind)),
         (true, false) => format!(" (\"{}\")", plain(&who.desc)),
         (false, false) => format!(" ({}, \"{}\")", plain(&who.kind), plain(&who.desc)),
     };
-    let claims = claims_part(cfg, project, &who.name, since)
-        .map(|c| format!("; {c}"))
-        .unwrap_or_default();
-    format!(
-        "- `{}`{kind} handed back; its report is saved at `{rel}`{claims}",
-        plain(&who.name)
-    )
+    format!("`{}`{kind}", plain(&who.name))
+}
+
+/// The lead's line for one saved file, with what else is known (claims,
+/// what the agent left behind). `None` for a session recap: it is kept,
+/// not announced.
+fn news_line(
+    kind: Kind,
+    project: &Path,
+    who: &Who,
+    file: &Path,
+    extra: &[String],
+) -> Option<String> {
+    let rel = file
+        .strip_prefix(project)
+        .unwrap_or(file)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let extra: String = extra.iter().map(|e| format!("; {e}")).collect();
+    match kind {
+        Kind::HandedBack => Some(format!(
+            "- {} handed back; its report is saved at `{rel}`{extra}",
+            named(who)
+        )),
+        Kind::CompactionSummary => Some(format!(
+            "- a compaction summary (the host's summary of an agent's context; not a report, and no agent handed back) is saved at `{rel}`"
+        )),
+        Kind::SessionRecap => None,
+    }
+}
+
+/// Whether a report has a line that states a claim (`verified: ...`,
+/// after an optional list marker, any case).
+pub fn has_claim_lines(text: &str) -> bool {
+    text.lines().any(|l| {
+        let t = l.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '*' | '+'));
+        t.get(..9)
+            .is_some_and(|h| h.eq_ignore_ascii_case("verified:"))
+    })
+}
+
+/// The program a backend's command-line calls run (its ready command's
+/// program, else its server command), when it is configured.
+fn program_of(cfg: &Config, backend: &str) -> Option<String> {
+    let b = cfg.backend(backend)?;
+    let p = b
+        .ready
+        .as_ref()
+        .and_then(|r| r.command.first().cloned())
+        .unwrap_or_else(|| b.command.clone());
+    (!p.trim().is_empty()).then_some(p)
+}
+
+/// After a final hand-back is saved: Adsertio records the report's
+/// `verified:` lines as claims (`adsertio ingest-report --file <path>
+/// --author <agent> --json`, answering `{"created":[ids],"skipped":n}`).
+/// "claims from its report: 3 recorded, 1 unverified". `None` when the
+/// report states no claim, Adsertio is not configured, or the installed
+/// one has no such command or fails (said nowhere: an older Adsertio).
+/// Unverified: the answer's `unverified` count when it gives one, else the
+/// recorded claims that carry no evidence.
+pub fn ingest_claims(
+    cfg: &Config,
+    project: &Path,
+    who: &Who,
+    file: &Path,
+    text: &str,
+    run: &Runner,
+) -> Option<String> {
+    if !has_claim_lines(text) {
+        return None;
+    }
+    let program = program_of(cfg, "adsertio")?;
+    let path = file.to_string_lossy().into_owned();
+    let args = [
+        "ingest-report",
+        "--file",
+        path.as_str(),
+        "--author",
+        who.name.as_str(),
+        "--json",
+    ];
+    let timeout = Duration::from_secs(cfg.brief.command_timeout_s.max(1));
+    let out = run(&program, &args, project, timeout).ok()?;
+    if out.code != Some(0) {
+        return None;
+    }
+    let v = mh_json::parse(out.stdout.trim()).ok()?;
+    let created: Vec<String> = v
+        .get("created")?
+        .as_array()?
+        .iter()
+        .filter_map(|c| c.as_str().map(str::to_string))
+        .collect();
+    if created.is_empty() {
+        return Some("claims from its report: none recorded".to_string());
+    }
+    let unverified = match v.get("unverified").and_then(Value::as_i64) {
+        Some(n) => Some(n.max(0) as usize),
+        None => {
+            let store = cfg
+                .stores
+                .iter()
+                .find(|s| s.tool == "adsertio")
+                .and_then(|spec| crate::stores::locate(project, spec).ok().flatten());
+            store.and_then(|s| {
+                let read: Vec<bool> = created
+                    .iter()
+                    .filter_map(|id| {
+                        claim_head(&s.join("claims").join(format!("{}.md", clean(id))))
+                            .map(|(_, evidence)| evidence)
+                    })
+                    .collect();
+                (read.len() == created.len()).then(|| read.iter().filter(|e| !**e).count())
+            })
+        }
+    };
+    Some(match unverified {
+        Some(u) => format!(
+            "claims from its report: {} recorded, {u} unverified",
+            created.len()
+        ),
+        None => format!("claims from its report: {} recorded", created.len()),
+    })
+}
+
+/// The command runner (program, args, folder, timeout).
+pub use crate::brief::Runner;
+
+/// The folder an agent worked in, from the end of its record: the folder
+/// of the last file it edited or wrote, else the last folder a shell
+/// command of it moved to (`cd X &&`, `Set-Location X;`, `git -C X`), else
+/// the record's own working folder.
+pub fn work_folder(tail: &str) -> Option<String> {
+    let mut last: Option<String> = None;
+    for line in tail.lines() {
+        if !line.contains("\"tool_use\"") && !line.contains("\"cwd\"") {
+            continue;
+        }
+        let Ok(v) = mh_json::parse(line) else {
+            continue;
+        };
+        if v.get("type").and_then(Value::as_str) == Some("assistant") {
+            let items = v
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_array);
+            for c in items.into_iter().flatten() {
+                if c.get("type").and_then(Value::as_str) != Some("tool_use") {
+                    continue;
+                }
+                let input = c.get("input");
+                let s = |k: &str| input.and_then(|i| i.get(k)).and_then(Value::as_str);
+                if let Some(f) = s("file_path").or_else(|| s("notebook_path")) {
+                    if let Some(parent) =
+                        Path::new(f).parent().filter(|p| !p.as_os_str().is_empty())
+                    {
+                        last = Some(parent.to_string_lossy().into_owned());
+                    }
+                } else if let Some(cmd) = s("command") {
+                    if let Some(d) = folder_in_command(cmd) {
+                        last = Some(d);
+                    }
+                }
+            }
+        } else if last.is_none() {
+            if let Some(cwd) = v.get("cwd").and_then(Value::as_str) {
+                last = Some(cwd.to_string());
+            }
+        }
+    }
+    last
+}
+
+/// The folder a shell command moves to first: `cd X`, `Set-Location X`
+/// (or `-Path X`), or `git -C X`. Quotes are taken off.
+fn folder_in_command(cmd: &str) -> Option<String> {
+    let first = |s: &str| -> Option<String> {
+        let s = s.trim_start();
+        let word = match s.chars().next()? {
+            q @ ('"' | '\'') => &s[1..s[1..].find(q)? + 1],
+            _ => s
+                .split(|c: char| c.is_whitespace() || c == ';' || c == '&' || c == '|')
+                .next()?,
+        };
+        (!word.is_empty() && word != "-").then(|| word.to_string())
+    };
+    let t = cmd.trim_start();
+    for p in ["cd ", "Set-Location -Path ", "Set-Location ", "pushd "] {
+        if let Some(rest) = t.strip_prefix(p) {
+            return first(rest);
+        }
+    }
+    let at = cmd.find("git -C ")?;
+    first(&cmd[at + "git -C ".len()..])
+}
+
+/// How long ago, in plain words.
+fn ago(secs: u64) -> String {
+    match secs {
+        s if s < 120 => format!("{s} s"),
+        s if s < 7200 => format!("{} min", s / 60),
+        s => format!("{} h {} min", s / 3600, (s % 3600) / 60),
+    }
+}
+
+/// What a sub-agent left behind when it handed back or was stopped, for
+/// the lead to see (nothing is stopped or reverted): its process groups
+/// Vigil still shows running (pid, command, age), and the uncommitted
+/// files of the folder it worked in (`git status --porcelain`: the count
+/// and the first few). Each part is left out when it cannot be read.
+pub fn left_behind(
+    cfg: &Config,
+    project: &Path,
+    session: &str,
+    agent_id: &str,
+    tail: &str,
+    cwd: Option<&str>,
+    run: &Runner,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(groups) = crate::background::vigil_list(cfg, project, session, run) {
+        let mine: Vec<_> = groups
+            .iter()
+            .filter(|g| g.owned_by(agent_id) && g.runs())
+            .collect();
+        if !mine.is_empty() {
+            let shown: Vec<String> = mine
+                .iter()
+                .take(3)
+                .map(|g| {
+                    let cmd: String = g.command.chars().take(60).collect();
+                    format!("pid {} `{}` ({})", g.pgid, cmd.trim(), ago(g.age_secs))
+                })
+                .collect();
+            let more = mine.len().saturating_sub(3);
+            out.push(format!(
+                "still running from it: {}{}",
+                shown.join(", "),
+                if more > 0 {
+                    format!(" and {more} more (vigil_list)")
+                } else {
+                    String::new()
+                }
+            ));
+        }
+    }
+    let timeout = Duration::from_secs(cfg.brief.command_timeout_s.clamp(1, 10));
+    let candidates = work_folder(tail).into_iter().chain(cwd.map(str::to_string));
+    for folder in candidates {
+        let dir = Path::new(&folder);
+        if !dir.is_dir() {
+            continue;
+        }
+        let top = match run("git", &["rev-parse", "--show-toplevel"], dir, timeout) {
+            Ok(o) if o.code == Some(0) => o.stdout.trim().to_string(),
+            _ => continue,
+        };
+        if top.is_empty() {
+            continue;
+        }
+        let Ok(st) = run("git", &["status", "--porcelain"], Path::new(&top), timeout) else {
+            break;
+        };
+        if st.code != Some(0) {
+            break;
+        }
+        let files: Vec<&str> = st
+            .stdout
+            .lines()
+            .filter(|l| l.len() > 3)
+            .map(|l| l[3..].trim())
+            .collect();
+        out.push(if files.is_empty() {
+            format!("no uncommitted files in `{top}`")
+        } else {
+            let first: Vec<String> = files.iter().take(3).map(|f| format!("`{f}`")).collect();
+            format!(
+                "uncommitted in `{top}`: {} file{} ({}{})",
+                files.len(),
+                if files.len() == 1 { "" } else { "s" },
+                first.join(", "),
+                if files.len() > 3 { ", ..." } else { "" }
+            )
+        });
+        break;
+    }
+    out
 }
 
 fn marker(state: &Path, session: &str, id: &str) -> PathBuf {
@@ -520,11 +887,18 @@ struct At<'a> {
     state: &'a Path,
     session: &'a str,
     now: u64,
+    run: &'a Runner<'a>,
+    /// The end of the agent's record (for the folder it worked in).
+    tail: &'a str,
+    /// The stop input's working folder.
+    cwd: Option<&'a str>,
 }
 
 /// Save `text` for `who`, unless the same text was saved for it already;
-/// tell the lead, prune. `source` is `tool` (PostToolUse) or `stop`.
-/// Returns the file, or `None` when nothing was saved.
+/// tell the lead (a hand-back: with its claims, the claims Adsertio
+/// recorded from its report, and what it left behind), prune. `source` is
+/// `tool` (PostToolUse) or `stop`. Returns the file, or `None` when
+/// nothing was saved.
 fn keep(at: &At, who: &Who, text: &str, source: &str, from: &str) -> Option<PathBuf> {
     if text.trim().is_empty() {
         return None;
@@ -534,7 +908,8 @@ fn keep(at: &At, who: &Who, text: &str, source: &str, from: &str) -> Option<Path
     if read_marker(&mark).is_some_and(|(_, old, _)| old == h) {
         return None;
     }
-    let file = match write(at.project, who, text, from, at.now) {
+    let kind = Kind::of(who, text);
+    let file = match write_kind(at.project, who, kind, text, from, at.now) {
         Ok(f) => f,
         Err(e) => {
             eprintln!(
@@ -545,35 +920,162 @@ fn keep(at: &At, who: &Who, text: &str, source: &str, from: &str) -> Option<Path
         }
     };
     write_marker(&mark, source, &h, &file);
-    let since = crate::quiet::start_of(at.state, at.session, &who.id);
-    let line = news_line(at.cfg, at.project, who, &file, since);
-    tell_lead(at.state, at.session, &line);
+    let _ = std::fs::remove_file(paused_marker(at.state, at.session, &who.id));
+    let mut extra = Vec::new();
+    if kind == Kind::HandedBack {
+        let since = crate::quiet::start_of(at.state, at.session, &who.id);
+        extra.extend(claims_part(at.cfg, at.project, &who.name, since));
+        extra.extend(ingest_claims(at.cfg, at.project, who, &file, text, at.run));
+        extra.extend(left_behind(
+            at.cfg, at.project, at.session, &who.id, at.tail, at.cwd, at.run,
+        ));
+    }
+    if let Some(line) = news_line(kind, at.project, who, &file, &extra) {
+        tell_lead(at.state, at.session, &line);
+    }
     let b = &at.cfg.brief;
     prune(at.project, b.handbacks_keep, b.handbacks_days, at.now);
     Some(file)
 }
 
+/// The end of an agent's record, read once (1 MB is enough for the folder
+/// it worked in and its last calls; the stop's own read takes 4 MB).
+fn record_tail(v: &Value, bytes: u64) -> String {
+    crate::context::record_of(v)
+        .and_then(|p| crate::context::tail(&p, bytes))
+        .map(|(t, _)| t)
+        .unwrap_or_default()
+}
+
 /// PostToolUse: a sub-agent's `SubagentHandback` call carries its report;
-/// save it now.
-pub fn after_tool(cfg: &Config, project: &Path, state: &Path, v: &Value, now: u64) {
-    if !cfg.brief.save_handbacks || v.get("tool_name").and_then(Value::as_str) != Some(TOOL) {
+/// save it now. The call ends the agent's run and the host sends no
+/// SubagentStop after it (field records of 2026-12-16), so the agent also
+/// leaves the quiet list here: its result was delivered.
+pub fn after_tool(cfg: &Config, project: &Path, state: &Path, v: &Value, now: u64, run: &Runner) {
+    if v.get("tool_name").and_then(Value::as_str) != Some(TOOL) {
         return;
     }
     let Some(who) = Who::of(v) else { return };
     let session = v.get("session_id").and_then(Value::as_str).unwrap_or("");
+    crate::quiet::left(state, session, &who.id);
+    if !cfg.brief.save_handbacks {
+        return;
+    }
     let text = v
         .get("tool_input")
         .and_then(|i| i.get("message"))
         .and_then(Value::as_str)
         .unwrap_or("");
+    let tail = record_tail(v, 1 << 20);
     let at = At {
         cfg,
         project,
         state,
         session,
         now,
+        run,
+        tail: &tail,
+        cwd: v.get("cwd").and_then(Value::as_str),
     };
     keep(&at, &who, text, "tool", "its SubagentHandback report");
+}
+
+/// The marker of a paused agent: the ids of the runs it waits on, so the
+/// lead hears of one pause once.
+fn paused_marker(state: &Path, session: &str, id: &str) -> PathBuf {
+    crate::quiet::session_dir(state, session.trim()).join(format!("{}.paused", clean(id.trim())))
+}
+
+/// A sub-agent paused: it ended its turn to wait on its own background
+/// `tasks`. Nothing is saved; its lead hears once per pause (the host's
+/// own task list may call the agent "completed") that it has not handed
+/// back and its worktree is still in use.
+pub fn paused(state: &Path, v: &Value, tasks: &[String]) {
+    let Some(who) = Who::of(v) else { return };
+    let session = v.get("session_id").and_then(Value::as_str).unwrap_or("");
+    let ids = tasks.join(", ");
+    let mark = paused_marker(state, session, &who.id);
+    if std::fs::read_to_string(&mark).is_ok_and(|t| t == ids) {
+        return;
+    }
+    if std::fs::write(&mark, &ids).is_err() {
+        if let Some(d) = mark.parent() {
+            if std::fs::create_dir_all(d).is_ok() {
+                let _ = std::fs::write(&mark, &ids);
+            }
+        }
+    }
+    tell_lead(
+        state,
+        session,
+        &format!(
+            "- {} paused, waiting on its own background run ({ids}): it has not handed back, there is no report yet, and its worktree is still in use. It goes on when that run ends.",
+            named(&who)
+        ),
+    );
+}
+
+/// PostToolUse of the main agent's `TaskStop`: when the task is one of the
+/// session's sub-agents, it was stopped. It leaves the quiet list, and the
+/// lead is shown what it left behind (nothing is stopped or reverted). The
+/// host sends no SubagentStop for it. A stop the host answered with "No
+/// task found" (the agent had already ended) only takes it off the list.
+pub fn after_task_stop(cfg: &Config, project: &Path, state: &Path, v: &Value, run: &Runner) {
+    let name = v.get("tool_name").and_then(Value::as_str).unwrap_or("");
+    if name.rsplit("__").next() != Some("TaskStop") {
+        return;
+    }
+    if !v
+        .get("agent_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .is_empty()
+    {
+        return;
+    }
+    let input = v.get("tool_input");
+    let Some(id) = ["task_id", "shell_id", "id"]
+        .iter()
+        .find_map(|k| input.and_then(|i| i.get(k)).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|i| !i.is_empty())
+    else {
+        return;
+    };
+    let session = v
+        .get("session_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let Some(rec) = crate::quiet::known(state, session, id) else {
+        return;
+    };
+    let answer = match v.get("tool_response") {
+        Some(Value::Str(s)) => s.clone(),
+        Some(r) => r.to_json(),
+        None => String::new(),
+    };
+    crate::quiet::left(state, session, id);
+    let _ = std::fs::remove_file(paused_marker(state, session, id));
+    if answer.contains("No task found") {
+        return;
+    }
+    let mut agent = v.clone();
+    agent.set("agent_id", Value::str(id));
+    agent.set("agent_type", Value::str(rec.kind.as_str()));
+    let Some(who) = Who::of(&agent) else { return };
+    let tail = record_tail(&agent, 1 << 20);
+    let left = left_behind(cfg, project, session, id, &tail, None, run);
+    let left: String = left.iter().map(|e| format!("; {e}")).collect();
+    tell_lead(
+        state,
+        session,
+        &format!(
+            "- {} stopped by you before it handed back{left}",
+            named(&who)
+        ),
+    );
 }
 
 /// The report in a session record (or its tail), when its last tool call
@@ -639,8 +1141,8 @@ fn last_text(tail: &str) -> Option<String> {
 /// What a sub-agent's stop is.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AtStop {
-    /// It stopped to wait on these background tasks of its own; nothing
-    /// was saved or told.
+    /// Paused: it stopped to wait on these background tasks of its own;
+    /// nothing was saved, and the lead hears that it paused.
     Interim(Vec<String>),
     /// Its last stop: the report, when one was saved or read (what its
     /// lead receives).
@@ -657,7 +1159,7 @@ pub fn at_stop(
     state: &Path,
     v: &Value,
     now: u64,
-    run: &crate::background::Runner,
+    run: &Runner,
 ) -> AtStop {
     let Some(who) = Who::of(v) else {
         return AtStop::Final(None);
@@ -710,6 +1212,9 @@ pub fn at_stop(
         state,
         session,
         now,
+        run,
+        tail: &tail,
+        cwd: v.get("cwd").and_then(Value::as_str),
     };
     keep(&at, &who, &text, "stop", from);
     AtStop::Final(Some(text))
@@ -721,6 +1226,7 @@ pub fn done(state: &Path, session: &str, id: &str) {
         return;
     }
     let _ = std::fs::remove_file(marker(state, session.trim(), id.trim()));
+    let _ = std::fs::remove_file(paused_marker(state, session, id));
 }
 
 /// The line the role cards carry when hand-backs are saved.
@@ -728,4 +1234,66 @@ pub fn card_line() -> String {
     format!(
         "Your final message (or SubagentHandback report) is saved by the harness to `{DIR}/` in the project and reaches your lead even if a file write of yours is refused: put the whole report in it."
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The folder an agent worked in, from shapes of a field record: a
+    /// lane builder that runs `cd C:/sl-x && ...`, `git -C "..."`, and
+    /// PowerShell's `Set-Location`; the last one wins.
+    #[test]
+    fn the_folder_an_agent_worked_in_is_read_from_its_calls() {
+        assert_eq!(
+            folder_in_command("cd C:/sl-mhead && git apply p.patch").as_deref(),
+            Some("C:/sl-mhead")
+        );
+        assert_eq!(
+            folder_in_command("git -C \"D:/Coding Projects/.wt/x\" status").as_deref(),
+            Some("D:/Coding Projects/.wt/x")
+        );
+        assert_eq!(
+            folder_in_command("Set-Location -Path 'C:\\w t'; cargo test").as_deref(),
+            Some("C:\\w t")
+        );
+        assert_eq!(folder_in_command("cargo test"), None);
+        let bash = |c: &str| {
+            Value::obj(vec![
+                ("type", Value::str("assistant")),
+                (
+                    "message",
+                    Value::obj(vec![(
+                        "content",
+                        Value::Array(vec![Value::obj(vec![
+                            ("type", Value::str("tool_use")),
+                            ("name", Value::str("Bash")),
+                            ("input", Value::obj(vec![("command", Value::str(c))])),
+                        ])]),
+                    )]),
+                ),
+            ])
+            .to_json()
+        };
+        let cwd =
+            r#"{"type":"user","cwd":"D:\\p\\.swarmwork\\handbacks","message":{"content":"x"}}"#;
+        assert_eq!(
+            work_folder(cwd).as_deref(),
+            Some("D:\\p\\.swarmwork\\handbacks")
+        );
+        let tail = [
+            cwd.to_string(),
+            bash("cd C:/sl-a && cargo test"),
+            bash("ls"),
+        ]
+        .join("\n");
+        assert_eq!(work_folder(&tail).as_deref(), Some("C:/sl-a"));
+    }
+
+    #[test]
+    fn claim_lines_follow_the_shared_form() {
+        assert!(has_claim_lines("Done.\n- verified: x | evidence: y"));
+        assert!(has_claim_lines("VERIFIED: x"));
+        assert!(!has_claim_lines("I verified: nothing\nunverified: x"));
+    }
 }

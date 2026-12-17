@@ -145,9 +145,49 @@ pub fn gone(state: &Path, session: &str, id: &str) {
         return;
     }
     let dir = session_dir(state, session.trim());
-    for ext in ["seen", "told", "start", "wait"] {
+    for ext in ["seen", "told", "start", "wait", "paused"] {
         let _ = std::fs::remove_file(dir.join(format!("{}.{ext}", clean(id.trim()))));
     }
+}
+
+/// Sub-agent `id` is no longer at work: its result was delivered (its
+/// `SubagentHandback` call, after which the host sends no stop) or its
+/// lead stopped it. It leaves the quiet list; its start time stays for a
+/// stop that may still come.
+pub fn left(state: &Path, session: &str, id: &str) {
+    if session.trim().is_empty() || id.trim().is_empty() {
+        return;
+    }
+    let dir = session_dir(state, session.trim());
+    for ext in ["seen", "told", "wait"] {
+        let _ = std::fs::remove_file(dir.join(format!("{}.{ext}", clean(id.trim()))));
+    }
+}
+
+/// Whether `id` is a sub-agent this session's hooks have seen, and its
+/// record when there is one (a type-less record otherwise).
+pub fn known(state: &Path, session: &str, id: &str) -> Option<Seen> {
+    let (session, id) = (session.trim(), id.trim());
+    if session.is_empty() || id.is_empty() {
+        return None;
+    }
+    let dir = session_dir(state, session);
+    let base = clean(id);
+    if let Some(rec) = std::fs::read_to_string(dir.join(format!("{base}.seen")))
+        .ok()
+        .and_then(|t| parse_seen(&t))
+    {
+        return Some(rec);
+    }
+    ["start", "wait", "paused", "handback"]
+        .iter()
+        .any(|ext| dir.join(format!("{base}.{ext}")).exists())
+        .then(|| Seen {
+            last: 0,
+            kind: String::new(),
+            name: subagent_name("", id),
+            id: id.to_string(),
+        })
 }
 
 /// What a waiting agent waits on, and whether it still runs.
@@ -290,16 +330,16 @@ pub fn check(
             if let Some(w) = wait {
                 let still = if *level == 2 { "STILL " } else { "" };
                 let tasks = if w.tasks.is_empty() {
-                    "its own background work".to_string()
+                    "its own background run".to_string()
                 } else {
-                    format!("its own background work ({})", w.tasks.join(", "))
+                    format!("its own background run ({})", w.tasks.join(", "))
                 };
                 let seen = match w.runs {
                     Some(_) => "Vigil shows none of it still running, so it may never be woken",
-                    _ => "whether that work still runs cannot be seen here (vigil_list shows it)",
+                    _ => "whether that run still goes cannot be seen here (vigil_list shows it)",
                 };
                 return format!(
-                    "{who}: {still}no tool call since it stopped {} ago to wait on {tasks}; {seen}. Look at its output, then message it or stop it.",
+                    "{who}: {still}paused {} ago, waiting on {tasks}, and no tool call since; {seen}. Look at its output, then message it or stop it.",
                     minutes(*quiet)
                 );
             }
@@ -314,7 +354,7 @@ pub fn check(
         })
         .collect();
     Some(format!(
-        "Mem-Harness: sub-agents with no tool call for {quiet_minutes} minutes or more, most quiet first. One long tool call looks the same (a 25-minute build makes no call until it returns; nor does an agent waiting on its own sub-agent), so check before you act:\n{}",
+        "Mem-Harness: sub-agents still running or paused with no tool call for {quiet_minutes} minutes or more, most quiet first (one that handed back or was stopped is not listed). One long tool call looks the same (a 25-minute build makes no call until it returns; nor does an agent waiting on its own sub-agent), so check before you act:\n{}",
         lines.join("\n")
     ))
 }
@@ -407,7 +447,7 @@ mod tests {
         running.set(Some(false));
         let t = check(&st, "s1", 30, t0 + 45 * M, &runs).unwrap();
         assert!(
-            t.contains("- `lane-builder-b2c3d4e5` (lane-builder, agent id a1b2c3d4e5): no tool call since it stopped 40 minutes ago to wait on its own background work (bwhbz6krd); Vigil shows none of it still running, so it may never be woken."),
+            t.contains("- `lane-builder-b2c3d4e5` (lane-builder, agent id a1b2c3d4e5): paused 40 minutes ago, waiting on its own background run (bwhbz6krd), and no tool call since; Vigil shows none of it still running, so it may never be woken."),
             "{t}"
         );
         assert!(
@@ -415,10 +455,7 @@ mod tests {
             "told once"
         );
         let t = check(&st, "s1", 30, t0 + 100 * M, &runs).unwrap();
-        assert!(
-            t.contains("STILL no tool call since it stopped 95 minutes ago"),
-            "{t}"
-        );
+        assert!(t.contains("STILL paused 95 minutes ago, waiting on"), "{t}");
         // A call (woken) ends the wait: an ordinary record again.
         seen(&st, "s1", "a1b2c3d4e5", "lane-builder", t0 + 101 * M);
         assert!(!session_dir(&st, "s1").join("a1b2c3d4e5.wait").exists());

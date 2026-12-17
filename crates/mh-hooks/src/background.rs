@@ -9,13 +9,17 @@
 //! ("waiting on its own background work ... the result below may be
 //! interim"); this module does the same from what the hook can read.
 //!
-//! Which tasks are the agent's own comes from its session record: a tool
-//! result that opens with the host's words for a task it started
+//! Which tasks are the agent's own comes from its session record: the
+//! host's `toolUseResult.backgroundTaskId` on a tool result, or a line of a
+//! tool result that starts with the host's words for a task it started
 //! ("Command running in background with ID: X", "Command was moved to the
 //! background (ID: X)", "Command did not complete within its 120s timeout
 //! and was moved to the background (ID: X)", "Monitor started (task X,
-//! ..."). Only the opening of a result counts, so an agent that greps
-//! records holding those words starts nothing.
+//! ..."). Only the start of a line counts, so an agent that greps records
+//! holding those words starts nothing. Field report of 2026-12-17: a
+//! command moved to the background after its time limit carries what it
+//! printed first, so its words were on the third line and the stop was
+//! announced as a hand-back.
 //!
 //! Whether one still runs, first that applies:
 //! 1. the stop input's `background_tasks` (not in Claude Code's public docs;
@@ -26,7 +30,9 @@
 //!    `task_status` attachment saying it ended, and for a Monitor not past
 //!    its expiry; and when Vigil is configured, `vigil list --all --json`
 //!    for the session does not show it ended (`gone`, `finished`,
-//!    `expired`). Without Vigil, the record alone decides.
+//!    `expired`). Vigil also adds a task shell it shows running whose
+//!    owner is this agent and that the record does not show ended. Without
+//!    Vigil, the record alone decides.
 //!
 //! A doubt is resolved toward "final": a stop wrongly taken as final saves
 //! a file as before; one wrongly taken as interim would hold back a report.
@@ -71,10 +77,19 @@ fn id_after<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
     Some(&rest[..end]).filter(|s| !s.is_empty())
 }
 
-/// The task a tool result's text says was started, by its opening words.
+/// The task a tool result's text says was started, by the host's words at
+/// the start of one of its lines. A command moved to the background after
+/// its time limit carries what it printed so far first (a field record:
+/// two lines of `git status --short`, then "Command was moved to the
+/// background (ID: ...)"), so every line is read; a line that only quotes
+/// the words further in (a grep over records) starts nothing.
 fn started_by(text: &str) -> Option<(String, Option<u64>)> {
-    let t = text.trim_start();
-    let first = t.lines().next().unwrap_or("");
+    text.lines().find_map(started_by_line)
+}
+
+/// [`started_by`] for one line.
+fn started_by_line(line: &str) -> Option<(String, Option<u64>)> {
+    let first = line.trim_start();
     if first.starts_with("Command running in background with ID: ") {
         return id_after(first, "with ID: ").map(|i| (i.to_string(), None));
     }
@@ -191,6 +206,23 @@ pub fn seen(record: &str) -> Seen {
                 for t in texts(content) {
                     ended_in(t, &mut s.ended);
                 }
+                let mut add = |id: String, life: Option<u64>| {
+                    let expires = life.and_then(|l| entry_time(&v).map(|t| t + l));
+                    if !s.started.iter().any(|t| t.id == id) {
+                        s.started.push(Task { id, expires });
+                    }
+                };
+                // The host's own field for a command it moved to (or ran
+                // in) the background: no wording to match.
+                if let Some(id) = v
+                    .get("toolUseResult")
+                    .and_then(|r| r.get("backgroundTaskId"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|i| !i.is_empty())
+                {
+                    add(id.to_string(), None);
+                }
                 for item in content.as_array().into_iter().flatten() {
                     if item.get("type").and_then(Value::as_str) != Some("tool_result") {
                         continue;
@@ -202,10 +234,7 @@ pub fn seen(record: &str) -> Seen {
                         continue;
                     };
                     if let Some((id, life)) = started_by(first) {
-                        let expires = life.and_then(|l| entry_time(&v).map(|t| t + l));
-                        if !s.started.iter().any(|t| t.id == id) {
-                            s.started.push(Task { id, expires });
-                        }
+                        add(id, life);
                     }
                 }
             }
@@ -235,15 +264,38 @@ pub fn seen(record: &str) -> Seen {
     s
 }
 
-/// Vigil's groups of the session as (id, state), from `vigil list
-/// --session <id> --all --json`. None when Vigil is not configured, not
-/// installed or does not answer.
-fn vigil_groups(
-    cfg: &Config,
-    project: &Path,
-    session: &str,
-    run: &Runner,
-) -> Option<Vec<(String, String)>> {
+/// One process group Vigil watches, as `vigil list --json` shows it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Group {
+    pub id: String,
+    /// `task` (a shell the host started for a tool call), `detached`, ...
+    pub class: String,
+    /// `<agent type> <agent id>`, `main` or `unknown`.
+    pub owner: String,
+    pub state: String,
+    pub command: String,
+    pub age_secs: u64,
+    /// The process group id (on Windows the console's first process).
+    pub pgid: i64,
+}
+
+impl Group {
+    /// Whether this group was started by sub-agent `agent_id`.
+    pub fn owned_by(&self, agent_id: &str) -> bool {
+        let id = agent_id.trim();
+        !id.is_empty() && self.owner.rsplit(' ').next() == Some(id)
+    }
+
+    /// Whether it still runs (Vigil's state is not one of an end).
+    pub fn runs(&self) -> bool {
+        !ended_state(&self.state)
+    }
+}
+
+/// Vigil's groups of the session, from `vigil list --session <id> --all
+/// --json`. None when Vigil is not configured, not installed or does not
+/// answer.
+pub fn vigil_list(cfg: &Config, project: &Path, session: &str, run: &Runner) -> Option<Vec<Group>> {
     let b = cfg.backend("vigil")?;
     let program = b
         .ready
@@ -265,12 +317,34 @@ fn vigil_groups(
             .into_iter()
             .flatten()
             .filter_map(|g| {
-                let id = g.get("id").and_then(Value::as_str)?;
-                let state = g.get("state").and_then(Value::as_str).unwrap_or("");
-                Some((id.to_string(), state.to_string()))
+                let s = |k: &str| g.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+                let id = s("id");
+                (!id.is_empty()).then(|| Group {
+                    id,
+                    class: s("class"),
+                    owner: s("owner"),
+                    state: s("state"),
+                    command: s("command"),
+                    age_secs: g
+                        .get("age_secs")
+                        .and_then(Value::as_i64)
+                        .map_or(0, |n| n.max(0) as u64),
+                    pgid: g.get("pgid").and_then(Value::as_i64).unwrap_or(0),
+                })
             })
             .collect(),
     )
+}
+
+/// [`vigil_list`] as (id, state).
+fn vigil_groups(
+    cfg: &Config,
+    project: &Path,
+    session: &str,
+    run: &Runner,
+) -> Option<Vec<(String, String)>> {
+    vigil_list(cfg, project, session, run)
+        .map(|gs| gs.into_iter().map(|g| (g.id, g.state)).collect())
 }
 
 /// A Vigil state that means the task has ended: `gone`, `finished`,
@@ -282,18 +356,6 @@ fn ended_state(state: &str) -> bool {
         .iter()
         .any(|p| state.starts_with(p))
         || state.contains("shell exited")
-}
-
-/// The ids Vigil shows ended (`gone`, `finished`, `expired`) for the
-/// session. Empty when Vigil is not configured, not installed or does not
-/// answer.
-fn vigil_ended(cfg: &Config, project: &Path, session: &str, run: &Runner) -> Vec<String> {
-    vigil_groups(cfg, project, session, run)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|(_, state)| ended_state(state))
-        .map(|(id, _)| id)
-        .collect()
 }
 
 /// Whether any of `ids` (tasks a sub-agent stopped to wait on) still runs,
@@ -328,9 +390,6 @@ pub fn live(
     run: &Runner,
 ) -> Vec<String> {
     let seen = seen(record);
-    if seen.started.is_empty() {
-        return Vec::new();
-    }
     if let Some(list) = v.get("background_tasks").and_then(Value::as_array) {
         let running = |id: &str| {
             list.iter().any(|t| {
@@ -345,23 +404,34 @@ pub fn live(
             .map(|t| t.id.clone())
             .collect();
     }
-    let open: Vec<String> = seen
+    let mut open: Vec<String> = seen
         .started
         .iter()
         .filter(|t| !seen.ended.contains(&t.id))
         .filter(|t| t.expires.is_none_or(|e| now <= e + EXPIRY_GRACE))
         .map(|t| t.id.clone())
         .collect();
-    if open.is_empty() {
+    let field = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").trim();
+    let (session, agent) = (field("session_id"), field("agent_id"));
+    let Some(groups) = vigil_list(cfg, project, session, run) else {
         return open;
+    };
+    open.retain(|id| !groups.iter().any(|g| g.id == *id && !g.runs()));
+    // A task shell the host started for this agent that Vigil still sees
+    // running, though the record did not show its start: the agent will be
+    // woken when it ends. Only task shells count (a detached server it
+    // left behind wakes nobody), and none the record shows ended.
+    for g in &groups {
+        if g.class == "task"
+            && g.owned_by(agent)
+            && g.runs()
+            && !seen.ended.contains(&g.id)
+            && !open.contains(&g.id)
+        {
+            open.push(g.id.clone());
+        }
     }
-    let session = v
-        .get("session_id")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim();
-    let gone = vigil_ended(cfg, project, session, run);
-    open.into_iter().filter(|id| !gone.contains(id)).collect()
+    open
 }
 
 #[cfg(test)]
@@ -382,6 +452,56 @@ pub(crate) mod tests {
     const STOP_TASK: &str = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_s1","name":"TaskStop","input":{"task_id":"bk8e0o11r"}}]},"timestamp":"2026-12-10T10:06:00.000Z"}"#;
     /// A grep over other records: the words are inside a result, not at its start.
     const GREP: &str = r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_g1","type":"tool_result","content":"a.jsonl:12: Command running in background with ID: bzzzzzzzz. Output"}]},"timestamp":"2026-12-10T10:00:06.000Z"}"#;
+
+    /// A command moved to the background after its time limit, as a field
+    /// record (Claude Code 2.1.348, 2026-12-16) has it: what it printed
+    /// first, then the host's words, and the host's own field.
+    pub const MOVED_AFTER_OUTPUT: &str = r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_p1","type":"tool_result","content":" M crates/m/src/a.rs\n M crates/m/src/b.rs\nCommand was moved to the background (ID: bomtudrbd) after running for 180s. Output is being written to: C:\\x\\tasks\\bomtudrbd.output. You will be notified when it completes. It is running now: do not start a second copy while it runs.\nSession cwd remains D:\\p; directory changes made by the backgrounded command do not apply to subsequent commands.","is_error":false}]},"timestamp":"2026-12-10T10:00:07.000Z","toolUseResult":{"stdout":" M crates/m/src/a.rs\n M crates/m/src/b.rs","stderr":"","interrupted":false,"backgroundTaskId":"bomtudrbd","timedOutAfterMs":180000}}"#;
+
+    /// The field's fault (2026-12-17): the start of a command moved to the
+    /// background after it printed something was missed, and the stop to
+    /// wait on it was announced as a hand-back. Found by the host's field,
+    /// and by the words on a later line when the field is not there.
+    #[test]
+    fn a_command_moved_to_the_background_after_output_is_the_agents_own() {
+        let s = seen(&lines(&[MOVED_AFTER_OUTPUT]));
+        assert_eq!(s.started.len(), 1);
+        assert_eq!(s.started[0].id, "bomtudrbd");
+        let no_field = MOVED_AFTER_OUTPUT.replace("\"backgroundTaskId\":\"bomtudrbd\",", "");
+        assert!(!no_field.contains("backgroundTaskId"));
+        let s = seen(&lines(&[&no_field]));
+        assert_eq!(s.started[0].id, "bomtudrbd");
+        let stop = r#"{"session_id":"s1","agent_id":"a1"}"#;
+        assert_eq!(
+            at(&[MOVED_AFTER_OUTPUT, WAITING], stop, T0 + 60),
+            ["bomtudrbd"]
+        );
+        // A grep that quotes the words inside a line still starts nothing.
+        assert!(seen(&lines(&[GREP])).started.is_empty());
+    }
+
+    /// Vigil's list names the agent as owner of a task shell it still
+    /// runs: the stop is a pause though the record shows no start. A
+    /// detached process it left, another agent's task and an ended task
+    /// do not count.
+    #[test]
+    fn vigil_names_a_running_task_of_the_agent() {
+        let cfg = Config::builtin();
+        let v = mh_json::parse(r#"{"session_id":"s1","agent_id":"a1"}"#).unwrap();
+        let rec = lines(&[WAITING]);
+        let vigil = |_: &str, _: &[&str], _: &Path, _: Duration| {
+            Ok(crate::CmdOut {
+                code: Some(0),
+                stdout: r#"{"groups":[{"id":"bmine1","class":"task","owner":"lane-builder a1","state":"busy","command":"cargo test","age_secs":90,"pgid":4242},{"id":"bdet1","class":"detached","owner":"lane-builder a1","state":"busy"},{"id":"bother","class":"task","owner":"lane-builder a2","state":"busy"},{"id":"bdone","class":"task","owner":"lane-builder a1","state":"gone (exit 0)"}]}"#.into(),
+                stderr: String::new(),
+            })
+        };
+        assert_eq!(live(&cfg, Path::new("."), &v, &rec, T0, &vigil), ["bmine1"]);
+        let g = vigil_list(&cfg, Path::new("."), "s1", &vigil).unwrap();
+        assert_eq!((g[0].pgid, g[0].age_secs), (4242, 90));
+        assert!(g[0].owned_by("a1") && !g[0].owned_by("a") && !g[2].owned_by("a1"));
+        assert!(live(&cfg, Path::new("."), &v, &rec, T0, &no_vigil).is_empty());
+    }
 
     fn lines(ls: &[&str]) -> String {
         ls.join("\n") + "\n"

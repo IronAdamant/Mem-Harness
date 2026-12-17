@@ -642,7 +642,11 @@ mod tests {
         assert_eq!(load_ready(&dir, READY_MAX_AGE).unwrap(), list);
         assert!(load_ready_aged(&dir, READY_MAX_AGE).unwrap().1 < 60);
         let text = std::fs::read_to_string(ready_file(&dir)).unwrap();
-        let old = text.replacen(&format!("\"at\":{}", now_secs()), "\"at\":1000", 1);
+        // The stamp as written, not `now_secs()` again: the clock may have
+        // passed a second since the save.
+        let at = text.find("\"at\":").expect("a stamp") + "\"at\":".len();
+        let digits = text[at..].chars().take_while(char::is_ascii_digit).count();
+        let old = format!("{}1000{}", &text[..at], &text[at + digits..]);
         std::fs::write(ready_file(&dir), old).unwrap();
         assert!(load_ready(&dir, READY_MAX_AGE).is_none());
         let _ = std::fs::remove_dir_all(&dir);
