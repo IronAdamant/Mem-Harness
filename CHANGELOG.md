@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.14.0 (2026-12-18)
 
 From a field report of 2026-12-17 (a lead's two-day session) and the code review of 2026-12-16.
 
