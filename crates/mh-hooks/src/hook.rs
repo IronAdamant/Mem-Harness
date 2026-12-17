@@ -465,6 +465,13 @@ fn post_tool(cfg: &Config, project: &Path, stdin: &str, deps: &Deps) -> String {
             if before < 2 {
                 if let Some(u) = crate::context::latest(&rec) {
                     let t = &cfg.templates;
+                    let near = crate::context::near_file(&deps.state, session, agent);
+                    if crate::context::near(u.context(), t.handback_tokens, agent.is_empty())
+                        && !near.exists()
+                    {
+                        crate::context::set_told(&near, 1);
+                        parts.push(crate::context::NEAR_TEXT.to_string());
+                    }
                     if let Some((level, msg, lead)) = crate::context::message(
                         u.context(),
                         t.plan_tokens,
@@ -1151,7 +1158,11 @@ mod tests {
             v.to_json()
         };
         assert_eq!(run_hook(&cfg, &dir, "post-tool", &input("")).unwrap(), "{}");
-        // Past the plan line: the sub-agent hears nothing; its lead does.
+        // Past four fifths of the hand-back line and the plan line: the
+        // sub-agent is told once to start nothing new (no figure); its
+        // lead hears of the plan line.
+        let t = context_of(&run_hook(&cfg, &dir, "post-tool", &input("a9")).unwrap());
+        assert_eq!(t, crate::context::NEAR_TEXT);
         assert_eq!(
             run_hook(&cfg, &dir, "post-tool", &input("a9")).unwrap(),
             "{}"

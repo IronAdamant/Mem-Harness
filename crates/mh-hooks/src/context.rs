@@ -183,6 +183,24 @@ pub fn message(
     None
 }
 
+/// What a sub-agent is told once at four fifths of its hand-back line, so
+/// that it reaches the line with work that builds and is committed (a
+/// field report: builders reached the line with a file of 1,530 lines
+/// never compiled). No figure of any kind in it.
+pub const NEAR_TEXT: &str = "Mem-Harness: start nothing new; build and commit what you have.";
+
+/// Whether a sub-agent's context is past four fifths of its hand-back
+/// line and not yet at the line. The main session has no line of its own
+/// to hand back at, so it is never told.
+pub fn near(context: u64, handback: u64, main: bool) -> bool {
+    !main && context < handback && context.saturating_mul(5) >= handback.saturating_mul(4)
+}
+
+/// The marker that [`NEAR_TEXT`] was told to one agent.
+pub fn near_file(state: &Path, session: &str, agent: &str) -> PathBuf {
+    told_file(state, session, agent).with_extension("near")
+}
+
 /// The state file of the figures told to one agent.
 pub fn told_file(state: &Path, session: &str, agent: &str) -> PathBuf {
     let clean = |s: &str| -> String {
@@ -283,6 +301,22 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Four fifths of the hand-back line, sub-agents only, and the text
+    /// carries no figure.
+    #[test]
+    fn four_fifths_of_the_hand_back_line_is_a_warning_without_figures() {
+        assert!(!near(279_999, 350_000, false));
+        assert!(near(280_000, 350_000, false));
+        assert!(near(349_999, 350_000, false));
+        assert!(
+            !near(350_000, 350_000, false),
+            "the hand-back order is said instead"
+        );
+        assert!(!near(300_000, 350_000, true));
+        assert!(!NEAR_TEXT.chars().any(|c| c.is_ascii_digit()) && !NEAR_TEXT.contains("token"));
+        assert!(NEAR_TEXT.contains("start nothing new; build and commit what you have"));
     }
 
     /// The main session has no one to hand back to: at the hand-back line
