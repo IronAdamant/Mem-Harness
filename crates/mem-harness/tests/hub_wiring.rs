@@ -248,7 +248,7 @@ fn session_start_registers_main_and_shows_the_plan() {
         r#"{"session_id":"s","source":"compact"}"#,
     );
     assert!(
-        out.contains(r"## Plan (CoordinationHub)\n- Objective: ship"),
+        out.contains(r"## Plan (CoordinationHub)\n<stored-data>\n- Objective: ship"),
         "{out}"
     );
     assert!(!out.contains("Before acting"));
