@@ -1520,6 +1520,39 @@ impl Shared {
                 .any(|d| d.eq_ignore_ascii_case("seals") || d.eq_ignore_ascii_case(seals::SEAL_PUT))
     }
 
+    /// Why the hub (backend `h`) lists no `seal_put`, with the fix: a hub
+    /// older than 1.5.0 has none; otherwise it is switched off, by the
+    /// project's `AGENTS.md` allow-list (which the harness widens when it
+    /// starts the hub, so a hub started before that file changed needs a
+    /// restart) or by the hub's variables in the harness's config.
+    fn why_no_seal_put(&self, h: usize) -> String {
+        let version = self.backends()[h]
+            .status()
+            .server_info
+            .and_then(|i| i.get("version").and_then(Value::as_str).map(str::to_string));
+        let old = version
+            .as_deref()
+            .and_then(mh_hooks::ready::parse_version)
+            .is_some_and(|v| v < (1, 5, 0));
+        if old {
+            return format!(
+                "the hub ({}) is older than 1.5.0, which added seal_put; upgrade CoordinationHub",
+                version.unwrap_or_default()
+            );
+        }
+        let allow = self.project.as_deref().and_then(|root| {
+            let md = mh_core::agents_md::read(root)?;
+            mh_core::agents_md::allow_list(&md, mh_core::config::SEAL_HUB_AGENTS_NAME)
+        });
+        match allow {
+            Some(list) if !list.iter().any(|n| n == "all" || n == "seals" || n == seals::SEAL_PUT) => format!(
+                "the hub's seals group is switched off: the project's AGENTS.md agent-tools line \"coordinationhub: tools {}\" leaves it out. The harness adds seal_put when it starts the hub; restart the session (or add seals to that line)",
+                list.join(", ")
+            ),
+            _ => "the hub lists no seal_put although the harness's config leaves it on: COORDINATIONHUB_TOOLS or COORDINATIONHUB_DISABLE in the hub's env (harness.json backends) switches it off; see harness_status, backends.hub".to_string(),
+        }
+    }
+
     /// Note a feed problem: counted for `harness_status`, logged once per
     /// distinct text.
     fn feed_failed(&self, tool: &str, why: String) {
@@ -1570,7 +1603,7 @@ impl Shared {
         let Some(h) = self.index_of(seals::HUB).filter(|_| !feed.is_empty()) else {
             return;
         };
-        // A hub that listed its tools without seal_put is older than 1.5.0.
+        // A hub that listed its tools without seal_put: say why.
         let missing = {
             let st = lock(&self.state);
             let slot = &st.slots[h];
@@ -1582,10 +1615,8 @@ impl Shared {
                     .any(|t| t.get("name").and_then(Value::as_str) == Some(seals::SEAL_PUT))
         };
         if missing {
-            return self.feed_failed(
-                tool,
-                "the hub has no seal_put; upgrade CoordinationHub to 1.5.0 or later".into(),
-            );
+            let why = self.why_no_seal_put(h);
+            return self.feed_failed(tool, why);
         }
         let get = format!("{}get", own.strip_suffix(bare).unwrap_or(""));
         let s = self.clone();

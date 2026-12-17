@@ -52,6 +52,8 @@ struct Fake {
     /// When set, an ended `job_status` answers with this result JSON
     /// (`{id}` and `{end}` filled in) instead of one JSON text block.
     job_raw: Mutex<Option<String>>,
+    /// The version `status` reports (default `9.9`).
+    version: Mutex<Option<String>>,
 }
 
 fn tool(name: &str) -> Value {
@@ -112,8 +114,9 @@ impl Backend for Fake {
             error: self.fail_start.clone(),
             server_info: Some(
                 parse(&format!(
-                    r#"{{"name":"{}-server","version":"9.9"}}"#,
-                    self.name
+                    r#"{{"name":"{}-server","version":"{}"}}"#,
+                    self.name,
+                    self.version.lock().unwrap().clone().unwrap_or("9.9".into())
                 ))
                 .unwrap(),
             ),
@@ -2714,6 +2717,7 @@ fn a_refused_seal_is_reported_in_status_not_in_the_reply() {
         .push(("libellus_note".into(), note_reply.into(), false));
     let r = Arc::new(Fake::new("relatum", &["relatum_new"]));
     let old = Arc::new(Fake::new("hub", &["who"]));
+    *old.version.lock().unwrap() = Some("1.4.2".into());
     let h = start_opts(c, vec![], vec![l, r, old.clone()], no_timer());
     h.init();
     h.tool_names(1);
@@ -2721,13 +2725,52 @@ fn a_refused_seal_is_reported_in_status_not_in_the_reply() {
     assert_eq!(text_of(&v), note_reply);
     let st = seal_feed(&h, 3);
     assert_eq!(st.get("failed").and_then(Value::as_i64), Some(1));
-    assert!(st
+    let last = st
         .get("last_error")
         .and_then(Value::as_str)
         .unwrap()
-        .contains("upgrade CoordinationHub to 1.5.0"));
+        .to_string();
+    assert!(last.contains("(1.4.2) is older than 1.5.0"), "{last}");
+    assert!(last.contains("upgrade CoordinationHub"), "{last}");
     assert!(seal_calls(&old).is_empty());
     h.finish();
+
+    // A field report: the same "upgrade" message with a 1.7.0 hub, whose
+    // seals group the project's AGENTS.md had switched off. The message
+    // names that cause and the line.
+    let dir = scratch("seal-agents-md");
+    let opts = data_opts(&dir);
+    std::fs::write(
+        dir.join("project").join("AGENTS.md"),
+        "```agent-tools\ncoordinationhub: tools core, locks, messages\n```\n",
+    )
+    .unwrap();
+    let c = Config::from_json(SEAL_CONFIG, "t").unwrap();
+    let l = Arc::new(Fake::new("libellus", &["libellus_note"]));
+    l.canned
+        .lock()
+        .unwrap()
+        .push(("libellus_note".into(), note_reply.into(), false));
+    let r = Arc::new(Fake::new("relatum", &["relatum_new"]));
+    let off = Arc::new(Fake::new("hub", &["who"]));
+    *off.version.lock().unwrap() = Some("1.7.0".into());
+    let h = start_opts(c, vec![], vec![l, r, off.clone()], opts);
+    h.init();
+    h.tool_names(1);
+    call(&h, 2, "libellus_note", r#"{"text":"x"}"#);
+    let st = seal_feed(&h, 3);
+    let last = st
+        .get("last_error")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_string();
+    assert!(
+        last.contains(r#"AGENTS.md agent-tools line "coordinationhub: tools core, locks, messages" leaves it out"#),
+        "{last}"
+    );
+    assert!(!last.contains("upgrade"), "{last}");
+    h.finish();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// With the hub's seals group switched off, nothing is fed.

@@ -295,6 +295,15 @@ pub const ROLE_KERNELS: &[&str] = &[
 /// Curated 17-tool shortlist (`"listed_tools": "curated"` or `MEM_HARNESS_SHORTLIST=1`):
 /// shrinks per-turn `tools/list` by ~85% while keeping every other enabled
 /// backend tool one call away via `harness_call`.
+/// The backend that keeps seals (the seal feed writes to it).
+pub const SEAL_HUB: &str = "hub";
+/// The hub's tool that records seals.
+pub const SEAL_PUT: &str = "seal_put";
+/// The hub's allow-list variable (it wins over `AGENTS.md` per key).
+pub const SEAL_HUB_TOOLS_ENV: &str = "COORDINATIONHUB_TOOLS";
+/// The hub's name on `agent-tools` lines.
+pub const SEAL_HUB_AGENTS_NAME: &str = "coordinationhub";
+
 pub const CURATED_LISTED_TOOLS: &[&str] = &[
     "stele_find_references",
     "stele_find_definition",
@@ -1041,7 +1050,49 @@ impl Config {
         for (k, v) in self.harness_env(&spec.name) {
             put(&mut env, k, v);
         }
+        if let Some((k, v)) = self.seal_put_env(&spec.name, &env, root) {
+            put(&mut env, k, v);
+        }
         (spec, env)
+    }
+
+    /// The hub's allow-list with `seal_put` added, when the project's own
+    /// `AGENTS.md` `agent-tools` block gives the hub an allow-list
+    /// (`coordinationhub: tools ...`) that leaves the seals group out and
+    /// the harness's seal feed is on (the hub's `seals` group and
+    /// `seal_put` are not in [`Config::disabled_in`]). A field report: such
+    /// a line, written before the hub had a seals group, switched
+    /// `seal_put` off and every Libellus and Relatum write of a session went
+    /// unsealed. The variable wins over the file per key, so the rest of
+    /// the project's list stands. `None` when the backend is not the hub,
+    /// its environment already sets the variable, or nothing is missing.
+    pub fn seal_put_env(
+        &self,
+        backend: &str,
+        env: &[(String, String)],
+        root: &Path,
+    ) -> Option<(String, String)> {
+        if backend != SEAL_HUB || env.iter().any(|(k, _)| k == SEAL_HUB_TOOLS_ENV) {
+            return None;
+        }
+        let off = self.disabled_in(backend);
+        if off
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case("seals") || d.eq_ignore_ascii_case(SEAL_PUT))
+        {
+            return None;
+        }
+        let md = crate::agents_md::read(root)?;
+        let list = crate::agents_md::allow_list(&md, SEAL_HUB_AGENTS_NAME)?;
+        if list
+            .iter()
+            .any(|n| n == "all" || n == "seals" || n == SEAL_PUT)
+        {
+            return None;
+        }
+        let mut words = list;
+        words.push(SEAL_PUT.to_string());
+        Some((SEAL_HUB_TOOLS_ENV.to_string(), words.join(",")))
     }
 
     /// The two variables of contract C3 for a backend: `MEM_HARNESS=1`
@@ -2418,6 +2469,58 @@ mod tests {
             .iter()
             .any(|o| o.feature == "rsi-lesson-lifecycle" && o.owner == "praxis"));
         assert!(c.routes.iter().any(|r| r.tool == "praxis_select"));
+    }
+
+    /// A field report: "fed 0, sealed 0, failed 43 ... the hub has no
+    /// seal_put" with a hub that has it. The project's AGENTS.md gave the
+    /// hub an allow-list without the seals group. The hub now starts with
+    /// that list plus seal_put; nothing else changes.
+    #[test]
+    fn the_hub_gets_seal_put_when_the_projects_allow_list_leaves_it_out() {
+        let dir = std::env::temp_dir().join(format!("mh-core-sealenv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let c = Config::builtin();
+        let hub = c.backend("hub").unwrap().clone();
+        let tools_var = |root: &Path| {
+            c.launch(&hub, root)
+                .1
+                .into_iter()
+                .find(|(k, _)| k == SEAL_HUB_TOOLS_ENV)
+                .map(|(_, v)| v)
+        };
+        // No AGENTS.md: the hub decides alone.
+        assert_eq!(tools_var(&dir), None);
+        std::fs::write(
+            dir.join("AGENTS.md"),
+            "# P\n\n```agent-tools\ncoordinationhub: tools core, locks, tasks, messages, agents\n```\n",
+        )
+        .unwrap();
+        assert_eq!(
+            tools_var(&dir).as_deref(),
+            Some("core,locks,tasks,messages,agents,seal_put")
+        );
+        // A list with the group, or no allow-list at all: nothing added.
+        std::fs::write(
+            dir.join("AGENTS.md"),
+            "```agent-tools\ncoordinationhub: tools core, seals\n```\n",
+        )
+        .unwrap();
+        assert_eq!(tools_var(&dir), None);
+        std::fs::write(
+            dir.join("AGENTS.md"),
+            "```agent-tools\ncoordinationhub: disable spawn\n```\n",
+        )
+        .unwrap();
+        assert_eq!(tools_var(&dir), None);
+        // Other backends never get it.
+        let rel = c.backend("relatum").unwrap().clone();
+        assert!(c
+            .launch(&rel, &dir)
+            .1
+            .iter()
+            .all(|(k, _)| k != SEAL_HUB_TOOLS_ENV));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

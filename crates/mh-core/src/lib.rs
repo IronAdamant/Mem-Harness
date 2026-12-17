@@ -5,6 +5,7 @@
 //! environment value is computed from it (plus the backend's own extra
 //! trims), so a decision is written once.
 
+pub mod agents_md;
 pub mod config;
 pub mod contract;
 pub mod faults;

@@ -914,10 +914,19 @@ closed note is not a delivery. Adsertio's verdicts are not fed (they are
 computed at each view) and board tasks (`libellus_plan`, `closed`) never
 had seals. Nothing is fed when the hub's
 `seals` group or `seal_put` is switched off. A hub that listed its tools
-without `seal_put` (before 1.5.0) is not called. Every refusal (another
+without `seal_put` is not called, and the failure names why: a hub older
+than 1.5.0, the project's `AGENTS.md` `agent-tools` allow-list
+(`coordinationhub: tools ...`) leaving the seals group out, or the hub's
+variables in the harness's config. When the project's allow-list leaves
+the seals group out and the feed is on, the harness starts the hub with
+`COORDINATIONHUB_TOOLS` set to that list plus `seal_put`
+(`Config::seal_put_env`; the variable wins over the file per key, so the
+rest of the project's list stands). Every refusal (another
 agent's seal, a bad stamp), call failure or old hub is counted in
 `harness_status` under `seal_feed` (`fed`, `sealed`, `failed`,
-`last_error`) and logged once per distinct text on the server's stderr.
+`last_error`), kept in the standing faults (`_harness/faults.json`, the
+main agent's brief says it) and logged once per distinct text on the
+server's stderr.
 
 **The plan in the brief.** The built-in `brief_sections` entry `hub_plan`
 (`parse: hub-plan`, `coordinationhub plan --json` plus the store flag,
