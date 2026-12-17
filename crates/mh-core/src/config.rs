@@ -3045,10 +3045,12 @@ mod review_tests {
         std::fs::create_dir_all(&home).unwrap();
         let old_home = std::env::var_os("HOME");
         let old_profile = std::env::var_os("USERPROFILE");
+        let old_shortlist = std::env::var_os("MEM_HARNESS_SHORTLIST");
         std::env::set_var("HOME", &home);
         std::env::set_var("USERPROFILE", &home);
         std::env::remove_var("MEM_HARNESS_CONFIG");
         std::env::remove_var("MEM_HARNESS_PROFILE");
+        std::env::remove_var("MEM_HARNESS_SHORTLIST");
         let overlay = project.join(".mem-harness").join("harness.json");
 
         // A repository may not name commands.
@@ -3119,6 +3121,10 @@ mod review_tests {
         match old_profile {
             Some(h) => std::env::set_var("USERPROFILE", h),
             None => std::env::remove_var("USERPROFILE"),
+        }
+        match old_shortlist {
+            Some(s) => std::env::set_var("MEM_HARNESS_SHORTLIST", s),
+            None => std::env::remove_var("MEM_HARNESS_SHORTLIST"),
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

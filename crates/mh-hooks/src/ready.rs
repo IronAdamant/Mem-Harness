@@ -100,7 +100,7 @@ impl Readiness {
             return true;
         }
         self.behind_commits.is_some_and(|n| n > 0)
-            && crate::start::catching_up(&self.summary).is_none()
+            && (self.fix.is_some() || !crate::start::self_refreshes(&self.summary))
     }
 
     /// One line: `stele: not ready (empty): 0 documents indexed; fix: stele_index ...`.

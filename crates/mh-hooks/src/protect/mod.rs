@@ -5,7 +5,12 @@
 //!   and symlinks), and OS file identity (catching hard links).
 //! - Built-in `<os-home>/.config/sigillum/` guard: denies file-tool and shell
 //!   writes under the user's signers directory regardless of project config.
-//! - Built-in gate record & `gate waive` shell guard.
+//! - Built-in gate record, `gate waive`, sub-agent `measure`, and `brief.protected` shell guards.
+
+pub mod shell;
+pub use shell::{
+    is_shell_gate_waive, shell_command_denial, shell_command_denial_for, strip_shell_escapes,
+};
 
 use mh_core::Config;
 use std::path::{Path, PathBuf};
@@ -13,7 +18,7 @@ use std::path::{Path, PathBuf};
 /// Most patterns shown; the rest are counted.
 const SHOWN: usize = 12;
 
-fn norm_abs(p: &Path) -> String {
+pub(crate) fn norm_abs(p: &Path) -> String {
     let mut parts: Vec<String> = Vec::new();
     let s = p.to_string_lossy().replace('\\', "/");
     let s = s
@@ -226,61 +231,6 @@ pub fn is_sigillum_config_path(file: &Path) -> bool {
     false
 }
 
-/// Check a shell command for prohibited operations:
-/// 1. Invoking `mem-harness gate waive` (person-only in a terminal).
-/// 2. Writing to `<home>/.config/sigillum/` (the user's signers file).
-/// 3. Writing to `_harness/gate/` (verdicts or waivers).
-pub fn shell_command_denial(cmd: &str, harness: Option<&Path>) -> Option<String> {
-    if crate::gates::is_shell_gate_waive(cmd) {
-        return Some(
-            "mem-harness gate waive is person-only and cannot be run by an agent; ask the user to run it in a terminal.".into(),
-        );
-    }
-    let low = cmd.to_ascii_lowercase().replace('\\', "/");
-    let looks_like_write = low.contains('>')
-        || low.contains("tee ")
-        || low.contains("cp ")
-        || low.contains("copy ")
-        || low.contains("mv ")
-        || low.contains("move ")
-        || low.contains("rm ")
-        || low.contains("del ")
-        || low.contains("remove-item")
-        || low.contains("set-content")
-        || low.contains("add-content")
-        || low.contains("out-file")
-        || low.contains("writealltext")
-        || low.contains("writeallbytes")
-        || low.contains("sed -i")
-        || low.contains("chmod ")
-        || low.contains("ln ")
-        || low.contains("mklink")
-        || low.contains("new-item")
-        || low.contains("truncate");
-    if !looks_like_write {
-        return None;
-    }
-    if low.contains(".config/sigillum") || low.contains("allowed_signers") {
-        return Some(
-            "writes under ~/.config/sigillum/ (the user's signers file) are blocked by built-in protection; only the user may edit allowed_signers.".into(),
-        );
-    }
-    if low.contains("/_harness/gate/") || low.contains("/gate/waivers") {
-        return Some(
-            "writes to mem-harness gate records/waivers are blocked; waivers may only be created by a person running `mem-harness gate waive` in a terminal.".into(),
-        );
-    }
-    if let Some(h) = harness {
-        let gate_dir = norm_abs(&h.join(crate::verdict::DIR));
-        if !gate_dir.is_empty() && low.contains(&gate_dir) {
-            return Some(
-                "writes to mem-harness gate records/waivers are blocked; waivers may only be created by a person running `mem-harness gate waive` in a terminal.".into(),
-            );
-        }
-    }
-    None
-}
-
 /// The brief's line for `brief.protected`, or nothing when it is empty.
 pub fn lines(cfg: &Config) -> Vec<String> {
     let list = &cfg.brief.protected;
@@ -331,29 +281,6 @@ mod tests {
             assert_eq!(hit.unwrap().0, "ci/gate/*.toml");
         }
         let _ = std::fs::remove_dir_all(&proj);
-    }
-
-    #[test]
-    fn sigillum_config_and_shell_writes_are_denied() {
-        if let Some(home) = mh_sys::os_home_dir().or_else(mh_core::project::home) {
-            let signers = home
-                .join(".config")
-                .join("sigillum")
-                .join("allowed_signers");
-            assert!(is_sigillum_config_path(&signers));
-            let other = home.join(".config").join("other").join("file.txt");
-            assert!(!is_sigillum_config_path(&other));
-        }
-        assert!(
-            shell_command_denial("echo key >> ~/.config/sigillum/allowed_signers", None).is_some()
-        );
-        assert!(shell_command_denial(
-            "mem-harness gate waive --worktree . --base a --head b --reason ok",
-            None
-        )
-        .is_some());
-        assert!(shell_command_denial("cat ~/.config/sigillum/allowed_signers", None).is_none());
-        assert!(shell_command_denial("cargo test", None).is_none());
     }
 
     #[test]

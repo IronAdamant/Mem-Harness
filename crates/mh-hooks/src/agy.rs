@@ -16,11 +16,11 @@ use mh_core::Config;
 use mh_json::Value;
 use std::path::{Path, PathBuf};
 
-/// PreToolUse matcher for AGY file-editing tools.
-pub const AGY_GATE_MATCHER: &str =
-    "write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content";
+/// PreToolUse matcher for AGY file-editing tools, shell commands (`run_command`),
+/// and `harness_measure`/`harness_call` wrappers.
+pub const AGY_GATE_MATCHER: &str = "write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|run_command|.*harness_measure|.*harness_call|call_mcp_tool";
 
-/// PreToolUse matcher for AGY subagent dispatch/resume tools (DISPOSED & critic short-circuit).
+/// PreToolUse matcher for AGY subagent dispatch/message tools (per-diff reviewer gate).
 pub const AGY_DISPATCH_MATCHER: &str =
     "invoke_subagent|dispatch_subagent|swarm|Agent|Task|SendMessage";
 
@@ -352,9 +352,6 @@ fn run_agy_hook_inner(
                 .iter()
                 .map(|k| field_str(&v, k))
                 .find(|s| !s.is_empty());
-            if inv == 0 && !crate::activate::should_activate(cfg, prompt) {
-                return Ok("{}".to_string());
-            }
             let mut parts = drain_queue(&deps.state, session);
             if inv == 0 {
                 let mut fields = base_claude_stdin(&v, project);
@@ -384,8 +381,11 @@ fn run_agy_hook_inner(
                 || crate::gates::DISPATCH_TOOLS.contains(&mapped.as_str());
             let is_shell = crate::gates::SHELL_TOOLS.contains(&raw_name)
                 || crate::gates::SHELL_TOOLS.contains(&mapped.as_str());
+            let is_measure_or_wrap = raw_name.ends_with("harness_measure")
+                || is_harness_call(raw_name)
+                || raw_name == "call_mcp_tool";
             let mut fields = base_claude_stdin(&v, project);
-            if is_dispatch || is_shell {
+            if is_dispatch || is_shell || is_measure_or_wrap {
                 fields.push(("tool_name", Value::str(raw_name)));
                 let args = tc
                     .and_then(|t| t.get("args"))
@@ -907,5 +907,45 @@ mod tests {
                 "AGY_POST_TOOL_MATCHER missing {tool}: {AGY_POST_TOOL_MATCHER}"
             );
         }
+        assert!(
+            AGY_GATE_MATCHER.split('|').any(|t| t == "run_command"),
+            "AGY_GATE_MATCHER missing run_command: {AGY_GATE_MATCHER}"
+        );
+    }
+
+    #[test]
+    fn pre_invocation_non_coding_prompt_delivers_pending_lead_news_and_blocks_subagent_measure() {
+        let dir = std::env::temp_dir().join(format!("mh-agy-lead-news-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = Config::builtin();
+        let no_cmd = |_: &str, _: &[&str], _: &Path, _: std::time::Duration| -> Result<_, String> {
+            Err("no".into())
+        };
+        let ready = |_: &Config, _: &Path| Vec::new();
+        let no_feed = |_: &str, _: &Path, _: std::time::Duration| Err("no".into());
+        let deps = Deps {
+            run: &no_cmd,
+            ready: &ready,
+            harness: Some(dir.join("_harness")),
+            state: dir.join("_state"),
+            feed: &no_feed,
+            now: 1_000_000,
+        };
+        crate::handback::tell_lead(&deps.state, "conv-news", "- builder-1 handed back");
+        let qa = r#"{"conversationId":"conv-news","cwd":".","hookEventName":"PreInvocation","invocationNum":0,"lastUserInput":"what happened to the other agents?"}"#;
+        let out = run_agy_hook_with(&cfg, &dir, "pre-invocation", qa, &deps).unwrap();
+        assert!(
+            out.contains("builder-1 handed back"),
+            "AGY PreInvocation must deliver pending lead news on non-coding prompts: {out}"
+        );
+        // Sub-agent calling harness_measure or shell mem-harness measure must be denied.
+        let sub_measure = r#"{"conversationId":"conv-news","cwd":".","hookEventName":"PreToolUse","subagentId":"sub-1","toolCall":{"id":"t1","name":"mcp__mem-harness__harness_measure","args":{}}}"#;
+        let denied = run_agy_hook_with(&cfg, &dir, "pre-tool", sub_measure, &deps).unwrap();
+        assert!(denied.contains("\"deny\""), "{denied}");
+        let sub_wrap = r#"{"conversationId":"conv-news","cwd":".","hookEventName":"PreToolUse","subagentId":"sub-1","toolCall":{"id":"t2","name":"mcp__mem-harness__harness_call","args":{"tool":"harness_measure","arguments":{}}}}"#;
+        let denied2 = run_agy_hook_with(&cfg, &dir, "pre-tool", sub_wrap, &deps).unwrap();
+        assert!(denied2.contains("\"deny\""), "{denied2}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

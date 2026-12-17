@@ -455,17 +455,7 @@ pub fn check_reviewer_start(
     })
 }
 
-/// Detect a shell command attempting to invoke `mem-harness gate waive` (or
-/// `gate waive`), which only a person in a terminal may run.
-pub fn is_shell_gate_waive(cmd: &str) -> bool {
-    let tokens: Vec<String> = cmd
-        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')'))
-        .map(|t| t.trim_matches(|c: char| matches!(c, '"' | '\'' | '`')))
-        .filter(|t| !t.is_empty())
-        .map(|t| t.to_ascii_lowercase())
-        .collect();
-    tokens.windows(2).any(|w| w[0] == "gate" && w[1] == "waive")
-}
+pub use crate::protect::is_shell_gate_waive;
 
 /// Check `mutated` project-relative paths against `cfg.brief.protected`.
 pub fn check_protected_scope(cfg: &Config, mutated: &[String]) -> Vec<String> {

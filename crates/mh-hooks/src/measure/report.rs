@@ -338,4 +338,15 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn extracts_backend_calls_from_agy_planner_response_tool_calls() {
+        let backends = ["stele", "chisel", "relatum"];
+        let agy_raw = r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-12-17T08:00:00Z","model":"gemini","input_tokens":20000,"output_tokens":500,"cache_read_tokens":5000,"tool_calls":[{"name":"mcp__mem-harness__stele_find_references","args":{"symbol":"foo"}},{"name":"mcp__mem-harness__harness_call","args":{"tool":"chisel_diff_impact","arguments":{}}}]}"#;
+        let m = extract_transcript_metrics(agy_raw, &backends);
+        assert_eq!(m.turns, 1);
+        assert_eq!(m.tokens, 25_500);
+        assert_eq!(m.backend_calls.get("stele"), Some(&1));
+        assert_eq!(m.backend_calls.get("chisel"), Some(&1));
+    }
 }

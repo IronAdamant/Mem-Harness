@@ -22,10 +22,11 @@ pub const HUB: &str = "hub";
 pub const GATE_TOOLS: [&str; 4] = ["Write", "Edit", "MultiEdit", "NotebookEdit"];
 
 /// The `install` matcher for Claude Code's `PreToolUse` entry: edit tools,
-/// shell commands (`Bash`, for person-only `gate waive` and signers-file guard),
-/// plus subagent dispatch/message tools (`Agent|Task|SendMessage`) so the
-/// per-diff reviewer gate fires in default installs.
-pub const GATE_MATCHER: &str = "Write|Edit|MultiEdit|NotebookEdit|Bash|Agent|Task|SendMessage";
+/// shell commands (`Bash`, for person-only `gate waive`, signers-file, and
+/// `brief.protected` shell guards), subagent dispatch/message tools
+/// (`Agent|Task|SendMessage`) for the per-diff reviewer gate, and
+/// `harness_measure`/`harness_call` so sub-agents cannot read their own figures.
+pub const GATE_MATCHER: &str = "Write|Edit|MultiEdit|NotebookEdit|Bash|Agent|Task|SendMessage|mcp__mem-harness__harness_measure|mcp__mem-harness__harness_call";
 
 /// The first CoordinationHub with `gate`, `plan` and the seal tools.
 pub const SINCE: &str = "1.5.0";
@@ -177,9 +178,21 @@ pub fn gate_with_harness(
     {
         return deny(&reason);
     }
+    let is_subagent = !v
+        .get("agent_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .is_empty();
+    // 1b. Never let a sub-agent call `harness_measure` (direct or via `harness_call`).
+    if is_subagent && crate::gates::unwrap_tool_call(&v).0 == "harness_measure" {
+        return deny(
+            "harness_measure is for the lead only and does not show a sub-agent figures about itself.",
+        );
+    }
     let tool = v.get("tool_name").and_then(Value::as_str).unwrap_or("");
-    // 2. Shell command guards: refuse `gate waive`, writes to `~/.config/sigillum/`,
-    //    and writes to `_harness/gate/`.
+    // 2. Shell command guards: refuse `gate waive`, sub-agent `measure`, writes to
+    //    `~/.config/sigillum/`, `_harness/gate/`, and `brief.protected`.
     if crate::gates::SHELL_TOOLS.contains(&tool) {
         let cmd = v
             .get("tool_input")
@@ -190,7 +203,15 @@ pub fn gate_with_harness(
             })
             .and_then(Value::as_str)
             .unwrap_or("");
-        if let Some(reason) = crate::protect::shell_command_denial(cmd, harness) {
+        let cwd = v.get("cwd").and_then(Value::as_str).unwrap_or("").trim();
+        if let Some(reason) = crate::protect::shell_command_denial_for(
+            cfg,
+            project,
+            Path::new(cwd),
+            cmd,
+            harness,
+            is_subagent,
+        ) {
             return deny(&reason);
         }
         return "{}".to_string();

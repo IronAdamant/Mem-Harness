@@ -116,6 +116,17 @@ fn for_brief(r: &Readiness) -> Readiness {
     r
 }
 
+/// True when a readiness summary explicitly promises that the next read/lookup
+/// refreshes the map automatically (as opposed to merely reporting "N commits behind").
+pub fn self_refreshes(summary: &str) -> bool {
+    let low = summary.to_ascii_lowercase();
+    low.contains("the next read")
+        || low.contains("the next lookup")
+        || low.contains("brings it up to date")
+        || low.contains("refreshes it")
+        || low.contains("refresh on next")
+}
+
 /// How far a ready map is behind, from a readiness summary that says so:
 /// the `; `-part that says it, without Chisel's commit hashes. Chisel
 /// 0.27, Wikifier 5.8 and stele-context 2.7 call a map behind HEAD (or
@@ -829,6 +840,43 @@ mod tests {
         mh_core::offered::save(&h, "stele", &[], &listed).unwrap();
         assert!(tool_on_in(&cfg, Some(&h), "stele_impact_radius"));
         let _ = std::fs::remove_dir_all(&h);
+    }
+
+    #[test]
+    fn stale_behind_map_without_refresh_is_never_plain_ready() {
+        let cfg = Config::builtin();
+        let stale_with_fix = Readiness {
+            backend: "atlas".into(),
+            cli: "atlas".into(),
+            ready: Some(true),
+            state: "ready".into(),
+            summary: "5 commits behind HEAD".into(),
+            fix: Some("atlas_build".into()),
+            version: None,
+            behind_commits: Some(5),
+            analysed_at: None,
+            reviewer_tools: Vec::new(),
+            groups_off: Vec::new(),
+        };
+        assert!(stale_with_fix.behind_without_refresh());
+        assert!(
+            stale_with_fix.line().contains("atlas: behind:"),
+            "{}",
+            stale_with_fix.line()
+        );
+        let live = ready_lines(&cfg, std::slice::from_ref(&stale_with_fix)).join("\n");
+        assert!(
+            live.contains("- atlas: behind (5 commits)") && live.contains("fix: atlas_build"),
+            "{live}"
+        );
+        assert!(!live.contains("- ready: atlas"), "{live}");
+        let cached = cached_ready_lines(&cfg, &[stale_with_fix], 120).join("\n");
+        assert!(
+            cached.contains("- atlas: behind (map behind HEAD)")
+                && cached.contains("fix: atlas_build"),
+            "{cached}"
+        );
+        assert!(!cached.contains("- ready: atlas"), "{cached}");
     }
 
     #[test]

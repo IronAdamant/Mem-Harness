@@ -82,7 +82,7 @@ Design & contracts: [DESIGN.md](DESIGN.md). AI agent contract: [AGENTS.md](AGENT
 7. **Sub-Agent Measurement (`mem-harness measure` & `harness_measure`):**
    - Records every sub-agent run locally in `<harness>/runs.jsonl` (nothing leaves the machine): lane, agent type, end state (`running`, `paused`, `handed back`, `stopped`), turns, total tokens (from transcripts), wall time, and per-backend tool calls.
    - Summarizes by agent kind with a median comparison table (runs with backend X vs without backend X), filterable by `--since`, `--lane`, and `--agent-type` (text table or `--json`).
-   - **What it measures, and what it cannot tell you:** It measures observational turn counts, token totals, wall time, and tool usage across completed runs. It is **not** a controlled experiment — runs differ in task size, codebase familiarity, and prompt complexity — so always check the sample counts (`with_count` / `without_count`) before drawing conclusions. `harness_measure` is lead-only (refuses sub-agents and is never listed in a sub-agent allow-list; an agent is never shown a token figure about itself).
+   - **What it measures, and what it cannot tell you:** It measures observational turn counts, token totals, wall time, and tool usage across completed runs. It is **not** a controlled experiment — runs differ in task size, codebase familiarity, and prompt complexity — so always check the sample counts (`with_count` / `without_count`) before drawing conclusions. `harness_measure` is omitted from sub-agent allow-lists, blocked by `PreToolUse` hooks for sub-agents (direct, via `harness_call`, or via shell `mem-harness measure`), and refused when sub-agent environment variables are set (on a shared MCP server without `PreToolUse` hooks, an unrestricted sub-agent could still reach the tool).
 
 ### Install
 
@@ -113,7 +113,7 @@ Prebuilt release archives with `SHA256SUMS` are published on [GitHub Releases](h
 mem-harness install
 ```
 
-Prints backup commands (`*.bak-mem-harness-<date>`), `claude mcp add --scope user mem-harness -- <path> mcp`, commands to remove replaced per-tool servers, and the `hooks` block for `~/.claude/settings.json` (`SessionStart`, `UserPromptSubmit`, `PreToolUse` on `Write|Edit|MultiEdit|NotebookEdit|Bash|Agent|Task|SendMessage`, `PostToolUse`, `SubagentStart`, `PreCompact`, `PostCompact`, `Stop`, `SubagentStop`). Restart Claude Code and confirm `/mcp` shows `mem-harness`.
+Prints backup commands (`*.bak-mem-harness-<date>`), `claude mcp add --scope user mem-harness -- <path> mcp`, commands to remove replaced per-tool servers, and the `hooks` block for `~/.claude/settings.json` (`SessionStart`, `UserPromptSubmit`, `PreToolUse` on `Write|Edit|MultiEdit|NotebookEdit|Bash|Agent|Task|SendMessage|mcp__mem-harness__harness_measure|mcp__mem-harness__harness_call`, `PostToolUse`, `SubagentStart`, `PreCompact`, `PostCompact`, `Stop`, `SubagentStop`). Restart Claude Code and confirm `/mcp` shows `mem-harness`.
 
 ### Wire into Antigravity (AGY)
 
@@ -158,7 +158,7 @@ Note: Install Vigil's hooks (`vigil hook <event>`) separately beside Mem-Harness
 | `harness_lint_brief` | Estimates files and approximate tokens (`bytes / 4`) a brief causes an agent to read |
 | `harness_brief` | Reads the merged brief fresh |
 | `harness_init` | Initializes any missing `.swarmnotes`, `.libellus`, `.adsertio` stores in one call |
-| `harness_measure` | Lead-only observational summary of sub-agent runs (tokens, turns, wall time, end states, with-vs-without backend median table); refuses sub-agents |
+| `harness_measure` | Lead-only observational summary of sub-agent runs (tokens, turns, wall time, end states, with-vs-without backend median table); omitted from sub-agent allow-lists and blocked for sub-agents by `PreToolUse` hooks and sub-agent env checks |
 
 Backend tools appear as `<backend>_<tool>` (for example `stele_find_references`, `chisel_diff_impact`, `probatio_mutate_diff`, `adsertio_claim`, `hub_acquire_lock`, `relatum_new`, `libellus_note`, `sigillum_verify`, `vigil_stale`, `mnema_recall`, `atlas_query_subgraph`, `praxis_select`).
 

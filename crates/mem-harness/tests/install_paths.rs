@@ -71,8 +71,8 @@ fn global_npm_install_prints_the_native_binary_without_a_warning() {
     // Every hook runs the same native binary, and Claude PreToolUse covers dispatch tools.
     assert_eq!(stdout.matches(plat).count(), 1 + 9, "{stdout}");
     assert!(
-        stdout.contains("Write|Edit|MultiEdit|NotebookEdit|Bash|Agent|Task|SendMessage"),
-        "install --host claude PreToolUse matcher must include shell and dispatch tools: {stdout}"
+        stdout.contains("Write|Edit|MultiEdit|NotebookEdit|Bash|Agent|Task|SendMessage|mcp__mem-harness__harness_measure|mcp__mem-harness__harness_call"),
+        "install --host claude PreToolUse matcher must include shell, dispatch, and measure tools: {stdout}"
     );
     std::fs::remove_dir_all(&dir).ok();
 }

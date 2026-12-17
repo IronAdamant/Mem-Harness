@@ -1473,13 +1473,9 @@ mod tests {
             assert!(events.contains(&e), "{e} is not wired by install");
         }
         assert!(HOOKS.iter().any(|(k, _, _)| *k == "PostToolUse"));
-        // PreToolUse must fire for edit tools, shell tools (gate waive + sigillum guard),
-        // and subagent dispatch tools (brief.protected, CoordinationHub gate, reviewer gate).
-        assert!(HOOKS.contains(&(
-            "PreToolUse",
-            Some("Write|Edit|MultiEdit|NotebookEdit|Bash|Agent|Task|SendMessage"),
-            "pre-tool"
-        )));
+        // PreToolUse must fire for edit tools, shell tools (gate waive, sigillum, protected),
+        // subagent dispatch tools (per-diff reviewer gate), and harness_measure wrappers.
+        assert!(HOOKS.contains(&("PreToolUse", Some(mh_hooks::hub::GATE_MATCHER), "pre-tool")));
         let cfg_json = claude_hooks_json("mem-harness");
         let pre_matcher = cfg_json
             .get("hooks")

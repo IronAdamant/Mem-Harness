@@ -36,7 +36,52 @@ fn build_filter(
     })
 }
 
+const SUBAGENT_ENV_KEYS: &[&str] = &[
+    "MEM_HARNESS_AGENT_ID",
+    "CLAUDE_CODE_SUBAGENT",
+    "CLAUDE_SUBAGENT",
+    "AGY_SUBAGENT_ID",
+    "SUBAGENT_ID",
+];
+
+/// Returns `Some(reason)` when environment variables indicate a sub-agent
+/// rather than the lead or a user at a terminal (case-insensitive for Windows).
+pub fn subagent_env_refusal_in<'a, I>(vars: I) -> Option<String>
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    for (k, v) in vars {
+        let val = v.trim();
+        if val.is_empty() {
+            continue;
+        }
+        let upper = k.to_ascii_uppercase();
+        if SUBAGENT_ENV_KEYS.contains(&upper.as_str()) {
+            let low = val.to_ascii_lowercase();
+            if upper == "MEM_HARNESS_AGENT_ID"
+                && matches!(low.as_str(), "main" | "lead" | "coordinator")
+            {
+                continue;
+            }
+            return Some(
+                "mem-harness measure is for the lead only and does not show a sub-agent figures about itself.".into(),
+            );
+        }
+    }
+    None
+}
+
+fn check_not_subagent_env() -> Result<(), String> {
+    let vars: Vec<(String, String)> = std::env::vars().collect();
+    let pairs: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    if let Some(why) = subagent_env_refusal_in(pairs) {
+        return Err(why);
+    }
+    Ok(())
+}
+
 pub fn cmd_measure(rest: &[String]) -> Result<(), String> {
+    check_not_subagent_env()?;
     let mut json = false;
     let mut since: Option<String> = None;
     let mut lane: Option<String> = None;
@@ -141,9 +186,7 @@ pub fn native_tool(root: &Path) -> mh_proxy::NativeTool {
         ]),
         run: Arc::new(move |args: Value| {
             // Never return token figures to a sub-agent about itself.
-            if std::env::var("MEM_HARNESS_AGENT_ID")
-                .is_ok_and(|id| !id.trim().is_empty())
-            {
+            if check_not_subagent_env().is_err() {
                 return Err(
                     "harness_measure is for the lead only and does not show a sub-agent figures about itself.".into(),
                 );
@@ -170,5 +213,19 @@ pub fn native_tool(root: &Path) -> mh_proxy::NativeTool {
                 ])]),
             )]))
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subagent_env_is_refused_case_insensitively() {
+        assert!(subagent_env_refusal_in([("MEM_HARNESS_AGENT_ID", "sub1")]).is_some());
+        assert!(subagent_env_refusal_in([("mem_harness_agent_id", "builder-a1")]).is_some());
+        assert!(subagent_env_refusal_in([("claude_code_subagent", "1")]).is_some());
+        assert!(subagent_env_refusal_in([("MEM_HARNESS_AGENT_ID", "main")]).is_none());
+        assert!(subagent_env_refusal_in([("HOME", "/home/alice")]).is_none());
     }
 }

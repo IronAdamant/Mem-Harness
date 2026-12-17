@@ -9,11 +9,10 @@ const AGY_RULES_MD: &str = "\
 You have the `mem-harness` MCP server connected, fronting 14 std-only Rust agent tools (sharing the `Velum` core) with single-owner deduplication and externalized per-project stores.
 
 ## Core Harness Commands
-- **Readiness & active tools**: `harness_status` (includes Contract 1 5-state `tool_ledger` and `harness_brief` after `/compact`).
+- **Readiness & active tools**: `harness_status` (includes the 5-state `tool_ledger` and `harness_brief` after `/compact`).
 - **Find the right tool**: `harness_ask` in plain words (honors `do_not_use_for` / `route_to` negative triggers); use `harness_call` when a project's `listed_tools` hides a tool.
-- **Role Kernels & templates**: `harness_template` supports all 8 Role Kernels (`coordinator`, `scout`, `analyst`, `debugger`, `builder`, `runner`, `critic`, `steward`), `scout_brief`, and legacy cards (`reviewer`, `finisher`, `checker`, `handback`, `review`, `lead`), composable with Relatum `<id>#<slug>` DomainPacks and Chisel Contract 5 `verification_contract`.
+- **Role Kernels & templates**: `harness_template` supports all 8 Role Kernels (`coordinator`, `scout`, `analyst`, `debugger`, `builder`, `runner`, `critic`, `steward`), `scout_brief`, and templates (`reviewer`, `finisher`, `checker`, `handback`, `review`, `lead`), composable with Relatum `<id>#<slug>` DomainPacks and Chisel `verification_contract`.
 - **Bootstrap missing memory stores**: `harness_init` (most tools also auto-create their store on first write).
-- **Two-Phase Closure**: Complete Phase 1 (atomic product git commit + durable memory) strictly before Phase 2 (derived index sync).
 
 ## Single-Owner Tool Map
 - **Code search, definitions, references, impact**: `stele_*`
@@ -203,8 +202,26 @@ mod tests {
         assert!(!dir.join("mcp_config.json").exists());
         assert!(dir.join("rules").join("AGENTS.md").is_file());
 
-        // PreToolUse dispatch entry must cover all DISPATCH_TOOLS.
+        // PreToolUse edit/shell entry must include run_command for shell guards,
+        // and dispatch entry must cover all DISPATCH_TOOLS.
         let pre = mh.get("PreToolUse").and_then(Value::as_array).unwrap();
+        let edit_matcher = pre[0].get("matcher").and_then(Value::as_str).unwrap();
+        assert!(
+            edit_matcher.split('|').any(|t| t == "run_command"),
+            "AGY PreToolUse matcher missing run_command: {edit_matcher}"
+        );
+        let rules = std::fs::read_to_string(dir.join("rules").join("AGENTS.md")).unwrap();
+        for forbidden in [
+            "legacy cards",
+            "Contract 1",
+            "Contract 5",
+            "Two-Phase Closure",
+        ] {
+            assert!(
+                !rules.contains(forbidden),
+                "AGY rules/AGENTS.md must not contain {forbidden:?}"
+            );
+        }
         let dispatch_matcher = pre[1].get("matcher").and_then(Value::as_str).unwrap();
         for tool in mh_hooks::gates::DISPATCH_TOOLS {
             assert!(

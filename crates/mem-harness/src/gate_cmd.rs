@@ -54,12 +54,15 @@ where
         if v.trim().is_empty() {
             continue;
         }
-        if k == "MEM_HARNESS" && v.trim() == "1" {
+        let upper = k.to_ascii_uppercase();
+        if upper == "MEM_HARNESS" && v.trim() == "1" {
             return Some(
                 "gate waive refused: MEM_HARNESS=1 indicates a harness-managed agent session; run this command yourself in a plain terminal".into(),
             );
         }
-        if AGENT_ENV_EXACT.contains(&k) || AGENT_ENV_PREFIXES.iter().any(|p| k.starts_with(p)) {
+        if AGENT_ENV_EXACT.contains(&upper.as_str())
+            || AGENT_ENV_PREFIXES.iter().any(|p| upper.starts_with(p))
+        {
             return Some(format!(
                 "gate waive refused: environment variable {k} indicates an agent session; run this command yourself in a plain terminal"
             ));
@@ -244,6 +247,13 @@ mod tests {
         assert!(agent_session_refusal_in([("ANTIGRAVITY_SESSION", "a1")], true, true).is_some());
         assert!(agent_session_refusal_in([("MEM_HARNESS", "1")], true, true).is_some());
         assert!(agent_session_refusal_in([("AGY_SESSION_ID", "x")], true, true).is_some());
+        // Windows preserves lowercase env var names; checks must be case-insensitive.
+        assert!(agent_session_refusal_in([("claudecode", "1")], true, true).is_some());
+        assert!(agent_session_refusal_in([("claude_code_session_id", "x")], true, true).is_some());
+        assert!(
+            agent_session_refusal_in([("antigravity_conversation_id", "x")], true, true).is_some()
+        );
+        assert!(agent_session_refusal_in([("mem_harness", "1")], true, true).is_some());
         assert!(agent_session_refusal_in([("HOME", "/home/alice")], true, true).is_none());
     }
 }

@@ -139,34 +139,46 @@ pub fn extract_transcript_metrics(raw: &str, backends: &[&str]) -> TranscriptMet
         })
         .sum();
     let mut backend_calls: BTreeMap<String, u64> = BTreeMap::new();
+    let mut count_call = |raw_name: &str, args: Option<&Value>| {
+        let effective = if raw_name.ends_with("harness_call") || raw_name == "call_mcp_tool" {
+            args.and_then(|i| i.get("tool").or_else(|| i.get("ToolName")))
+                .and_then(Value::as_str)
+                .map(|s| s.trim().trim_matches('"'))
+                .unwrap_or(raw_name)
+        } else {
+            raw_name
+        };
+        if let Some(b) = backend_of_tool(effective, backends) {
+            *backend_calls.entry(b.to_string()).or_insert(0) += 1;
+        }
+    };
     for line in raw.lines() {
-        if !line.contains("tool_use") && !line.contains("toolCall") {
+        if !line.contains("tool_use") && !line.contains("toolCall") && !line.contains("tool_calls")
+        {
             continue;
         }
         let Ok(v) = mh_json::parse(line.trim()) else {
             continue;
         };
-        let blocks = v
+        // Claude Code format: message.content[].type == "tool_use"
+        if let Some(arr) = v
             .get("message")
             .and_then(|m| m.get("content"))
-            .and_then(Value::as_array);
-        if let Some(arr) = blocks {
+            .and_then(Value::as_array)
+        {
             for item in arr {
                 if item.get("type").and_then(Value::as_str) != Some("tool_use") {
                     continue;
                 }
                 let raw_name = item.get("name").and_then(Value::as_str).unwrap_or("");
-                let effective = if raw_name.ends_with("harness_call") {
-                    item.get("input")
-                        .and_then(|i| i.get("tool"))
-                        .and_then(Value::as_str)
-                        .unwrap_or(raw_name)
-                } else {
-                    raw_name
-                };
-                if let Some(b) = backend_of_tool(effective, backends) {
-                    *backend_calls.entry(b.to_string()).or_insert(0) += 1;
-                }
+                count_call(raw_name, item.get("input"));
+            }
+        }
+        // AGY format: PLANNER_RESPONSE.tool_calls[] ({name, args})
+        if let Some(arr) = v.get("tool_calls").and_then(Value::as_array) {
+            for item in arr {
+                let raw_name = item.get("name").and_then(Value::as_str).unwrap_or("");
+                count_call(raw_name, item.get("args").or_else(|| item.get("input")));
             }
         }
     }
