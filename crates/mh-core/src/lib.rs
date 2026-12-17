@@ -7,6 +7,7 @@
 
 pub mod config;
 pub mod contract;
+pub mod faults;
 pub mod identity;
 pub mod inbox;
 pub mod offered;

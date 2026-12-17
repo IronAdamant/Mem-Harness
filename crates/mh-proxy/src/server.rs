@@ -14,6 +14,7 @@ use crate::catalog::{Catalog, Target};
 use crate::{assist, jobs, seals, text};
 use crate::{NativeTool, Options};
 use mh_backend::{Backend, BackendEvent, CallError, CancelToken, EventSink};
+use mh_core::faults::{self, Failure, Faults};
 use mh_core::{inbox, usage, Config};
 use mh_json::Value;
 use std::any::Any;
@@ -195,6 +196,11 @@ pub struct Shared {
     retry_timer: bool,
     /// The registry feed's tally (leaf lock).
     seal_stats: Mutex<seals::Stats>,
+    /// Standing faults kept in the harness folder (`faults.json`): the
+    /// last failed calls per backend, the seal feed's trouble, short-list
+    /// entries that match nothing. Read back at start, so a restarted
+    /// server keeps them (leaf lock).
+    faults: Mutex<Faults>,
     /// The seal feed's turns. Feeds reach the hub in the order of the
     /// writes they follow, so a note's open seal never lands after its
     /// resolve's closed one (they run on threads of their own).
@@ -316,6 +322,12 @@ pub fn run<R: BufRead, W: Write + Send + 'static>(
         log_min: AtomicUsize::new(0),
         retry_timer: opts.retry_timer,
         seal_stats: Mutex::new(seals::Stats::default()),
+        faults: Mutex::new(
+            opts.data_dir
+                .as_deref()
+                .and_then(faults::load)
+                .unwrap_or_default(),
+        ),
         feed_turn: Arc::new((Mutex::new(FeedQueue::default()), Condvar::new())),
     });
 
@@ -533,6 +545,34 @@ fn read_line_capped<R: BufRead>(r: &mut R, buf: &mut Vec<u8>, cap: usize) -> io:
 }
 
 /// A tool result marked `isError`.
+/// The error a failed reply gives: a result's text, or the JSON-RPC message.
+fn reply_error(r: &Reply) -> String {
+    match r {
+        Reply::Result(v) => first_text(v),
+        Reply::Error(_, m, _) => m.clone(),
+        Reply::None => String::new(),
+    }
+}
+
+/// Does a property's schema take an array (`type` "array" or a list
+/// holding it)?
+fn wants_array(schema: &Value) -> bool {
+    type_has(schema, "array")
+}
+
+/// Does a property's schema also take a string? Then a string is left as is.
+fn wants_string(schema: &Value) -> bool {
+    type_has(schema, "string")
+}
+
+fn type_has(schema: &Value, want: &str) -> bool {
+    match schema.get("type") {
+        Some(Value::Str(t)) => t == want,
+        Some(Value::Array(ts)) => ts.iter().any(|t| t.as_str() == Some(want)),
+        _ => false,
+    }
+}
+
 fn result_failed(v: &Value) -> bool {
     v.get("isError").and_then(Value::as_bool) == Some(true)
 }
@@ -675,6 +715,23 @@ impl Shared {
             }
         }
         let changed = cat.json != st.catalog.json;
+        // Short-list entries that match nothing, once every backend has
+        // answered (an entry under a starting one may match yet).
+        if st.slots.iter().all(|s| s.settled) {
+            let down: Vec<(String, String)> = names
+                .iter()
+                .zip(&st.slots)
+                .filter_map(|(n, s)| s.error.clone().map(|e| (n.to_string(), e)))
+                .collect();
+            let unmatched = cat.unmatched(&self.cfg, &down);
+            let mut f = lock(&self.faults);
+            if f.unmatched != unmatched {
+                f.unmatched = unmatched;
+                let copy = f.clone();
+                drop(f);
+                self.save_faults(&copy);
+            }
+        }
         st.catalog = cat;
         changed
     }
@@ -1311,6 +1368,31 @@ impl Shared {
         reply
     }
 
+    /// Keep one call of `backend` in the standing faults; a failed one
+    /// with its tool, agent, arguments' shape and error (saved at once).
+    fn note_call(&self, backend: &str, tool: &str, agent: &str, shape: &str, reply: &Reply) {
+        let failure =
+            reply_failed(reply).then(|| Failure::shaped(tool, agent, shape, &reply_error(reply)));
+        let failed = failure.is_some();
+        let copy = {
+            let mut f = lock(&self.faults);
+            f.count(backend, failure);
+            failed.then(|| f.clone())
+        };
+        if let Some(copy) = copy {
+            self.save_faults(&copy);
+        }
+    }
+
+    /// Write the standing faults to the harness folder (when there is one).
+    fn save_faults(&self, f: &Faults) {
+        if let Some(dir) = &self.data_dir {
+            if let Err(e) = faults::save(dir, f) {
+                log(&e);
+            }
+        }
+    }
+
     fn call_backend(
         self: &Arc<Self>,
         name: &str,
@@ -1321,6 +1403,11 @@ impl Shared {
         token: &CancelToken,
     ) -> Reply {
         let b = self.backends()[i].clone();
+        let mut arguments = arguments;
+        self.fix_array_strings(name, &mut arguments);
+        // For the standing faults: who the arguments name and their shape.
+        let fault_agent = seals::agent_of(&arguments, "");
+        let fault_shape = faults::shape(&arguments);
         // Job calls name their job in the arguments; keep them to read it.
         let bare = self.bare_name(b.name(), tool);
         let job_args = matches!(bare, "job_status" | "cancel_job").then(|| arguments.clone());
@@ -1376,8 +1463,48 @@ impl Shared {
         };
         if !matches!(reply, Reply::None) {
             self.count(b.name(), name, reply_failed(&reply));
+            self.note_call(b.name(), name, &fault_agent, &fault_shape, &reply);
         }
         reply
+    }
+
+    /// A JSON array sent as a string where the tool's schema wants an array
+    /// (`{"ids": "[\"a\", \"b\"]"}`, as some hosts send one) is read as the
+    /// array. A field report: 106 of a session's failed `relatum_get` calls
+    /// were this. Any other value is left as it is, for the tool to judge.
+    fn fix_array_strings(&self, name: &str, args: &mut Value) {
+        let props = {
+            let st = lock(&self.state);
+            let Some(def) = st
+                .catalog
+                .tools
+                .iter()
+                .find(|t| t.get("name").and_then(Value::as_str) == Some(name))
+            else {
+                return;
+            };
+            let Some(Value::Object(props)) =
+                def.get("inputSchema").and_then(|s| s.get("properties"))
+            else {
+                return;
+            };
+            props.clone()
+        };
+        for (key, schema) in &props {
+            if !wants_array(schema) || wants_string(schema) {
+                continue;
+            }
+            let Some(Value::Str(text)) = args.get(key) else {
+                continue;
+            };
+            let t = text.trim();
+            if !t.starts_with('[') {
+                continue;
+            }
+            if let Ok(list @ Value::Array(_)) = mh_json::parse(t) {
+                args.set(key, list);
+            }
+        }
     }
 
     // ---- the registry feed (Sigillum wiring) ----
@@ -1402,6 +1529,14 @@ impl Shared {
             st.failed += 1;
             st.last_error = Some(line.clone());
         }
+        let copy = {
+            let mut f = lock(&self.faults);
+            f.seal_feed.failed += 1;
+            f.seal_feed.last_error = line.clone();
+            f.seal_feed.at = inbox::utc_now();
+            f.clone()
+        };
+        self.save_faults(&copy);
         if lock(&self.state).logged.insert(line.clone()) {
             log(&line);
         }
@@ -1512,9 +1647,14 @@ impl Shared {
             }));
             match res {
                 Ok(Ok(v)) if !result_failed(&v) => {
-                    let mut st = lock(&s.seal_stats);
-                    st.fed += 1;
-                    st.sealed += n;
+                    {
+                        let mut st = lock(&s.seal_stats);
+                        st.fed += 1;
+                        st.sealed += n;
+                    }
+                    let mut f = lock(&s.faults);
+                    f.seal_feed.fed += 1;
+                    f.seal_feed.sealed += n;
                 }
                 Ok(Ok(v)) => {
                     let why = first_text(&v);
@@ -1572,10 +1712,64 @@ impl Shared {
 
     fn save_usage(&self, ended: bool) {
         let Some(dir) = &self.data_dir else { return };
+        if ended {
+            let copy = lock(&self.faults).clone();
+            self.save_faults(&copy);
+        }
         let s = lock(&self.counts).session(ended);
         if let Err(e) = usage::save(&usage::dir(dir), &s) {
             log(&e);
         }
+    }
+
+    /// The standing faults for `harness_status`: per backend that failed,
+    /// its counts (across restarts of the server) and last failed calls,
+    /// and the lines the brief carries.
+    fn failures_json(&self) -> Value {
+        let f = lock(&self.faults).clone();
+        let mut by = Value::obj(vec![]);
+        for b in f.backends.iter().filter(|b| !b.last.is_empty()) {
+            by.set(
+                &b.name,
+                Value::obj(vec![
+                    ("calls", Value::int(b.calls as i64)),
+                    ("errors", Value::int(b.errors as i64)),
+                    (
+                        "last",
+                        Value::Array(
+                            b.last
+                                .iter()
+                                .map(|l| {
+                                    Value::obj(vec![
+                                        ("tool", Value::str(l.tool.clone())),
+                                        ("agent", Value::str(l.agent.clone())),
+                                        ("args", Value::str(l.args.clone())),
+                                        ("error", Value::str(l.error.clone())),
+                                        ("at", Value::str(l.at.clone())),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                ]),
+            );
+        }
+        Value::obj(vec![
+            ("by_backend", by),
+            (
+                "standing",
+                Value::Array(
+                    faults::brief_lines(&f)
+                        .into_iter()
+                        .map(|l| Value::str(l.trim_start_matches("- ").to_string()))
+                        .collect(),
+                ),
+            ),
+            (
+                "note",
+                Value::str("the last failed calls of each backend (arguments' shape, no values), kept across restarts of the server for 12 hours; standing faults are also in the main agent's brief"),
+            ),
+        ])
     }
 
     fn usage_json(&self) -> Value {
@@ -2220,6 +2414,7 @@ impl Shared {
             ),
             ("calls_this_session", self.usage_json()),
             ("seal_feed", lock(&self.seal_stats).to_value()),
+            ("failures", self.failures_json()),
             ("ownership", Value::Array(ownership)),
             ("tool_ledger", mh_core::contract::ledger_to_value(&ledger)),
             ("coordinator_non_ic", Value::Bool(self.cfg.brief.coordinator_non_ic)),

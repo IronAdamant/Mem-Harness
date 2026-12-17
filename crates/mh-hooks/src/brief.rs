@@ -736,6 +736,20 @@ fn setup_section(
     Some(Section::new(5, "harness_status", lines))
 }
 
+/// The standing faults the MCP server kept for the project
+/// (`_harness/faults.json`, see `mh_core::faults`), one Setup line each.
+fn standing_fault_lines(project: &Path) -> Vec<String> {
+    mh_core::inbox::harness_dir(project)
+        .and_then(|h| mh_core::faults::load(&h))
+        .map(|f| {
+            mh_core::faults::brief_lines(&f)
+                .into_iter()
+                .map(|l| one_line(&l, 400, "harness_status"))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Runs a command for a brief section: (program, args, working directory, time limit).
 pub type Runner<'a> = dyn Fn(&str, &[&str], &Path, Duration) -> Result<CmdOut, String> + Sync + 'a;
 
@@ -828,6 +842,12 @@ pub fn compose_brief_extras(
         out
     });
     more.extend(drift);
+    // The main agent's brief: one line per standing fault the MCP server
+    // kept (a failing seal feed, a short-list entry that matches nothing,
+    // a backend whose calls fail often, a red gate), unasked.
+    if agent == cfg.main_agent {
+        more.extend(standing_fault_lines(project));
+    }
     let mut sections: Vec<Section> = Vec::new();
     sections.extend(setup_section(
         cfg,
@@ -1346,6 +1366,54 @@ mod tests {
         assert!(out.contains("- [unverified] c1: s"));
         assert!(out.contains("## Open test issues"));
         assert!(out.chars().count() <= cfg.brief.budget_chars);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A field report: the seal feed failing, a short-list entry matching
+    /// nothing and a backend failing six calls in ten were seen only when
+    /// someone asked harness_status. The main agent's brief now says them;
+    /// a sub-agent's does not.
+    #[test]
+    fn standing_faults_are_in_the_main_agents_brief_unasked() {
+        let cfg = Config::builtin();
+        let dir = std::env::temp_dir().join(format!("mh-hooks-{}-faults", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        chisel_store(&cfg, &dir);
+        let mut f = mh_core::faults::Faults::default();
+        f.seal_feed.failed = 43;
+        f.seal_feed.last_error = "relatum_new: seals not recorded in the hub: x".into();
+        f.unmatched
+            .push("hub_plan_get: matches no tool that is on in hub".into());
+        for _ in 0..3 {
+            f.count(
+                "relatum",
+                Some(mh_core::faults::Failure::new(
+                    "relatum_get",
+                    "",
+                    &mh_json::parse(r#"{"id":"x"}"#).unwrap(),
+                    "missing required argument ids",
+                )),
+            );
+        }
+        let harness = mh_core::inbox::harness_dir(&dir).unwrap();
+        mh_core::faults::save(&harness, &f).unwrap();
+        let runner = |prog: &str, _a: &[&str], _: &Path, _t: Duration| -> Result<CmdOut, String> {
+            match prog {
+                "libellus" => ok("# Libellus brief\n- state"),
+                _ => ok("{}"),
+            }
+        };
+        let main = compose_brief_with(&cfg, &dir, "main", &runner);
+        assert!(
+            main.contains("- Seal feed: 43 writes not sealed in the hub"),
+            "{main}"
+        );
+        assert!(main.contains("- Short list: hub_plan_get"), "{main}");
+        assert!(main.contains("- relatum: 3 of 3 calls failed"), "{main}");
+        let sub = compose_brief_with(&cfg, &dir, "explore-1", &runner);
+        assert!(!sub.contains("Seal feed"), "{sub}");
+        let _ = std::fs::remove_dir_all(&harness);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

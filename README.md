@@ -143,7 +143,7 @@ Note: Install Vigil's hooks (`vigil hook <event>`) separately beside Mem-Harness
 
 | Native MCP Tool | Answers |
 | --- | --- |
-| `harness_status` | Per-backend `ready`/`state`/`summary`/`fix`, server liveness, `ignored_disable`, `tools` (listed vs enabled & unmatched), Contract 1 `tool_ledger`, `coordinator_non_ic`, `allow_list`, `reviewer_allow_list`, `seeded_fault_tools`, active jobs, session calls, `seal_feed` |
+| `harness_status` | Per-backend `ready`/`state`/`summary`/`fix`, server liveness, `ignored_disable`, `tools` (listed vs enabled & unmatched), Contract 1 `tool_ledger`, `coordinator_non_ic`, `allow_list`, `reviewer_allow_list`, `seeded_fault_tools`, active jobs, session calls, `seal_feed`, `failures` (each backend's last failed calls with the arguments' shape, kept across a restart; the standing faults the main agent's brief also carries) |
 | `harness_ask` | Natural-language tool router returning up to 3 tools with input schemas, `how` instructions, `harness_call` syntax for unlisted tools, and negative-trigger `do_not_use_for` -> `route_to` redirection |
 | `harness_call` | Active when `listed_tools` is set: invokes any enabled unlisted backend tool (`{tool, arguments}`) with full job watching, seal feeding, usage accounting, and error fidelity |
 | `harness_template` | Renders all 8 Role Kernels (`coordinator`, `scout`, `analyst`, `debugger`, `builder`, `runner`, `critic`, `steward`), `scout_brief`, and legacy cards (`reviewer`, `finisher`, `checker`, `handback`, `review`, `lead`), optionally composed with Relatum `domain_packs` and Chisel Contract 5 `verification_contract` |

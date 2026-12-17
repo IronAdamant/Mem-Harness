@@ -2164,6 +2164,120 @@ fn calls_are_counted_and_saved_at_the_end() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A field report: one backend failed 108 of 175 calls and the harness
+/// kept the count but not the calls. Now each backend's last failed calls
+/// (tool, agent, the arguments' shape without values, the error's first
+/// line, the time) are in harness_status and survive a restart.
+#[test]
+fn failed_calls_are_kept_with_their_shape_and_survive_a_restart() {
+    let dir = scratch("faults");
+    let (a, r, b) = three();
+    let h = start_opts(cfg(), vec![], vec![a, r, b], data_opts(&dir));
+    h.init();
+    h.tool_names(1);
+    call(&h, 2, "alpha_echo", "{}");
+    call(
+        &h,
+        3,
+        "alpha_rpc_fail",
+        r#"{"id":"secret/note","agent":"builder-1"}"#,
+    );
+    call(&h, 4, "alpha_rpc_fail", r#"{"ids":"[\"a\"]"}"#);
+    call(&h, 5, "alpha_rpc_fail", "{}");
+    let st = parse(&text_of(&call(&h, 6, "harness_status", "{}"))).unwrap();
+    let alpha = st
+        .get("failures")
+        .unwrap()
+        .get("by_backend")
+        .unwrap()
+        .get("alpha")
+        .unwrap()
+        .clone();
+    assert_eq!(alpha.get("errors").and_then(Value::as_i64), Some(3));
+    let last = alpha.get("last").and_then(Value::as_array).unwrap().clone();
+    assert_eq!(last.len(), 3);
+    let first = &last[0];
+    assert_eq!(
+        first.get("tool").and_then(Value::as_str),
+        Some("alpha_rpc_fail")
+    );
+    assert_eq!(
+        first.get("agent").and_then(Value::as_str),
+        Some("builder-1")
+    );
+    assert_eq!(
+        first.get("args").and_then(Value::as_str),
+        Some(r#"{"id":string,"agent":string}"#)
+    );
+    assert_eq!(
+        first.get("error").and_then(Value::as_str),
+        Some("bad input")
+    );
+    assert!(!first.to_json().contains("secret"), "{}", first.to_json());
+    assert_eq!(
+        last[1].get("args").and_then(Value::as_str),
+        Some(r#"{"ids":string(json array)}"#)
+    );
+    let standing = st
+        .get("failures")
+        .unwrap()
+        .get("standing")
+        .unwrap()
+        .to_json();
+    assert!(
+        standing.contains("alpha: 3 of 4 calls failed"),
+        "{standing}"
+    );
+    h.finish();
+    // A restarted server reads them back.
+    let (a, r, b) = three();
+    let h = start_opts(cfg(), vec![], vec![a, r, b], data_opts(&dir));
+    h.init();
+    h.tool_names(1);
+    let st = parse(&text_of(&call(&h, 2, "harness_status", "{}"))).unwrap();
+    let alpha = st
+        .get("failures")
+        .unwrap()
+        .get("by_backend")
+        .unwrap()
+        .get("alpha")
+        .unwrap()
+        .clone();
+    assert_eq!(alpha.get("errors").and_then(Value::as_i64), Some(3));
+    h.finish();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A field report: 106 calls sent an array argument as a JSON string
+/// (`{"ids":"[\"a\", \"b\"]"}`) and each failed. Where the tool's schema
+/// wants an array, the proxy passes the array; anything else is untouched.
+#[test]
+fn a_json_array_sent_as_a_string_reaches_the_tool_as_the_array() {
+    let schema = r#"{"type":"object","properties":{"ids":{"type":"array","items":{"type":"string"}},"text":{"type":"string"},"either":{"type":["array","string"]}}}"#;
+    let alpha = Arc::new(Fake::new("alpha", &[]));
+    *alpha.tools.lock().unwrap() = vec![parse(&format!(
+        r#"{{"name":"get","description":"d","inputSchema":{schema}}}"#
+    ))
+    .unwrap()];
+    let h = start(vec![], vec![alpha.clone()]);
+    h.init();
+    h.tool_names(1);
+    call(
+        &h,
+        2,
+        "alpha_get",
+        r#"{"ids":"[\"a\", \"b\"]","text":"[\"x\"]","either":"[1]"}"#,
+    );
+    call(&h, 3, "alpha_get", r#"{"ids":"[not json"}"#);
+    let calls = alpha.calls.lock().unwrap().clone();
+    assert_eq!(
+        calls[0].1.to_json(),
+        r#"{"ids":["a","b"],"text":"[\"x\"]","either":"[1]"}"#
+    );
+    assert_eq!(calls[1].1.to_json(), r#"{"ids":"[not json"}"#);
+    h.finish();
+}
+
 /// 5.1 / C1: harness_status says per backend whether it can answer; a
 /// tool that cannot be asked is unknown, never "ready".
 #[test]

@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+From a field report of 2026-12-17 (a lead's two-day session) and the code review of 2026-12-16.
+
+- **Failed calls are kept, and standing faults are said unasked.** A backend failed six calls in ten in one session and the harness kept the count but not the calls. The MCP server now keeps each backend's last five failed calls (the tool, the agent the arguments name, the arguments' shape without their values, the error's first line, the time) in the harness folder (`_harness/faults.json`), read back by a restarted server for 12 hours; `harness_status` shows them under `failures` (`by_backend`, `standing`). The main agent's brief carries one Setup line per standing fault: the seal feed failing (count and last error), a short-list entry that matches no tool, a backend with at least three errors and one call in four failed (with its last failure). Tests: `failed_calls_are_kept_with_their_shape_and_survive_a_restart`, `standing_faults_are_in_the_main_agents_brief_unasked`, `faults::tests::*`.
+- **A JSON array sent as a string reaches the tool as the array.** In the same session 106 `relatum_get` calls sent `ids` as the text `"[\"a\", \"b\"]"` and each failed. Where a tool's schema wants an array (and not also a string), the proxy now passes the parsed array; anything else is left for the tool to judge. Test: `a_json_array_sent_as_a_string_reaches_the_tool_as_the_array`.
+
 ## 0.13.0 (2026-12-14)
 
 Section 2 evolution: 8 composable Role Kernels (`RoleKernel x DomainPack`), curated 12-tool shortlist cutting `tools/list` ~88%, native Antigravity (AGY) 9-event hook parity and plugin installer, hard enforcement gates (`brief.protected`, `write_set` snapshots, Non-IC coordinator mode, `DISPOSED` subagent tracking, mechanical critic short-circuit), Windows NTFS path normalization, `doctor` shadow-copy ban, Contract 1 5-state `tool_ledger`, negative-trigger routing, 0-token conditional root activation, and Two-Phase Closure.
