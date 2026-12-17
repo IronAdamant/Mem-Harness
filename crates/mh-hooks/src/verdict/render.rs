@@ -168,8 +168,10 @@ pub fn status_value(ctx: &Ctx) -> Value {
 }
 
 /// Lines queued for the lead (a verdict turned red, a person waived a diff).
+/// Stale `Reviewer gate RED` notices whose diff is no longer standing red
+/// (HEAD moved, fixed to green, or waived) are dropped before delivery.
 pub fn take_news(ctx: &Ctx) -> Vec<String> {
-    let mut out = Vec::new();
+    let mut raw = Vec::new();
     for store in ctx.stores() {
         let file = store.join(NEWS);
         if !file.exists() {
@@ -184,14 +186,28 @@ pub fn take_news(ctx: &Ctx) -> Vec<String> {
         }
         let text = std::fs::read_to_string(&taken).unwrap_or_default();
         let _ = std::fs::remove_file(&taken);
-        out.extend(
+        raw.extend(
             text.lines()
                 .map(str::trim)
                 .filter(|l| !l.is_empty())
                 .map(str::to_string),
         );
     }
-    out
+    const RED_PREFIX: &str = "- Reviewer gate RED for ";
+    if !raw.iter().any(|l| l.starts_with(RED_PREFIX)) {
+        return raw;
+    }
+    let live = listing(ctx, false);
+    raw.into_iter()
+        .filter(|line| {
+            if !line.starts_with(RED_PREFIX) {
+                return true;
+            }
+            live.red
+                .iter()
+                .any(|v| line.starts_with(&format!("{RED_PREFIX}{}:", v.diff.label())))
+        })
+        .collect()
 }
 
 /// Queue a line for the lead in the project's own gate folder.
@@ -315,5 +331,79 @@ mod tests {
         let found = paths_in(&text);
         assert_eq!(found, [inner.clone(), dir.clone()], "{text}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uncommitted_suppressions_at_base_eq_head_turn_red_and_stale_news_drops_after_fix() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root =
+            std::env::temp_dir().join(format!("mh-verdict-uncomm-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let main_repo = root.join("repo");
+        let wt_a = root.join("wtA");
+        let harness = root.join("harness");
+        std::fs::create_dir_all(&main_repo).unwrap();
+
+        let git = |cwd: &Path, args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {:?} failed", args);
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&main_repo, &["init"]);
+        git(&main_repo, &["config", "user.email", "t@t"]);
+        git(&main_repo, &["config", "user.name", "t"]);
+        std::fs::write(main_repo.join("lib.rs"), "pub fn f() {}\n").unwrap();
+        git(&main_repo, &["add", "."]);
+        git(&main_repo, &["commit", "-m", "init"]);
+        let base = git(&main_repo, &["rev-parse", "HEAD"]);
+
+        let wt_s = wt_a.to_string_lossy().replace('\\', "/");
+        git(&main_repo, &["worktree", "add", "-b", "lane-a", &wt_s]);
+
+        // Uncommitted suppression while wtA is still at base (base == head).
+        std::fs::write(
+            wt_a.join("lib.rs"),
+            "#[allow(dead_code)]\nfn dead() {}\n#[ignore]\n#[test]\nfn t() {}\n",
+        )
+        .unwrap();
+
+        let ctx = Ctx {
+            project: &main_repo,
+            harness: Some(&harness),
+            run: &crate::run_command,
+            now: 1_700_000_000,
+        };
+        let payload = obj(&format!(
+            r##"{{"checkout":"{wt_s}","base_ref":"{base}","head":"{base}","suppressions":[{{"file":"lib.rs","line":1,"kind":"lint_allow","text":"#[allow(dead_code)]"}},{{"file":"lib.rs","line":3,"kind":"test_skip","text":"#[ignore]"}}]}}"##
+        ));
+        let v = record_answer(&ctx, None, &payload).expect("verdict recorded");
+        assert!(
+            v.red(),
+            "uncommitted suppressions at base==head must be RED: {v:?}"
+        );
+        assert_eq!(v.hits.len(), 2, "{v:?}");
+        assert_eq!(v.not_added, 0, "{v:?}");
+        assert_eq!(listing(&ctx, false).red.len(), 1);
+
+        // Now fix and commit on wtA (moving HEAD) WITHOUT having drained news yet.
+        std::fs::write(wt_a.join("lib.rs"), "pub fn f() -> u32 { 1 }\n").unwrap();
+        git(&wt_a, &["add", "."]);
+        git(&wt_a, &["commit", "-m", "fix"]);
+
+        // Queued stale RED notice must be dropped by take_news because wtA HEAD moved.
+        let news = take_news(&ctx);
+        assert!(
+            news.is_empty(),
+            "stale Reviewer gate RED notice must be dropped after HEAD moves: {news:?}"
+        );
+        assert!(listing(&ctx, false).red.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

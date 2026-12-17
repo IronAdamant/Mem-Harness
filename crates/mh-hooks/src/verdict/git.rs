@@ -134,8 +134,11 @@ pub(crate) fn is_ancestor(run: &Runner, dir: &Path, older: &str, newer: &str) ->
         .is_ok_and(|o| o.code == Some(0))
 }
 
-/// The lines `git diff base head` adds in `files`: per file, the 1-based
-/// line in the new file and its text. `None` when git cannot say.
+/// The lines added since `base` in `files`: per file, the 1-based line in the
+/// new file and its text. When `worktree` is currently at `head`, diffs `base`
+/// against the live working tree (covering both committed changes since `base`
+/// and uncommitted working-tree edits even when `base == head`, plus newly
+/// untracked files); otherwise diffs `base` to `head`. `None` when git fails.
 pub(crate) fn added_lines(
     run: &Runner,
     worktree: &Path,
@@ -144,7 +147,11 @@ pub(crate) fn added_lines(
     files: &[String],
 ) -> Option<BTreeMap<String, BTreeMap<u64, String>>> {
     let mut out: BTreeMap<String, BTreeMap<u64, String>> = BTreeMap::new();
-    if files.is_empty() || base == head {
+    if files.is_empty() {
+        return Some(out);
+    }
+    let at_head = head_of(run, worktree).as_deref() == Some(head);
+    if !at_head && base == head {
         return Some(out);
     }
     let mut args: Vec<&str> = vec![
@@ -158,9 +165,11 @@ pub(crate) fn added_lines(
         "--dst-prefix=b/",
         "-U0",
         base,
-        head,
-        "--",
     ];
+    if !at_head {
+        args.push(head);
+    }
+    args.push("--");
     args.extend(files.iter().take(MAX_FILES).map(String::as_str));
     let text = git(run, worktree, &args)?;
     let mut file: Option<String> = None;
@@ -193,6 +202,33 @@ pub(crate) fn added_lines(
                 line_no += 1;
             } else if line.starts_with(' ') {
                 line_no += 1;
+            }
+        }
+    }
+    if at_head {
+        let mut st_args: Vec<&str> = vec![
+            "-c",
+            "core.quotepath=false",
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--",
+        ];
+        st_args.extend(files.iter().take(MAX_FILES).map(String::as_str));
+        if let Some(status) = git(run, worktree, &st_args) {
+            for line in status.lines() {
+                if let Some(rel) = line.strip_prefix("?? ").map(str::trim) {
+                    let norm = rel.replace('\\', "/");
+                    if out.contains_key(&norm) {
+                        continue;
+                    }
+                    if let Ok(raw) = std::fs::read_to_string(worktree.join(rel)) {
+                        let entry = out.entry(norm).or_default();
+                        for (idx, text) in raw.lines().enumerate() {
+                            entry.insert(idx as u64 + 1, text.to_string());
+                        }
+                    }
+                }
             }
         }
     }

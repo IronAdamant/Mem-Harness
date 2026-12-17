@@ -164,3 +164,37 @@ fn doctor_json_fails_closed_when_shadow_copy_is_planted() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn hook_help_exits_immediately_without_reading_stdin() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mem-harness"))
+        .args(["hook", "--help"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Hold stdin open so a buggy `hook --help` that reads stdin would hang.
+    let _held_stdin = child.stdin.take();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "mem-harness hook --help blocked waiting for stdin"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert!(status.success(), "hook --help exited {status}");
+    let mut out = String::new();
+    use std::io::Read;
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut out)
+        .unwrap();
+    assert!(out.contains("Usage: mem-harness hook"), "{out}");
+}

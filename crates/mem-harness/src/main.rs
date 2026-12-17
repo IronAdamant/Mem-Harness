@@ -319,6 +319,15 @@ fn agy_fallback(event: &str) -> &'static str {
 
 /// A hook never stops the session: errors go to stderr and the exit code is 0.
 fn cmd_hook(rest: &[String]) -> ExitCode {
+    if rest.iter().any(|a| a == "-h" || a == "--help") {
+        println!(
+            "Usage: mem-harness hook [--host auto|claude|agy] <event>\n\n\
+             Events: {} (and pre-invocation for AGY)\n\
+             Reads the host hook JSON payload from stdin and writes hook JSON to stdout.",
+            mh_hooks::hook::EVENTS
+        );
+        return ExitCode::SUCCESS;
+    }
     // Windows: what a hook command leaves running must not hold the host's
     // pipes to us (see mh_hooks::run).
     mh_sys::stop_std_inheritance();
