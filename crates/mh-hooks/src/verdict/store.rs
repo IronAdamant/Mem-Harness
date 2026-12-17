@@ -69,6 +69,24 @@ pub(crate) fn waiver_file(store: &Path, base: &str, head: &str) -> PathBuf {
         .join(format!("{:016x}.json", fnv(&format!("{base}|{head}"))))
 }
 
+pub(crate) fn waiver_file_for_diff(store: &Path, d: &Diff) -> PathBuf {
+    if d.base == d.head {
+        let key = format!("{}|{}|{}", path_key(&d.worktree), d.base, d.head);
+        store.join(WAIVERS).join(format!("{:016x}.json", fnv(&key)))
+    } else {
+        waiver_file(store, &d.base, &d.head)
+    }
+}
+
+/// True when waiver `w` covers diff `d`: committed ranges (`base != head`)
+/// match by commit ids; uncommitted ranges (`base == head`) match only the
+/// same worktree so waiving one lane never waives a sibling worktree.
+pub(crate) fn waiver_matches(w: &Waiver, d: &Diff) -> bool {
+    w.diff.base == d.base
+        && w.diff.head == d.head
+        && (d.base != d.head || same_path(&w.diff.worktree, &d.worktree))
+}
+
 fn rename_retrying(from: &Path, to: &Path) -> std::io::Result<()> {
     let until = std::time::Instant::now() + Duration::from_secs(1);
     let mut wait = Duration::from_millis(5);
@@ -140,6 +158,14 @@ pub fn waiver_for(store: &Path, base: &str, head: &str) -> Option<Waiver> {
     let text = std::fs::read_to_string(waiver_file(store, base, head)).ok()?;
     let w = Waiver::from_value(&mh_json::parse(text.trim()).ok()?)?;
     (w.diff.base == base && w.diff.head == head).then_some(w)
+}
+
+/// The waiver for `diff`, scoping uncommitted (`base == head`) waivers strictly
+/// to the same worktree.
+pub fn waiver_for_diff(store: &Path, diff: &Diff) -> Option<Waiver> {
+    let text = std::fs::read_to_string(waiver_file_for_diff(store, diff)).ok()?;
+    let w = Waiver::from_value(&mh_json::parse(text.trim()).ok()?)?;
+    waiver_matches(&w, diff).then_some(w)
 }
 
 pub(crate) fn save_verdict(store: &Path, v: &Verdict) -> bool {

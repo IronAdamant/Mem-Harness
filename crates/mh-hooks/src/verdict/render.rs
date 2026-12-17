@@ -1,7 +1,10 @@
 //! Display, status, news, waivers, and unit tests for the per-diff reviewer gate.
 
 use super::git::{head_of, resolve, short, show_path, top_of};
-use super::store::{append_line, prune, stands, verdicts, waiver_file, waivers, write_whole, NEWS};
+use super::store::{
+    append_line, prune, stands, verdicts, waiver_file_for_diff, waiver_matches, waivers,
+    write_whole, NEWS,
+};
 use super::{Ctx, Diff, Verdict, Waiver};
 use mh_json::Value;
 use std::collections::BTreeMap;
@@ -62,7 +65,7 @@ pub fn waive(
         by: by.trim().to_string(),
     };
     write_whole(
-        &waiver_file(&store, &w.diff.base, &w.diff.head),
+        &waiver_file_for_diff(&store, &w.diff),
         &(w.to_value().to_json() + "\n"),
     )?;
     append_line(
@@ -74,7 +77,7 @@ pub fn waive(
     );
     let covered = verdicts(&store)
         .into_iter()
-        .find(|v| v.diff.base == w.diff.base && v.diff.head == w.diff.head && v.red());
+        .find(|v| waiver_matches(&w, &v.diff) && v.red());
     Ok((w, covered))
 }
 
@@ -110,9 +113,7 @@ pub fn listing(ctx: &Ctx, tidy: bool) -> Listing {
             if !stands(ctx.run, &v.diff, &mut heads) {
                 continue;
             }
-            let is_waived = waived
-                .iter()
-                .any(|w| w.diff.base == v.diff.base && w.diff.head == v.diff.head);
+            let is_waived = waived.iter().any(|w| waiver_matches(w, &v.diff));
             if v.red() && !is_waived {
                 out.red.push(v);
             } else if !v.red() {
@@ -365,8 +366,12 @@ mod tests {
 
         let wt_s = wt_a.to_string_lossy().replace('\\', "/");
         git(&main_repo, &["worktree", "add", "-b", "lane-a", &wt_s]);
+        let wt_b = root.join("wtB");
+        let wt_b_s = wt_b.to_string_lossy().replace('\\', "/");
+        git(&main_repo, &["worktree", "add", "-b", "lane-b", &wt_b_s]);
 
-        // Uncommitted suppression while wtA is still at base (base == head).
+        // Uncommitted suppression while wtA is still at base (base == head),
+        // while sibling wtB sits at the exact same HEAD cleanly.
         std::fs::write(
             wt_a.join("lib.rs"),
             "#[allow(dead_code)]\nfn dead() {}\n#[ignore]\n#[test]\nfn t() {}\n",
@@ -391,12 +396,57 @@ mod tests {
         assert_eq!(v.not_added, 0, "{v:?}");
         assert_eq!(listing(&ctx, false).red.len(), 1);
 
-        // Now fix and commit on wtA (moving HEAD) WITHOUT having drained news yet.
-        std::fs::write(wt_a.join("lib.rs"), "pub fn f() -> u32 { 1 }\n").unwrap();
-        git(&wt_a, &["add", "."]);
-        git(&wt_a, &["commit", "-m", "fix"]);
+        // Critic on wtA (same base..head) MUST be RED; critic on clean sibling wtB
+        // at the exact same HEAD MUST NOT inherit wtA's RED verdict.
+        let mut cfg = mh_core::Config::builtin();
+        cfg.backends.clear();
+        let prompt_a = format!("Review `{wt_s}` ({base}..{base})");
+        let prompt_b = format!("Review `{wt_b_s}` ({base}..{base})");
+        assert!(
+            matches!(
+                for_reviewer(&ctx, &cfg, &prompt_a, Some(&wt_a)),
+                Outcome::Red(_)
+            ),
+            "wtA reviewer must be stopped by wtA's RED verdict"
+        );
+        assert!(
+            !matches!(
+                for_reviewer(&ctx, &cfg, &prompt_b, Some(&wt_b)),
+                Outcome::Red(_)
+            ),
+            "clean sibling wtB at same HEAD must NOT be stopped by wtA's RED verdict"
+        );
 
-        // Queued stale RED notice must be dropped by take_news because wtA HEAD moved.
+        // Waiving wtA's uncommitted base==head diff must NOT waive wtB at the same HEAD.
+        let _ = waive(&ctx, &wt_a, &base, &base, "ok on wtA", "alice").unwrap();
+        assert!(matches!(
+            for_reviewer(&ctx, &cfg, &prompt_a, Some(&wt_a)),
+            Outcome::Waived(_)
+        ));
+        assert!(!matches!(
+            for_reviewer(&ctx, &cfg, &prompt_b, Some(&wt_b)),
+            Outcome::Waived(_)
+        ));
+        // Draining news after waiver drops the now-waived RED line and keeps the waiver line.
+        let news_after_waive = take_news(&ctx);
+        assert!(
+            !news_after_waive
+                .iter()
+                .any(|l| l.contains("Reviewer gate RED")),
+            "waived RED notice must be dropped: {news_after_waive:?}"
+        );
+
+        // Record uncommitted RED on wtB, then fix & commit on wtB (moving HEAD) without draining news.
+        std::fs::write(wt_b.join("lib.rs"), "#[ignore]\n#[test]\nfn t2() {}\n").unwrap();
+        let payload_b = obj(&format!(
+            r##"{{"checkout":"{wt_b_s}","base_ref":"{base}","head":"{base}","suppressions":[{{"file":"lib.rs","line":1,"kind":"test_skip","text":"#[ignore]"}}]}}"##
+        ));
+        assert!(record_answer(&ctx, None, &payload_b).unwrap().red());
+        std::fs::write(wt_b.join("lib.rs"), "pub fn f() -> u32 { 1 }\n").unwrap();
+        git(&wt_b, &["add", "."]);
+        git(&wt_b, &["commit", "-m", "fix"]);
+
+        // Queued stale RED notice must be dropped by take_news because wtB HEAD moved.
         let news = take_news(&ctx);
         assert!(
             news.is_empty(),

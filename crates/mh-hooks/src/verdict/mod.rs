@@ -16,7 +16,10 @@ pub use git::{head_of, main_root, named_diff, plain_rev, resolve, same_path, sho
 pub use render::{
     brief_lines, listing, red_line, status_value, take_news, tell, waive, waive_command, Listing,
 };
-pub use store::{drop_legacy_gate_file, is_record_path, store_dir, verdicts, waiver_for, waivers};
+pub use store::{
+    drop_legacy_gate_file, is_record_path, store_dir, verdicts, waiver_for, waiver_for_diff,
+    waivers,
+};
 
 use crate::brief::Runner;
 use chisel::{confirm, field, files_of};
@@ -329,7 +332,7 @@ fn record_for(ctx: &Ctx, diff: &Diff, rep: &Reported) -> Option<Verdict> {
     }
     ctx.note_repo(&main_root(&diff.worktree));
     let was_same = before.is_some_and(|b| b.hits == v.hits);
-    if v.red() && !was_same && waiver_for(&store, &diff.base, &diff.head).is_none() {
+    if v.red() && !was_same && waiver_for_diff(&store, diff).is_none() {
         append_line(&store.join(store::NEWS), &red_line(&v));
     }
     Some(v)
@@ -464,13 +467,17 @@ pub fn for_reviewer(ctx: &Ctx, cfg: &Config, text: &str, cwd: Option<&Path>) -> 
         return Outcome::NoVerdict(diff);
     };
     ctx.note_repo(&main_root(&diff.worktree));
-    if let Some(w) = waiver_for(&store, &diff.base, &diff.head) {
+    if let Some(w) = waiver_for_diff(&store, &diff) {
         return Outcome::Waived(w);
     }
     let mut heads = BTreeMap::new();
     let kept: Vec<Verdict> = verdicts(&store)
         .into_iter()
-        .filter(|v| v.diff.head == diff.head && stands(ctx.run, &v.diff, &mut heads))
+        .filter(|v| {
+            same_path(&v.diff.worktree, &diff.worktree)
+                && v.diff.head == diff.head
+                && stands(ctx.run, &v.diff, &mut heads)
+        })
         .collect();
     let verdict = kept
         .iter()
