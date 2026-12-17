@@ -567,10 +567,18 @@ fn wants_string(schema: &Value) -> bool {
 
 fn type_has(schema: &Value, want: &str) -> bool {
     match schema.get("type") {
-        Some(Value::Str(t)) => t == want,
-        Some(Value::Array(ts)) => ts.iter().any(|t| t.as_str() == Some(want)),
-        _ => false,
+        Some(Value::Str(t)) if t == want => return true,
+        Some(Value::Array(ts)) if ts.iter().any(|t| t.as_str() == Some(want)) => return true,
+        _ => {}
     }
+    for key in ["anyOf", "oneOf"] {
+        if let Some(Value::Array(items)) = schema.get(key) {
+            if items.iter().any(|sub| type_has(sub, want)) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn result_failed(v: &Value) -> bool {
@@ -1255,7 +1263,11 @@ impl Shared {
                     arguments = args;
                     target = lock(&self.state).catalog.targets.get(&name).cloned();
                 }
-                Err(why) => {
+                Err(BadCall::InvalidParams(why)) => {
+                    self.count("harness", text::CALL_TOOL, true);
+                    return self.send_error(id, INVALID_PARAMS, why, None);
+                }
+                Err(BadCall::BadTool(why)) => {
                     self.count("harness", text::CALL_TOOL, true);
                     let r = text::text_result(text::bad_call(&why), true);
                     return self.send_result(id, r);
@@ -1408,9 +1420,10 @@ impl Shared {
         // For the standing faults: who the arguments name and their shape.
         let fault_agent = seals::agent_of(&arguments, "");
         let fault_shape = faults::shape(&arguments);
-        // Job calls name their job in the arguments; keep them to read it.
+        // Job calls and chisel diff_impact need their arguments after the reply.
         let bare = self.bare_name(b.name(), tool);
-        let job_args = matches!(bare, "job_status" | "cancel_job").then(|| arguments.clone());
+        let job_args =
+            matches!(bare, "job_status" | "cancel_job" | "diff_impact").then(|| arguments.clone());
         // A Libellus or Relatum write: its seals go to the hub afterwards.
         let feed_for = (seals::fed(b.name(), bare) && self.feed_on())
             .then(|| seals::agent_of(&arguments, &self.cfg.main_agent));
@@ -2499,19 +2512,34 @@ impl Shared {
     }
 }
 
+enum BadCall {
+    BadTool(String),
+    InvalidParams(String),
+}
+
 /// A `harness_call`'s own arguments: the tool to run and its arguments
-/// (absent or null is `{}`, as for a direct call).
-fn unwrap_call(args: &Value) -> Result<(String, Value), String> {
+/// (absent or null is `{}`, as for a direct call; non-object `arguments` is
+/// rejected with `-32602` invalid params).
+fn unwrap_call(args: &Value) -> Result<(String, Value), BadCall> {
     let tool = match args.get("tool") {
         Some(Value::Str(t)) if !t.trim().is_empty() => t.clone(),
-        _ => return Err("give tool as the name of the tool to run".into()),
+        _ => {
+            return Err(BadCall::BadTool(
+                "give tool as the name of the tool to run".into(),
+            ))
+        }
     };
     if tool == text::CALL_TOOL {
-        return Err("it cannot call itself".into());
+        return Err(BadCall::BadTool("it cannot call itself".into()));
     }
     let arguments = match args.get("arguments") {
         None | Some(Value::Null) => Value::obj(vec![]),
-        Some(a) => a.clone(),
+        Some(a) if a.as_object().is_some() => a.clone(),
+        Some(_) => {
+            return Err(BadCall::InvalidParams(
+                "invalid params: harness_call `arguments` must be a JSON object".into(),
+            ))
+        }
     };
     Ok((tool, arguments))
 }

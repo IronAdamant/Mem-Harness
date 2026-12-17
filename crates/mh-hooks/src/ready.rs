@@ -99,8 +99,10 @@ impl Readiness {
         if self.state == "stale" {
             return true;
         }
-        self.behind_commits.is_some_and(|n| n > 0)
-            && (self.fix.is_some() || !crate::start::self_refreshes(&self.summary))
+        let low = self.summary.to_ascii_lowercase();
+        let behind = self.behind_commits.is_some_and(|n| n > 0)
+            || (self.fix.is_some() && (low.contains("behind") || low.contains("stale")));
+        behind && (self.fix.is_some() || !crate::start::self_refreshes(&self.summary))
     }
 
     /// One line: `stele: not ready (empty): 0 documents indexed; fix: stele_index ...`.

@@ -1,50 +1,89 @@
-//! Shell command guards (`gate waive`, sub-agent `measure`, `~/.config/sigillum/`,
-//! `_harness/gate/`, and `brief.protected`).
+//! Quote-aware shell command guards (`gate waive`, sub-agent `measure`,
+//! `~/.config/sigillum/`, `_harness/gate/`, and `brief.protected`).
+
+#[path = "shell_lex.rs"]
+mod lex;
+#[cfg(test)]
+#[path = "shell_tests.rs"]
+mod tests;
+
+pub use lex::strip_shell_escapes;
 
 use super::{is_sigillum_config_path, matched_pattern, norm_abs};
+use lex::{cmd_stem, command_index, expand_segments, Segment, Tok};
 use mh_core::Config;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-/// Strip PowerShell interior backtick escapes (``ga`te``) and cmd `^` escapes
-/// (`ga^te`) so obfuscated commands cannot bypass shell guard token checks.
-pub fn strip_shell_escapes(cmd: &str) -> String {
-    cmd.chars().filter(|&c| c != '`' && c != '^').collect()
-}
-
-/// Detect a shell command attempting to invoke `mem-harness gate waive` (or
-/// `gate waive`), which only a person in a terminal may run.
+/// Detect a shell command invoking `mem-harness gate waive` (person-only in a
+/// terminal), without false-positiving on search/commit arguments like
+/// `rg "gate waive"` or `git commit -m "harden gate waive guard"`.
 pub fn is_shell_gate_waive(cmd: &str) -> bool {
-    let norm = strip_shell_escapes(cmd);
-    let tokens: Vec<String> = norm
-        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')'))
-        .map(|t| t.trim_matches(|c: char| matches!(c, '"' | '\'')))
-        .filter(|t| !t.is_empty())
-        .map(|t| t.to_ascii_lowercase())
-        .collect();
-    tokens.windows(2).any(|w| w[0] == "gate" && w[1] == "waive")
+    for seg in expand_segments(cmd, 0) {
+        let Some(ci) = command_index(&seg) else {
+            continue;
+        };
+        let stem = cmd_stem(&seg.tokens[ci].text);
+        let rest: Vec<String> = seg.tokens[ci + 1..]
+            .iter()
+            .map(|t| t.text.to_ascii_lowercase())
+            .collect();
+        if stem == "mem-harness"
+            && rest.first().map(String::as_str) == Some("gate")
+            && rest.get(1).map(String::as_str) == Some("waive")
+        {
+            return true;
+        }
+        if stem == "cargo" {
+            if let Some(dd) = rest.iter().position(|t| t == "--") {
+                if rest.get(dd + 1).map(String::as_str) == Some("gate")
+                    && rest.get(dd + 2).map(String::as_str) == Some("waive")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
-fn is_shell_measure(norm: &str) -> bool {
-    let tokens: Vec<String> = norm
-        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')'))
-        .map(|t| t.trim_matches(|c: char| matches!(c, '"' | '\'')))
-        .filter(|t| !t.is_empty())
-        .map(|t| t.to_ascii_lowercase())
-        .collect();
-    tokens.windows(2).any(|w| {
-        let bin = w[0].rsplit(['/', '\\']).next().unwrap_or(&w[0]);
-        matches!(bin, "mem-harness" | "mem-harness.exe") && w[1] == "measure"
-    })
+fn segment_is_measure(seg: &Segment) -> bool {
+    let Some(ci) = command_index(seg) else {
+        return false;
+    };
+    let stem = cmd_stem(&seg.tokens[ci].text);
+    stem == "mem-harness"
+        && seg
+            .tokens
+            .get(ci + 1)
+            .is_some_and(|t| t.text.eq_ignore_ascii_case("measure"))
 }
 
-fn shell_looks_like_write(low: &str) -> bool {
-    if low.contains('>')
-        || low.contains("sed -i")
-        || low.contains("writealltext")
-        || low.contains("writeallbytes")
+fn segment_is_write(seg: &Segment) -> bool {
+    if seg.has_file_redir {
+        return true;
+    }
+    let Some(ci) = command_index(seg) else {
+        return false;
+    };
+    let raw_low = seg.tokens[ci].text.to_ascii_lowercase();
+    if [
+        "::writealltext",
+        "::writeallbytes",
+        "::writealllines",
+        "::appendalltext",
+        "::appendalllines",
+        "::delete",
+        "::replace",
+        "::move",
+        "::copy",
+        "::create",
+    ]
+    .iter()
+    .any(|m| raw_low.contains(m))
     {
         return true;
     }
+    let stem = cmd_stem(&seg.tokens[ci].text);
     const WRITE_CMDS: &[&str] = &[
         "tee",
         "cp",
@@ -73,49 +112,127 @@ fn shell_looks_like_write(low: &str) -> bool {
         "out-file",
         "ni",
         "new-item",
+        "si",
+        "set-item",
         "chmod",
+        "chown",
+        "icacls",
+        "takeown",
+        "attrib",
+        "robocopy",
+        "xcopy",
         "ln",
         "mklink",
         "fsutil",
         "truncate",
+        "dd",
+        "install",
+        "touch",
     ];
-    low.split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '"' | '\''))
-        .filter(|t| !t.is_empty())
-        .any(|tok| {
-            let base = tok.rsplit('/').next().unwrap_or(tok);
-            let stem = base
-                .strip_suffix(".exe")
-                .or_else(|| base.strip_suffix(".cmd"))
-                .or_else(|| base.strip_suffix(".bat"))
-                .unwrap_or(base);
-            WRITE_CMDS.contains(&stem)
-        })
+    if WRITE_CMDS.contains(&stem.as_str()) {
+        return true;
+    }
+    if matches!(stem.as_str(), "sed" | "perl") {
+        return seg.tokens[ci + 1..]
+            .iter()
+            .any(|t| t.text == "-i" || t.text.starts_with("-i"));
+    }
+    if stem == "git" {
+        return git_subcommand(&seg.tokens[ci + 1..]).is_some_and(|sub| {
+            matches!(
+                sub.as_str(),
+                "checkout" | "restore" | "mv" | "rm" | "apply" | "reset" | "clean" | "stash"
+            )
+        });
+    }
+    false
 }
 
-fn shell_path_candidates(norm: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for raw in norm.split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')')) {
-        let trimmed = raw
-            .trim_start_matches(|c: char| matches!(c, '>' | '0'..='9' | '*'))
-            .trim_matches(|c: char| matches!(c, '"' | '\'' | ','));
-        let val = if let Some((_, rhs)) = trimmed.split_once('=') {
-            rhs.trim_matches(|c: char| matches!(c, '"' | '\''))
-        } else if trimmed.starts_with('-') && trimmed.contains(':') {
-            trimmed
-                .split_once(':')
-                .map(|(_, rhs)| rhs.trim_matches(|c: char| matches!(c, '"' | '\'')))
-                .unwrap_or("")
-        } else {
-            trimmed
-        };
-        if val.is_empty() || val.starts_with('-') {
+fn git_subcommand(args: &[Tok]) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        let t = args[i].text.as_str();
+        if matches!(t, "-C" | "-c" | "--git-dir" | "--work-tree") {
+            i += 2;
             continue;
         }
-        if val.contains('/') || val.contains('\\') || val.contains('.') {
-            out.push(val.to_string());
+        if t.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return Some(t.to_ascii_lowercase());
+    }
+    None
+}
+
+fn cd_target(seg: &Segment) -> Option<String> {
+    let ci = command_index(seg)?;
+    let stem = cmd_stem(&seg.tokens[ci].text);
+    if !matches!(
+        stem.as_str(),
+        "cd" | "chdir" | "set-location" | "sl" | "push-location" | "pushd"
+    ) {
+        return None;
+    }
+    for tok in &seg.tokens[ci + 1..] {
+        let t = tok.text.trim();
+        if t.is_empty()
+            || t.eq_ignore_ascii_case("/d")
+            || t.eq_ignore_ascii_case("-path")
+            || t.eq_ignore_ascii_case("-literalpath")
+            || t.starts_with('-')
+        {
+            continue;
+        }
+        return Some(t.to_string());
+    }
+    None
+}
+
+fn expand_home_prefix(raw: &str) -> String {
+    let home = mh_sys::os_home_dir().or_else(mh_core::project::home);
+    let Some(h) = home else {
+        return raw.to_string();
+    };
+    let h_str = h.to_string_lossy();
+    let low = raw.to_ascii_lowercase();
+    for prefix in [
+        "~/",
+        "~\\",
+        "$home/",
+        "$home\\",
+        "$env:userprofile/",
+        "$env:userprofile\\",
+        "%userprofile%\\",
+        "%userprofile%/",
+    ] {
+        if low.starts_with(prefix) {
+            return format!("{h_str}/{}", &raw[prefix.len()..]);
         }
     }
-    out
+    raw.to_string()
+}
+
+fn token_path_value(tok: &Tok) -> Option<String> {
+    let raw = tok.text.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if tok.after_redir {
+        return Some(expand_home_prefix(raw));
+    }
+    if let Some((_, rhs)) = raw.split_once('=') {
+        let v = rhs.trim();
+        return (!v.is_empty()).then(|| expand_home_prefix(v));
+    }
+    if raw.starts_with('-') {
+        if let Some((_, rhs)) = raw.split_once(':') {
+            let v = rhs.trim();
+            return (!v.is_empty()).then(|| expand_home_prefix(v));
+        }
+        return None;
+    }
+    Some(expand_home_prefix(raw))
 }
 
 /// Check a shell command for prohibited operations:
@@ -137,61 +254,89 @@ pub fn shell_command_denial_for(
             "mem-harness gate waive is person-only and cannot be run by an agent; ask the user to run it in a terminal.".into(),
         );
     }
-    let norm = strip_shell_escapes(cmd);
-    if is_subagent && is_shell_measure(&norm) {
+    let segs = expand_segments(cmd, 0);
+    if is_subagent && segs.iter().any(segment_is_measure) {
         return Some(
             "mem-harness measure is for the lead only and does not show a sub-agent figures about itself.".into(),
         );
     }
-    let low = norm.to_ascii_lowercase().replace('\\', "/");
-    if !shell_looks_like_write(&low) {
-        return None;
-    }
-    if low.contains(".config/sigillum") || low.contains("allowed_signers") {
-        return Some(
-            "writes under ~/.config/sigillum/ (the user's signers file) are blocked by built-in protection; only the user may edit allowed_signers.".into(),
-        );
-    }
-    if low.contains("_harness/gate/")
-        || low.ends_with("_harness/gate")
-        || low.contains("gate/waivers")
-        || low.contains("gate/verdicts")
-    {
-        return Some(
-            "writes to mem-harness gate records/waivers are blocked; waivers may only be created by a person running `mem-harness gate waive` in a terminal.".into(),
-        );
-    }
-    if let Some(h) = harness {
-        let gate_dir = norm_abs(&h.join(crate::verdict::DIR));
-        if !gate_dir.is_empty() && low.contains(&gate_dir) {
-            return Some(
-                "writes to mem-harness gate records/waivers are blocked; waivers may only be created by a person running `mem-harness gate waive` in a terminal.".into(),
-            );
+    let mut effective_cwd: PathBuf = if cwd.as_os_str().is_empty() {
+        project.to_path_buf()
+    } else {
+        cwd.to_path_buf()
+    };
+    let gate_dir = harness.map(|h| norm_abs(&h.join(crate::verdict::DIR)));
+
+    for seg in &segs {
+        if let Some(dir) = cd_target(seg) {
+            let p = PathBuf::from(expand_home_prefix(&dir));
+            effective_cwd = if p.is_absolute() {
+                p
+            } else {
+                effective_cwd.join(p)
+            };
+            continue;
         }
-    }
-    for cand in shell_path_candidates(&norm) {
-        let (root, file) = mh_core::project::file_root(Path::new(&cand), cwd, project);
-        if is_sigillum_config_path(&file) {
+        if !segment_is_write(seg) {
+            continue;
+        }
+        let seg_low = seg
+            .tokens
+            .iter()
+            .map(|t| t.text.to_ascii_lowercase().replace('\\', "/"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if seg_low.contains(".config/sigillum") || seg_low.contains("allowed_signers") {
             return Some(
                 "writes under ~/.config/sigillum/ (the user's signers file) are blocked by built-in protection; only the user may edit allowed_signers.".into(),
             );
         }
-        if crate::verdict::is_record_path(&file, harness) {
+        if seg_low.contains("_harness/gate/")
+            || seg_low.ends_with("_harness/gate")
+            || seg_low.contains("gate/waivers")
+            || seg_low.contains("gate/verdicts")
+            || gate_dir
+                .as_deref()
+                .is_some_and(|g| !g.is_empty() && seg_low.contains(g))
+        {
             return Some(
                 "writes to mem-harness gate records/waivers are blocked; waivers may only be created by a person running `mem-harness gate waive` in a terminal.".into(),
             );
         }
-        if let Some((pat, rel)) = matched_pattern(cfg, &root, &file) {
-            return Some(format!(
-                "shell write to `{rel}` is blocked by brief.protected (`{pat}`); take changes to protected files to the owner."
-            ));
-        }
-        if root != project {
-            if let Ok(repo_cfg) = Config::load(&root) {
-                if let Some((pat, rel)) = matched_pattern(&repo_cfg, &root, &file) {
-                    return Some(format!(
-                        "shell write to `{rel}` is blocked by brief.protected (`{pat}`); take changes to protected files to the owner."
-                    ));
+        let ci = command_index(seg).unwrap_or(0);
+        for (idx, tok) in seg.tokens.iter().enumerate() {
+            if idx <= ci && !tok.after_redir {
+                continue;
+            }
+            let Some(cand) = token_path_value(tok) else {
+                continue;
+            };
+            let (root, file) =
+                mh_core::project::file_root(Path::new(&cand), &effective_cwd, project);
+            if is_sigillum_config_path(&file) {
+                return Some(
+                    "writes under ~/.config/sigillum/ (the user's signers file) are blocked by built-in protection; only the user may edit allowed_signers.".into(),
+                );
+            }
+            if crate::verdict::is_record_path(&file, harness) {
+                return Some(
+                    "writes to mem-harness gate records/waivers are blocked; waivers may only be created by a person running `mem-harness gate waive` in a terminal.".into(),
+                );
+            }
+            if let Some((pat, rel)) =
+                matched_pattern(cfg, &root, &file).or_else(|| matched_pattern(cfg, project, &file))
+            {
+                return Some(format!(
+                    "shell write to `{rel}` is blocked by brief.protected (`{pat}`); take changes to protected files to the owner."
+                ));
+            }
+            if root != project {
+                if let Ok(repo_cfg) = Config::load(&root) {
+                    if let Some((pat, rel)) = matched_pattern(&repo_cfg, &root, &file) {
+                        return Some(format!(
+                            "shell write to `{rel}` is blocked by brief.protected (`{pat}`); take changes to protected files to the owner."
+                        ));
+                    }
                 }
             }
         }
@@ -209,82 +354,4 @@ pub fn shell_command_denial(cmd: &str, harness: Option<&Path>) -> Option<String>
         harness,
         false,
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sigillum_config_and_shell_writes_are_denied() {
-        if let Some(home) = mh_sys::os_home_dir().or_else(mh_core::project::home) {
-            let signers = home
-                .join(".config")
-                .join("sigillum")
-                .join("allowed_signers");
-            assert!(is_sigillum_config_path(&signers));
-            let other = home.join(".config").join("other").join("file.txt");
-            assert!(!is_sigillum_config_path(&other));
-        }
-        for cmd in [
-            "echo key >> ~/.config/sigillum/allowed_signers",
-            "Copy-Item foo ~/.config/sigillum/allowed_signers",
-            "Move-Item foo ~/.config/sigillum/allowed_signers",
-            "Rename-Item ~/.config/sigillum/allowed_signers old",
-            "Clear-Content ~/.config/sigillum/allowed_signers",
-            "sc ~/.config/sigillum/allowed_signers key",
-            "ac ~/.config/sigillum/allowed_signers key",
-            "fsutil hardlink create link.txt ~/.config/sigillum/allowed_signers",
-            r"echo {} > _harness\gate\verdicts\abc.json",
-            "Copy-Item foo.json _harness/gate/waivers/abc.json",
-            "mem-harness ga`te wa`ive --reason x",
-            "mem-harness ga^te waive --reason x",
-        ] {
-            assert!(
-                shell_command_denial(cmd, None).is_some(),
-                "expected shell deny for: {cmd}"
-            );
-        }
-        let mut cfg = Config::builtin();
-        cfg.brief.protected = vec!["ci/gate/*.toml".into()];
-        let proj = Path::new(".");
-        assert!(shell_command_denial_for(
-            &cfg,
-            proj,
-            proj,
-            "echo hack > ci/gate/policy.toml",
-            None,
-            false
-        )
-        .is_some());
-        assert!(shell_command_denial_for(
-            &cfg,
-            proj,
-            proj,
-            "Set-Content ci/gate/policy.toml 'strict = false'",
-            None,
-            false
-        )
-        .is_some());
-        assert!(shell_command_denial_for(
-            &cfg,
-            proj,
-            proj,
-            "mem-harness measure --json",
-            None,
-            true
-        )
-        .is_some());
-        assert!(shell_command_denial_for(
-            &cfg,
-            proj,
-            proj,
-            "mem-harness measure --json",
-            None,
-            false
-        )
-        .is_none());
-        assert!(shell_command_denial("cat ~/.config/sigillum/allowed_signers", None).is_none());
-        assert!(shell_command_denial("cargo test", None).is_none());
-    }
 }

@@ -1110,7 +1110,29 @@ impl Config {
         env: &[(String, String)],
         root: &Path,
     ) -> Option<(String, String)> {
-        if backend != SEAL_HUB || env.iter().any(|(k, _)| k == SEAL_HUB_TOOLS_ENV) {
+        self.seal_put_env_with_proc(
+            backend,
+            env,
+            root,
+            std::env::var(SEAL_HUB_TOOLS_ENV).ok().as_deref(),
+        )
+    }
+
+    /// [`seal_put_env`] taking an explicit process-env `COORDINATIONHUB_TOOLS`
+    /// value so user-set groups are preserved (with `seal_put` appended if
+    /// missing) instead of clobbered by `AGENTS.md`.
+    pub fn seal_put_env_with_proc(
+        &self,
+        backend: &str,
+        env: &[(String, String)],
+        root: &Path,
+        proc_val: Option<&str>,
+    ) -> Option<(String, String)> {
+        if backend != SEAL_HUB
+            || env
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case(SEAL_HUB_TOOLS_ENV))
+        {
             return None;
         }
         let off = self.disabled_in(backend);
@@ -1119,6 +1141,23 @@ impl Config {
             .any(|d| d.eq_ignore_ascii_case("seals") || d.eq_ignore_ascii_case(SEAL_PUT))
         {
             return None;
+        }
+        if let Some(raw) = proc_val.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut words: Vec<String> = raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            if words.iter().any(|n| {
+                n.eq_ignore_ascii_case("all")
+                    || n.eq_ignore_ascii_case("seals")
+                    || n.eq_ignore_ascii_case(SEAL_PUT)
+            }) {
+                return None;
+            }
+            words.push(SEAL_PUT.to_string());
+            return Some((SEAL_HUB_TOOLS_ENV.to_string(), words.join(",")));
         }
         let md = crate::agents_md::read(root)?;
         let list = crate::agents_md::allow_list(&md, SEAL_HUB_AGENTS_NAME)?;
@@ -3126,6 +3165,38 @@ mod review_tests {
             Some(s) => std::env::set_var("MEM_HARNESS_SHORTLIST", s),
             None => std::env::remove_var("MEM_HARNESS_SHORTLIST"),
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seal_put_env_preserves_process_coordinationhub_tools() {
+        let dir = std::env::temp_dir().join(format!("mh-seal-proc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("AGENTS.md"),
+            "```agent-tools\ncoordinationhub: tools core, locks\n```\n",
+        )
+        .unwrap();
+        let cfg = Config::builtin();
+        // Process env sets core,messages -> must preserve messages and append seal_put (never clobber with AGENTS.md).
+        let got = cfg.seal_put_env_with_proc("hub", &[], &dir, Some("core,messages"));
+        assert_eq!(
+            got,
+            Some((
+                "COORDINATIONHUB_TOOLS".to_string(),
+                "core,messages,seal_put".to_string()
+            ))
+        );
+        // When process env already enables seals or seal_put, return None (keep as-is).
+        assert_eq!(
+            cfg.seal_put_env_with_proc("hub", &[], &dir, Some("core,seals")),
+            None
+        );
+        assert_eq!(
+            cfg.seal_put_env_with_proc("hub", &[], &dir, Some("core,seal_put")),
+            None
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

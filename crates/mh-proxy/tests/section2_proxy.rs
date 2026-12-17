@@ -483,3 +483,158 @@ fn proxy_records_per_diff_verdict_for_chisel_diff_impact_and_exposes_gate_in_sta
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn proxy_preserves_chisel_diff_impact_args_validates_harness_call_and_coerces_anyof_arrays() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let root = std::env::temp_dir().join(format!("mh-p2-proxy-{}-{nanos}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let main_repo = root.join("main-repo");
+    let wt_a = root.join("wt-a");
+    let data_dir = root.join("data");
+    std::fs::create_dir_all(&main_repo).unwrap();
+
+    let git = |cwd: &std::path::Path, args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    git(&main_repo, &["init"]);
+    git(&main_repo, &["config", "user.email", "t@t"]);
+    git(&main_repo, &["config", "user.name", "t"]);
+    std::fs::write(main_repo.join("a.rs"), "fn a() {}\n").unwrap();
+    git(&main_repo, &["add", "."]);
+    git(&main_repo, &["commit", "-m", "base"]);
+    let base = git(&main_repo, &["rev-parse", "HEAD"]);
+
+    let wt_s = wt_a.to_string_lossy().replace('\\', "/");
+    git(&main_repo, &["worktree", "add", "-b", "lane-a", &wt_s]);
+    std::fs::write(wt_a.join("a.rs"), "#[ignore]\n#[test]\nfn a() {}\n").unwrap();
+    git(&wt_a, &["add", "."]);
+    git(&wt_a, &["commit", "-m", "add ignore"]);
+
+    let mut cfg = Config::builtin();
+    cfg.listed_tools = Some(vec!["chisel_diff_impact".into()]);
+    cfg.backends
+        .retain(|b| b.name == "chisel" || b.name == "relatum");
+    for b in &mut cfg.backends {
+        b.ready = None;
+    }
+
+    // Chisel 0.28-style reply that omits `checkout` and `base_ref` and relies on `arguments`.
+    let chisel_reply: ReplyFn = Arc::new(|_, _| {
+        let body = r##"{"suppressions":[{"file":"a.rs","line":1,"kind":"test_skip","text":"#[ignore]"}]}"##;
+        Value::obj(vec![(
+            "content",
+            Value::Array(vec![Value::obj(vec![
+                ("type", Value::str("text")),
+                ("text", Value::str(body)),
+            ])]),
+        )])
+    });
+    let relatum_seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let seen_c = relatum_seen.clone();
+    let relatum_reply: ReplyFn = Arc::new(move |_, args| {
+        seen_c.lock().unwrap().push(args.clone());
+        Value::obj(vec![(
+            "content",
+            Value::Array(vec![Value::obj(vec![
+                ("type", Value::str("text")),
+                ("text", Value::str("{}")),
+            ])]),
+        )])
+    });
+    let anyof_tool = mh_json::parse(
+        r#"{"name":"get","description":"get","inputSchema":{"type":"object","properties":{"ids":{"anyOf":[{"type":"array","items":{"type":"string"}},{"type":"null"}]}}}}"#,
+    )
+    .unwrap();
+
+    let backends: Vec<Arc<dyn Backend>> = vec![
+        Arc::new(StubBackend {
+            name: "chisel".into(),
+            version: "0.28.0".into(),
+            tools: vec![tool_def("diff_impact", true)],
+            fail_start: None,
+            reply_fn: Some(chisel_reply),
+        }),
+        Arc::new(StubBackend {
+            name: "relatum".into(),
+            version: "1.8.0".into(),
+            tools: vec![anyof_tool],
+            fail_start: None,
+            reply_fn: Some(relatum_reply),
+        }),
+    ];
+
+    let call_diff = format!(
+        r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"chisel_diff_impact","arguments":{{"worktree_root":"{wt_s}","ref":"{base}"}}}}}}"#
+    );
+    let reqs = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+        call_diff.as_str(),
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"harness_status","arguments":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"harness_call","arguments":{"tool":"relatum_get","arguments":[1,2,3]}}}"#,
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"harness_call","arguments":{"tool":"relatum_get","arguments":"{\"ids\":[\"x\"]}"}}}"#,
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"harness_call","arguments":{"tool":"relatum_get","arguments":{"ids":"[\"a\",\"b\"]"}}}}"#,
+    ];
+    let mut opts = Options::default();
+    opts.retry_timer = false;
+    opts.project = Some(main_repo.clone());
+    opts.data_dir = Some(data_dir.clone());
+    let replies = run_session(cfg, backends, &reqs, opts);
+
+    // 1. Worktree verdict recorded RED using `arguments.worktree_root` + `arguments.ref`.
+    let status_r = replies
+        .iter()
+        .find(|r| r.get("id").and_then(Value::as_i64) == Some(4))
+        .unwrap();
+    let status = mh_json::parse(&call_text(status_r)).unwrap();
+    let red = status
+        .get("gate")
+        .and_then(|g| g.get("red"))
+        .and_then(Value::as_array)
+        .expect("gate.red");
+    assert_eq!(red.len(), 1, "{status:?}");
+    assert!(
+        red[0].as_str().unwrap().contains("a.rs:1"),
+        "expected wt-a red verdict: {red:?}"
+    );
+
+    // 2. Non-object `arguments` in harness_call rejected with JSON-RPC -32602.
+    for id in [5, 6] {
+        let r = replies
+            .iter()
+            .find(|r| r.get("id").and_then(Value::as_i64) == Some(id))
+            .unwrap();
+        assert_eq!(
+            r.get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(Value::as_i64),
+            Some(-32602),
+            "expected -32602 for id {id}: {r:?}"
+        );
+    }
+
+    // 3. `anyOf: [array, null]` coerced JSON-array string to a real array (and bad calls never reached backend).
+    let seen = relatum_seen.lock().unwrap();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    let ids = seen[0]
+        .get("ids")
+        .and_then(Value::as_array)
+        .expect("coerced array");
+    assert_eq!(ids.len(), 2, "{seen:?}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

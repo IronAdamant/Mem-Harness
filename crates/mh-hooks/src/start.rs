@@ -877,6 +877,28 @@ mod tests {
             "{cached}"
         );
         assert!(!cached.contains("- ready: atlas"), "{cached}");
+
+        // Even when behind_commits is None, a behind summary with a fix must not fall through to plain ready:.
+        let behind_no_count = Readiness {
+            backend: "atlas".into(),
+            cli: "atlas".into(),
+            ready: Some(true),
+            state: "ready".into(),
+            summary: "5 commits behind HEAD".into(),
+            fix: Some("atlas_build".into()),
+            version: None,
+            behind_commits: None,
+            analysed_at: None,
+            reviewer_tools: Vec::new(),
+            groups_off: Vec::new(),
+        };
+        assert!(behind_no_count.behind_without_refresh());
+        let live2 = ready_lines(&cfg, &[behind_no_count]).join("\n");
+        assert!(
+            live2.contains("- atlas: behind") && live2.contains("fix: atlas_build"),
+            "{live2}"
+        );
+        assert!(!live2.contains("- ready: atlas"), "{live2}");
     }
 
     #[test]

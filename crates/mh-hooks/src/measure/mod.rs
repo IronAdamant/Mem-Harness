@@ -140,15 +140,15 @@ pub fn extract_transcript_metrics(raw: &str, backends: &[&str]) -> TranscriptMet
         .sum();
     let mut backend_calls: BTreeMap<String, u64> = BTreeMap::new();
     let mut count_call = |raw_name: &str, args: Option<&Value>| {
-        let effective = if raw_name.ends_with("harness_call") || raw_name == "call_mcp_tool" {
-            args.and_then(|i| i.get("tool").or_else(|| i.get("ToolName")))
-                .and_then(Value::as_str)
-                .map(|s| s.trim().trim_matches('"'))
-                .unwrap_or(raw_name)
-        } else {
-            raw_name
-        };
-        if let Some(b) = backend_of_tool(effective, backends) {
+        let synthetic = Value::obj(vec![
+            ("tool_name", Value::str(raw_name)),
+            (
+                "tool_input",
+                args.cloned().unwrap_or_else(|| Value::obj(vec![])),
+            ),
+        ]);
+        let (bare, _) = crate::gates::unwrap_tool_call(&synthetic);
+        if let Some(b) = backend_of_tool(&bare, backends) {
             *backend_calls.entry(b.to_string()).or_insert(0) += 1;
         }
     };

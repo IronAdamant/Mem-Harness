@@ -26,7 +26,7 @@ Usage:
   mem-harness init                      create the Relatum, Libellus and Adsertio stores here if missing
   mem-harness ownership                 print who owns each feature and what is hidden where
   mem-harness doctor [--json]           check config, project, every backend's binary, readiness, annotations,
-                                        shadow copies and Contract 1 5-state tool_ledger
+                                        shadow copies, PreToolUse matcher, and 5-state tool_ledger
   mem-harness read-only-tools [--json]  print the allow-list line of read-only tools for an agent definition
   mem-harness used-tools [--sessions N] [--top N] [--curated] [--json]
                                         this project's tools by calls in its newest N saved sessions (default

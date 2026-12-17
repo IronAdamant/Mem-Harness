@@ -108,10 +108,18 @@ fn enqueue(state: &Path, session: &str, text: &str) {
 
 fn drain_queue(state: &Path, session: &str) -> Vec<String> {
     let path = queue_file(state, session);
-    let Ok(raw) = std::fs::read_to_string(&path) else {
+    if !path.exists() {
         return Vec::new();
-    };
-    let _ = std::fs::remove_file(&path);
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let taken = path.with_extension(format!("taken-{}-{nanos}", std::process::id()));
+    if std::fs::rename(&path, &taken).is_err() {
+        return Vec::new();
+    }
+    let raw = std::fs::read_to_string(&taken).unwrap_or_default();
+    let _ = std::fs::remove_file(&taken);
     let Ok(v) = mh_json::parse(raw.trim()) else {
         return Vec::new();
     };
