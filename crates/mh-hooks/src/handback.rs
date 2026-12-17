@@ -18,15 +18,23 @@
 //! 3. SubagentStop's `last_assistant_message`.
 //! 4. The last assistant text in the agent's session record.
 //!
-//! A stop to wait on the agent's own background work (a build it started
-//! and ends its turn to wait for) is interim ([`crate::background`]): it
-//! saves nothing and tells the lead nothing; the stop after that work
+//! An agent's state, in the words the lead's lines, the file names and the
+//! quiet list share: running, paused, handed back, stopped. A stop to wait
+//! on the agent's own background work (a build it started and ends its
+//! turn to wait for) is a pause ([`crate::background`]): it saves nothing,
+//! and the lead hears once that the agent paused; the stop after that work
 //! reports saves the one file. A `SubagentHandback` call always ends the
-//! run, so its report is saved whatever still runs.
+//! run, so its report is saved whatever still runs; the host sends no stop
+//! after it, so the agent leaves the quiet list there. The main agent's
+//! TaskStop of a sub-agent is its stop. A hand-back's and a stop's line
+//! show what the agent left behind ([`left_behind`]). The host's own
+//! summary agents (no type) are not agents that hand back: their texts are
+//! saved as a compaction summary or a session recap ([`Kind`]).
 //!
-//! The file holds the report and nothing else, ready to file in a lane's
-//! folder; its name is the time and the agent's task description as a
-//! slug (`20261210T191500Z-skin-widths-build-item-2.md`, from the
+//! The file is one header line and then the text, ready to file in a
+//! lane's folder; its name is the time, the state and the agent's task
+//! description as a slug
+//! (`20261210T191500Z-handed-back-skin-widths-build-item-2.md`, from the
 //! `description` in the agent's `agent-<id>.meta.json` beside its record),
 //! else the agent's name. Who, type, agent id, time and where the text came
 //! from go to one line of `index.tsv` beside the files, and the lead's line

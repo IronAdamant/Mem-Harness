@@ -500,10 +500,52 @@ process removed, so two hooks reading at once never both print one.
 A `SubagentHandback` call's `tool_input.message` is saved at its
 PostToolUse; else SubagentStop saves the record's last `SubagentHandback`
 message (when it is the last tool call), `last_assistant_message`, or the
-record's last text, to `.swarmwork/handbacks/<time>-<slug>.md` (temp file,
-rename retried while Windows holds it). The file is the text alone (field
-report of 2026-12-11, item 8: the lead stripped a seven-line header before
-filing each). The slug is the `description` of the agent's
+record's last text, to `.swarmwork/handbacks/<time>-<state>-<slug>.md`
+(temp file, rename retried while Windows holds it). The file is one header
+line (who, type, description, time, where the text came from) and then the
+text (field report of 2026-12-11, item 8: the lead stripped a seven-line
+header before filing each; one line is cut by `tail -n +2`).
+
+**An agent's state, in one set of words** (field report of 2026-12-17, Q2,
+Q6, Q7): *running*; *paused* (it ended its turn to wait on its own
+background run, and is woken when the run ends); *handed back* (its report
+reached the lead); *stopped* (its lead stopped it with TaskStop). The
+lead's lines, the saved files' names and the quiet list use these words.
+`<state>` in a file name is `handed-back`, or, for the host's own summary
+agents (SubagentStop with an empty `agent_type` and no record),
+`compaction-summary` (the text opens with `<summary>`) or `session-recap`
+(any other text). A compaction summary is announced as one ("not a
+report, and no agent handed back"); a session recap is saved and not
+announced. A paused agent saves nothing; its lead hears once per set of
+runs (`<state>/agents/<session>/<id>.paused` holds the ids) that it paused,
+has not handed back and that its worktree is still in use, since the
+host's own task list may call it "completed". The host sends no
+SubagentStop after a `SubagentHandback` call (field records of 2026-12-16)
+nor after a TaskStop of the agent, so the PostToolUse of `SubagentHandback`
+and the main agent's PostToolUse of `TaskStop` (whose `task_id` names an
+agent this session's hooks have seen) take the agent off the quiet list. A
+TaskStop the host answered "No task found" only takes it off.
+
+**What an agent left behind.** The lead's line for a hand-back or a stop
+adds, when it can read them: the process groups Vigil shows running whose
+owner is the agent (`vigil list --session <id> --all --json`: `pgid`,
+`command` cut to 60 characters, `age_secs`; three shown, then a count), and
+the uncommitted files of the folder it worked in (`git rev-parse
+--show-toplevel` then `git status --porcelain` there: the count and the
+first three). The folder is the last of these in the end of its record:
+the folder of a file it edited or wrote, the folder a shell command moved
+to first (`cd X`, `Set-Location X`, `pushd X`, `git -C X`); else the
+record's `cwd`, else the stop input's `cwd`. Nothing is stopped or
+reverted.
+
+**Claims from a report.** After a hand-back whose report has a line that
+starts with `verified:` (any case, after an optional list marker) is saved,
+the harness runs `adsertio ingest-report --file <saved file> --author
+<agent> --json` (timeout `brief.command_timeout_s`) and the lead's line
+adds "claims from its report: N recorded, M unverified": M is the answer's
+`unverified` when it gives one, else the recorded claims whose file
+carries no evidence. An Adsertio without the command (it exits non-zero)
+is skipped without a word. The slug is the `description` of the agent's
 `agent-<id>.meta.json` beside its record (lower-case ASCII words joined by
 `-`, at most 60 characters, cut at a word end), else the agent's name.
 `index.tsv` in the same folder gets one line per file (file, time, agent,
@@ -517,16 +559,20 @@ lead's line. The lead's line names the type and description.
 2, and 2026-12-11, item 3). A sub-agent that ends its turn to wait on its
 own background work stops (SubagentStop fires) and is woken when the work
 reports; Claude Code marks that notification "the result below may be
-interim". Such a stop saves nothing, tells the lead nothing, skips the
-stop check (no builder ask, no save nudge: the agent is not done) and
+interim". Such a stop saves nothing, tells the lead once that the agent
+paused (see above), skips the stop check (no builder ask, no save nudge: the agent is not done) and
 keeps the agent's start time; its quiet spell starts at the stop and its
 `<agent>.wait` names the tasks it waits on (see the quiet watch). The agent's own tasks are read from its record's tail (4 MB,
-the read the hand-back already made): a `tool_result` whose text opens
+the read the hand-back already made): the entry's
+`toolUseResult.backgroundTaskId`, or a line of a `tool_result` that starts
 with "Command running in background with ID: X", "Command was moved to the
 background (ID: X)", "Command did not complete within its Ns timeout and
 was moved to the background (ID: X)" or "Monitor started (task X, expires
-in 30m ...". Only the opening counts, so a grep over records that quotes
-those words starts nothing. Whether one still runs: the stop input's
+in 30m ...". Only a line's start counts, so a grep over records that
+quotes those words starts nothing; every line is read because a command
+moved to the background after its time limit prints its output first
+(field report of 2026-12-17, Q2: a 106-byte "Waiting for the unit test's
+build" was announced as a hand-back). Whether one still runs: the stop input's
 `background_tasks` (undocumented, the whole session's list; entries `id`,
 `type`, `status`), an own task listed `running`; without the list, no
 `<task-notification>` with a `<status>` for it in a user entry or a
@@ -535,7 +581,10 @@ or `KillShell` naming it, no `task_status` attachment with another status,
 a Monitor not past its expiry plus 60 s, and not shown `gone`,
 `finished` or `expired` by `vigil list --session <id> --all --json` when a
 `vigil` backend is configured (3 s; a missing or failing Vigil changes
-nothing). A doubt goes to "final": a wrong final saves a file as 0.11.0
+nothing). The same Vigil list adds a group of class `task` whose `owner`
+ends with the agent's id, in a state that has not ended, and that the
+record does not show ended (a detached process the agent left wakes
+nobody, so it does not count). A doubt goes to "final": a wrong final saves a file as 0.11.0
 did, a wrong interim would hold back a report. A `SubagentHandback` call
 (PostToolUse marker, or the record's last tool call) is final whatever
 still runs. `<state>/agents/<session>/<id>.handback`
@@ -547,7 +596,10 @@ are counted from `.adsertio/claims/*.md` headers (`author`, `evidence`),
 files older than the agent's start skipped, at most 5000 files.
 
 **Context figures** (`mh_hooks::context`). No text states an agent's own
-count, limit or share. At the hand-back figure a sub-agent is told, without
+count, limit or share. At four fifths of the hand-back figure a sub-agent
+is told once "start nothing new; build and commit what you have"
+(`<temp>/mem-harness/<session>-<agent>.near` marks it told; the main
+session is never told). At the hand-back figure a sub-agent is told, without
 numbers, to hand back now; its lead (lead news) that it reached the line;
 the main session to save and tell the user. At the plan figure only the
 lead of a sub-agent hears. Template lines naming `{plan_tokens}` or
@@ -579,10 +631,11 @@ and writes `<agent>.wait`, the task ids it waits on; the agent's next call
 removes `.wait`. A waiting agent past the figure is told only when Vigil
 (`vigil list --session <id> --all --json`, asked only then) does not show
 one of its tasks still running (ended: `gone`, `finished`, `expired`, or
-0.2.0's `..., shell exited <code>`), or when Vigil cannot tell: "no tool
-call since it stopped N minutes ago to wait on its own background work
-(ids); Vigil shows none of it still running, so it may never be woken"
-(or "cannot be seen here"). Before, an interim stop removed the record,
+0.2.0's `..., shell exited <code>`), or when Vigil cannot tell: "paused N
+minutes ago, waiting on its own background run (ids), and no tool call
+since; Vigil shows none of it still running, so it may never be woken"
+(or "cannot be seen here"). An agent that handed back or was stopped is
+not on the list (see an agent's state, above). Before, an interim stop removed the record,
 so an agent never woken after its work ended was never named. The main
 agent's PostToolUse, UserPromptSubmit and Stop run
 the check, at most every 3 minutes (`.check` in the same folder holds the

@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+From a field report of 2026-12-17: a paused agent, a compaction summary and a final report were all announced to the lead as "handed back", and a lead that trusted the line could start a second builder in a tree whose first was still writing.
+
+- **One set of words for a sub-agent's state:** running, paused, handed back, stopped; the same in the lead's lines, the saved file's name and the quiet list.
+- **A pause is not a hand-back.** A command the host moved to the background after its time limit prints its output first, so the host's words were on a later line and the stop to wait on it was saved and announced as a hand-back. The record's `toolUseResult.backgroundTaskId` and the words at the start of any line now count, and Vigil's list adds a running task shell the agent owns. The lead hears once that the agent paused and that its worktree is still in use.
+- **The host's summaries are named as such.** A compaction summary (a type-less summary agent whose text opens with `<summary>`) is saved as `<time>-compaction-summary-<name>.md` and announced as a compaction summary; a session recap is saved as `<time>-session-recap-<name>.md` and not announced.
+- **The quiet list drops agents that are done.** The host sends no SubagentStop after a `SubagentHandback` call nor after the lead's TaskStop, so delivered and stopped agents stayed listed for hours. Both now leave the list.
+- **What an agent left behind.** The lead's line for a hand-back or a stop shows the agent's processes Vigil still shows running (pid, command, age) and the uncommitted files of the folder it worked in (count and the first three). Nothing is stopped or reverted.
+- **A warning at four fifths of the hand-back line:** a sub-agent is told once "start nothing new; build and commit what you have", with no figure.
+- **Claims from a report:** after a hand-back is saved, `adsertio ingest-report` records its `verified:` lines as claims when the installed Adsertio has the command (older ones are skipped silently), and the lead's line says how many were recorded and how many are unverified.
+- **Saved files** carry one header line, then the text, and the state in their name: `<time>-handed-back-<slug>.md`. A file of an older release (no header) still reads whole.
+- A start-cache test compared a stamp with the clock read again a moment later and failed when a second passed in between; it now reads the stamp as written.
+
 ## 0.13.0 (2026-12-14)
 
 Section 2 evolution: 8 composable Role Kernels (`RoleKernel x DomainPack`), curated 12-tool shortlist cutting `tools/list` ~88%, native Antigravity (AGY) 9-event hook parity and plugin installer, hard enforcement gates (`brief.protected`, `write_set` snapshots, Non-IC coordinator mode, `DISPOSED` subagent tracking, mechanical critic short-circuit), Windows NTFS path normalization, `doctor` shadow-copy ban, Contract 1 5-state `tool_ledger`, negative-trigger routing, 0-token conditional root activation, and Two-Phase Closure.
