@@ -11,6 +11,7 @@ pub mod gates;
 pub mod handback;
 pub mod hook;
 pub mod hub;
+pub mod measure;
 pub mod memory;
 pub mod praxis;
 pub mod protect;
@@ -21,6 +22,7 @@ pub mod snapshot;
 pub mod spend;
 pub mod start;
 pub mod stores;
+pub mod verdict;
 
 pub use brief::{assemble, compose_brief, compose_brief_with, Section};
 pub use hook::run_hook;

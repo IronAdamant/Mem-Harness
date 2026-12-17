@@ -249,7 +249,16 @@ impl Catalog {
     /// The tools marked `readOnlyHint: true` (contract C4), by backend
     /// (`harness` for the native ones), and for each backend that lists
     /// tools but marks none, why its list is unknown.
-    pub fn read_only(&self, cfg: &Config, backends: &[&str]) -> ReadOnly {
+    /// The tools marked `readOnlyHint: true` (contract C4), by backend
+    /// (`harness` for the native ones), preferring Probatio's live
+    /// `reviewer_tools` (from `probatio ready --json`) over the built-in
+    /// [`SEEDED_FAULT_TOOLS`] fallback when non-empty.
+    pub fn read_only_with_reviewer_tools(
+        &self,
+        cfg: &Config,
+        backends: &[&str],
+        probatio_reviewer_tools: &[(String, String)],
+    ) -> ReadOnly {
         let mut by: Vec<(String, Vec<String>)> = std::iter::once("harness")
             .chain(backends.iter().copied())
             .map(|b| (b.to_string(), Vec::new()))
@@ -267,10 +276,20 @@ impl Catalog {
                 None => continue,
             };
             if let Some(Target::Backend(i, own)) = self.targets.get(name) {
-                let writes = SEEDED_FAULT_TOOLS
-                    .iter()
-                    .find(|(b, t, _)| backends.get(*i) == Some(b) && own == t);
-                if let (Some((_, _, w)), true) = (writes, self.listed_names.contains(name)) {
+                let writes = if backends.get(*i) == Some(&"probatio")
+                    && !probatio_reviewer_tools.is_empty()
+                {
+                    probatio_reviewer_tools
+                        .iter()
+                        .find(|(t, _)| t == own)
+                        .map(|(_, w)| w.as_str())
+                } else {
+                    SEEDED_FAULT_TOOLS
+                        .iter()
+                        .find(|(b, t, _)| backends.get(*i) == Some(b) && own == t)
+                        .map(|(_, _, w)| *w)
+                };
+                if let (Some(w), true) = (writes, self.listed_names.contains(name)) {
                     seeded.push((name.to_string(), w.to_string()));
                 }
             }
@@ -279,6 +298,10 @@ impl Catalog {
                 annotated[slot - 1] = true;
             }
             if hint.and_then(Value::as_bool) == Some(true) {
+                // `harness_measure` is lead-only (never offered to sub-agents).
+                if name == "harness_measure" {
+                    continue;
+                }
                 if self.listed_names.contains(name) {
                     by[slot].1.push(name.to_string());
                 } else {

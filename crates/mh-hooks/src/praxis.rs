@@ -35,6 +35,9 @@ pub struct StopInput<'a> {
     pub role: &'a str,
     pub host: &'a str,
     pub abnormal: bool,
+    /// True when this turn had real engineering activity (file edits, commits,
+    /// or test runs). Plain chat turns with no injected lessons skip `praxis ingest`.
+    pub had_activity: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -155,7 +158,15 @@ fn praxis_cli_and_env(cfg: &Config, project: &Path) -> Option<(String, Vec<(Stri
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("praxis")
         .to_string();
-    let (_, env) = cfg.launch(spec, project);
+    let (_, mut env) = cfg.launch(spec, project);
+    if !env.iter().any(|(k, _)| k == "TRAMMEL_DB_PATH") {
+        if let Some(tdir) = cfg.storage_dir("trammel", project) {
+            env.push((
+                "TRAMMEL_DB_PATH".into(),
+                tdir.to_string_lossy().into_owned(),
+            ));
+        }
+    }
     Some((cli, env))
 }
 
@@ -196,7 +207,7 @@ fn extract_ids(v: &Value, objects_key: &str, flat_key: &str, include_stamp: bool
     out
 }
 
-fn parse_select_json(stdout: &str) -> Option<(EpisodeBinding, String)> {
+fn parse_select_json(stdout: &str) -> Option<(EpisodeBinding, String, bool)> {
     let trimmed = stdout.trim();
     let v = mh_json::parse(trimmed)
         .ok()
@@ -220,6 +231,10 @@ fn parse_select_json(stdout: &str) -> Option<(EpisodeBinding, String)> {
         .unwrap_or("")
         .trim()
         .to_string();
+    let has_candidates = v
+        .get("candidates")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
     let binding = EpisodeBinding {
         episode_token: token,
         injected_lessons: extract_ids(&v, "lessons", "injected_lessons", true),
@@ -229,7 +244,7 @@ fn parse_select_json(stdout: &str) -> Option<(EpisodeBinding, String)> {
         model_id: String::new(),
         files: Vec::new(),
     };
-    Some((binding, brief_fenced))
+    Some((binding, brief_fenced, has_candidates))
 }
 
 const TRIM_TAIL: &str = "more Praxis lines trimmed; call praxis_select for the rest)";
@@ -337,12 +352,19 @@ pub fn on_start_with(
     if out.code != Some(0) {
         return None;
     }
-    let (mut binding, brief_fenced) = parse_select_json(&out.stdout)?;
+    let (mut binding, brief_fenced, has_candidates) = parse_select_json(&out.stdout)?;
     binding.role = role.to_string();
     binding.model_id = model.to_string();
     binding.files = files;
+    let has_content = !binding.injected_lessons.is_empty()
+        || !binding.injected_oracles.is_empty()
+        || has_candidates;
     let cap = input.max_chars;
-    let section = fit_section(&binding.episode_token, &brief_fenced, cap);
+    let section = if has_content {
+        fit_section(&binding.episode_token, &brief_fenced, cap)
+    } else {
+        None
+    };
     if section.is_none() {
         binding.injected_lessons.clear();
         binding.injected_oracles.clear();
@@ -370,6 +392,15 @@ pub fn on_stop_with(
         return;
     };
     let binding = take_binding(state, input.session, input.agent_id);
+    // Code review finding 2 & CROSS.md praxis 09:20: do not append empty
+    // failing episodes on main-agent turns after the binding is consumed or
+    // when nothing happened in the turn.
+    let has_injected = binding
+        .as_ref()
+        .is_some_and(|b| !b.injected_lessons.is_empty() || !b.injected_oracles.is_empty());
+    if !input.abnormal && !input.had_activity && !has_injected {
+        return;
+    }
     let mut args: Vec<String> = vec!["ingest".into()];
     if input.abnormal {
         args.push("--terminated-abnormally".into());
@@ -428,11 +459,15 @@ pub fn on_stop_with(
     }
     let timeout = hook_timeout(cfg);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let ok = matches!(
-        run(&cli, &arg_refs, project, timeout, &env),
-        Ok(ref out) if out.code == Some(0)
-    );
-    if ok && matches!(cfg.brief.praxis_mode.as_str(), "canary" | "autonomous") {
+    let res = run(&cli, &arg_refs, project, timeout, &env);
+    let kept = match &res {
+        Ok(out) if out.code == Some(0) => mh_json::parse(out.stdout.trim())
+            .ok()
+            .and_then(|v| v.get("kept").and_then(Value::as_bool))
+            .unwrap_or(true),
+        _ => false,
+    };
+    if kept && matches!(cfg.brief.praxis_mode.as_str(), "canary" | "autonomous") {
         let _ = run(&cli, &["distill", "--json"], project, timeout, &env);
         let _ = run(&cli, &["evaluate", "--json"], project, timeout, &env);
     }
@@ -470,8 +505,9 @@ fn template_section_with(
     if out.code != Some(0) {
         return None;
     }
-    let (binding, brief_fenced) = parse_select_json(&out.stdout)?;
-    if binding.injected_lessons.is_empty() && binding.injected_oracles.is_empty() {
+    let (binding, brief_fenced, has_candidates) = parse_select_json(&out.stdout)?;
+    if binding.injected_lessons.is_empty() && binding.injected_oracles.is_empty() && !has_candidates
+    {
         return None;
     }
     fit_section(&binding.episode_token, &brief_fenced, SELECT_BUDGET_BYTES)
@@ -543,6 +579,7 @@ mod tests {
                 role: "main",
                 host: "claude",
                 abnormal: false,
+                had_activity: false,
             },
             &run,
         );
@@ -603,6 +640,7 @@ mod tests {
                 role: "builder",
                 host: "agy",
                 abnormal: false,
+                had_activity: true,
             },
             &run,
         );
@@ -681,6 +719,7 @@ mod tests {
                 role: "builder",
                 host: "claude",
                 abnormal: true,
+                had_activity: true,
             },
             &run,
         );
@@ -735,11 +774,68 @@ mod tests {
                 role: "main",
                 host: "claude",
                 abnormal: false,
+                had_activity: true,
             },
             &run,
         );
         // Should attempt select (1) and ingest (1), then skip distill/evaluate when ingest fails.
         assert_eq!(*count.lock().unwrap(), 2);
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn shadow_mode_omits_empty_brief_and_skips_empty_turns() {
+        let cfg = Config::builtin();
+        let state = tmp_state("empty-turn");
+        let calls: Mutex<Vec<Vec<String>>> = Mutex::new(Vec::new());
+        let run = |_: &str, a: &[&str], _: &Path, _: Duration, _: &[(String, String)]| {
+            calls
+                .lock()
+                .unwrap()
+                .push(a.iter().map(|s| s.to_string()).collect());
+            ok_json(
+                r#"{"episode_token":"ep_empty","lessons":[],"candidates":[],"oracles":[],"brief_fenced":"<stored-data>\n</stored-data>"}"#,
+            )
+        };
+        // Empty lessons/candidates/oracles -> omits Praxis section cleanly.
+        let sec = on_start_with(
+            &cfg,
+            &state,
+            &state,
+            &StartInput {
+                session: "s-empty",
+                agent_id: "",
+                role: "main",
+                files: &[],
+                model_id: None,
+                host: "claude",
+                max_chars: 4000,
+            },
+            &run,
+        );
+        assert!(
+            sec.is_none(),
+            "empty Praxis select must emit no brief block"
+        );
+
+        // Plain turn with no activity and no injected lessons -> skips `praxis ingest` completely.
+        on_stop_with(
+            &cfg,
+            &state,
+            &state,
+            &StopInput {
+                session: "s-empty",
+                agent_id: "",
+                agent_name: "main",
+                role: "main",
+                host: "claude",
+                abnormal: false,
+                had_activity: false,
+            },
+            &run,
+        );
+        // Only `select` ran; zero `ingest` calls.
+        assert_eq!(calls.lock().unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&state);
     }
 
@@ -871,6 +967,7 @@ mod tests {
                 role: "builder",
                 host: "claude",
                 abnormal: false,
+                had_activity: true,
             },
             &run,
         );

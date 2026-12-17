@@ -21,10 +21,11 @@ pub const HUB: &str = "hub";
 /// The edit tools the gate checks (Claude Code's names).
 pub const GATE_TOOLS: [&str; 4] = ["Write", "Edit", "MultiEdit", "NotebookEdit"];
 
-/// The `install` matcher for Claude Code's `PreToolUse` entry: edit tools plus
-/// subagent dispatch/resume tools (`Agent|Task|SendMessage`) so the `DISPOSED`
-/// ban and pre-spawn mechanical critic short-circuit fire in default installs.
-pub const GATE_MATCHER: &str = "Write|Edit|MultiEdit|NotebookEdit|Agent|Task|SendMessage";
+/// The `install` matcher for Claude Code's `PreToolUse` entry: edit tools,
+/// shell commands (`Bash`, for person-only `gate waive` and signers-file guard),
+/// plus subagent dispatch/message tools (`Agent|Task|SendMessage`) so the
+/// per-diff reviewer gate fires in default installs.
+pub const GATE_MATCHER: &str = "Write|Edit|MultiEdit|NotebookEdit|Bash|Agent|Task|SendMessage";
 
 /// The first CoordinationHub with `gate`, `plan` and the seal tools.
 pub const SINCE: &str = "1.5.0";
@@ -150,33 +151,55 @@ fn allow_warning(state: &Path, session: &str, why: &str) -> String {
 /// session to a folder the file is in), and the path is sent resolved
 /// against the hook input's `cwd`.
 pub fn gate(cfg: &Config, project: &Path, stdin: &str, state: &Path, run: &Runner) -> String {
-    gate_with_harness(cfg, project, stdin, state, None, run)
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    gate_with_harness(cfg, project, stdin, state, None, now, run)
 }
 
-/// [`gate`] with an optional shared harness directory (`deps.harness`) so
-/// mechanical gate updates written by `mh-proxy` also short-circuit critic
-/// dispatch before spawn.
+/// [`gate`] with an optional shared harness directory (`deps.harness`) and clock
+/// so per-diff reviewer verdicts, built-in system protections, and `brief.protected`
+/// (including per-repo config when started in a parent folder) are enforced.
 pub fn gate_with_harness(
     cfg: &Config,
     project: &Path,
     stdin: &str,
     state: &Path,
     harness: Option<&Path>,
+    now: u64,
     run: &Runner,
 ) -> String {
     let Ok(v) = mh_json::parse(stdin.trim()) else {
         return "{}".to_string();
     };
-    // 1. Subagent dispatch/resume gates (DISPOSED session ban & mechanical critic short-circuit).
-    if let Some(reason) = crate::gates::check_dispatch_gate_in(cfg, project, state, harness, &v) {
+    // 1. Per-diff reviewer dispatch gate.
+    if let Some(reason) = crate::gates::check_dispatch_gate_in(cfg, project, harness, &v, now, run)
+    {
         return deny(&reason);
     }
     let tool = v.get("tool_name").and_then(Value::as_str).unwrap_or("");
+    // 2. Shell command guards: refuse `gate waive`, writes to `~/.config/sigillum/`,
+    //    and writes to `_harness/gate/`.
+    if crate::gates::SHELL_TOOLS.contains(&tool) {
+        let cmd = v
+            .get("tool_input")
+            .and_then(|i| {
+                i.get("command")
+                    .or_else(|| i.get("CommandLine"))
+                    .or_else(|| i.get("cmd"))
+            })
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if let Some(reason) = crate::protect::shell_command_denial(cmd, harness) {
+            return deny(&reason);
+        }
+        return "{}".to_string();
+    }
     let is_edit = GATE_TOOLS.contains(&tool) || cfg.brief.edit_tools.iter().any(|t| t == tool);
     if !is_edit {
         return "{}".to_string();
     }
-    // 2. Optional Non-IC coordinator mode: strip/deny direct file writes for coordinator/main.
+    // 3. Optional Non-IC coordinator mode: strip/deny direct file writes for coordinator/main.
     if cfg.brief.coordinator_non_ic {
         let agent_id = v
             .get("agent_id")
@@ -207,13 +230,35 @@ pub fn gate_with_harness(
     }
     let cwd = v.get("cwd").and_then(Value::as_str).unwrap_or("").trim();
     let (root, file) = project::file_root(Path::new(path), Path::new(cwd), project);
-    // 3. Actively enforce brief.protected (hard deny, even if no hub backend is configured).
+    // 4. Built-in protections: user's signers dir (`~/.config/sigillum/`) and gate records.
+    if crate::protect::is_sigillum_config_path(&file) {
+        return deny(
+            "writes under ~/.config/sigillum/ (the user's signers file) are blocked by built-in protection; only the user may edit allowed_signers.",
+        );
+    }
+    if crate::verdict::is_record_path(&file, harness) {
+        return deny(
+            "writes to mem-harness gate verdicts/waivers are blocked; waivers may only be created by a person running `mem-harness gate waive` in a terminal.",
+        );
+    }
+    // 5. Actively enforce `brief.protected` (session config AND the file's own repo config
+    //    when the session started in a parent folder).
     if let Some((pat, rel)) = crate::protect::matched_pattern(cfg, &root, &file)
         .or_else(|| crate::protect::matched_pattern(cfg, project, &file))
     {
         return deny(&format!(
             "{rel}: blocked by brief.protected (`{pat}`); protected files cannot be edited autonomously."
         ));
+    }
+    if !crate::verdict::same_path(&root, project) {
+        if let Ok(repo_cfg) = Config::load(&root) {
+            if let Some((pat, rel)) = crate::protect::matched_pattern(&repo_cfg, &root, &file) {
+                return deny(&format!(
+                    "{rel}: blocked by brief.protected (`{pat}`) in {}; protected files cannot be edited autonomously.",
+                    root.display()
+                ));
+            }
+        }
     }
     let Some(program) = program(cfg) else {
         return "{}".to_string();

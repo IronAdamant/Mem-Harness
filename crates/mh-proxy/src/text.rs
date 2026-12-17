@@ -228,8 +228,8 @@ pub fn template_def(kinds: &[&str]) -> Value {
         (
             "description",
             Value::str(format!(
-                "Ready text with this session's tool names: all 8 Role Kernels (coordinator, scout, analyst, \
-                 debugger, builder, runner, critic, steward), scout_brief, and legacy cards (reviewer, finisher, \
+                "Ready text with this session's tool names: role cards (coordinator, scout, analyst, \
+                 debugger, builder, runner, critic, steward), scout_brief, and additional cards (reviewer, finisher, \
                  checker, handback, review, lead), optionally composed with Relatum domain_packs and Chisel \
                  verification_contract. Kinds: {}.",
                 kinds.join(", ")
@@ -261,7 +261,7 @@ pub fn template_def(kinds: &[&str]) -> Value {
                             "verification_contract",
                             Value::obj(vec![
                                 ("type", Value::str("object")),
-                                ("description", Value::str("Optional Chisel Contract 5 verification_contract (R0/R1/R2) injected identically into builder, runner, and critic/reviewer cards.")),
+                                ("description", Value::str("Optional Chisel verification_contract (R0/R1/R2) injected identically into builder, runner, and critic/reviewer cards.")),
                             ]),
                         ),
                     ]),

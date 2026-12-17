@@ -3,6 +3,8 @@
 
 mod agy_install;
 mod doctor_checks;
+mod gate_cmd;
+mod measure_cmd;
 
 use mh_core::{config, identity, project, Config};
 use mh_json::Value;
@@ -31,6 +33,11 @@ Usage:
                                         all kept, 20), or the curated short list for this project (--curated):
                                         the fixed tools plus those it used most and those a fix line names
   mem-harness env [--powershell]        print the store variables, to run the tools by hand with the same stores
+  mem-harness gate status [--json]      list standing reviewer-gate verdicts and waivers
+  mem-harness gate waive --worktree PATH --base REF --head REF --reason TEXT
+                                        person-only waiver for one diff (terminal required)
+  mem-harness measure [--since TIME] [--lane TEXT] [--agent-type TEXT] [--json]
+                                        summarize sub-agent runs (tokens, turns, wall time, backend calls)
   mem-harness projects                  list the projects with stores kept by the harness
   mem-harness projects move OLD NEW     carry a renamed or moved project's stores to its new path
   mem-harness projects forget PROJECT   delete a project's stores (PROJECT: its path or id)
@@ -61,6 +68,8 @@ fn main() -> ExitCode {
         "read-only-tools" => cmd_read_only(rest),
         "used-tools" => cmd_used_tools(rest),
         "install" => cmd_install(rest),
+        "gate" => gate_cmd::cmd_gate(rest),
+        "measure" => measure_cmd::cmd_measure(rest),
         "env" => cmd_env(rest),
         "projects" => cmd_projects(rest),
         "print-config" => no_args(rest).map(|_| print!("{}", config::DEFAULT_JSON)),
@@ -166,7 +175,8 @@ fn natives(root: &Path, cfg: &Config) -> Vec<mh_proxy::NativeTool> {
         ]),
         run: Arc::new(move |_args: Value| Ok(text_result(init_report(&init_root, &init_stores)))),
     };
-    vec![brief, init]
+    let measure = measure_cmd::native_tool(root);
+    vec![brief, init, measure]
 }
 
 fn init_report(root: &Path, stores: &[config::StoreSpec]) -> String {
@@ -576,7 +586,12 @@ fn cmd_doctor(rest: &[String]) -> ExitCode {
     }
     // Annotations: the read-only subset needs them (contract C4).
     let lists = list_backends(&cfg, &root);
-    let ro = read_only_of(&cfg, &root, &lists);
+    let probatio_rt: Vec<(String, String)> = readiness
+        .iter()
+        .find(|r| r.backend == "probatio")
+        .map(|r| r.reviewer_tools.clone())
+        .unwrap_or_default();
+    let ro = read_only_of_with(&cfg, &root, &lists, &probatio_rt);
     let short_lines = short_list_lines(&cfg, &root, &lists, &ro);
     for (name, res) in &lists {
         if let Err(e) = res {
@@ -587,8 +602,9 @@ fn cmd_doctor(rest: &[String]) -> ExitCode {
         }
     }
     let ledger = doctor_checks::build_doctor_ledger(&cfg, &root, &readiness, &lists, &shadows);
+    let matcher_warn = doctor_checks::check_claude_pre_tool_matcher(project::home().as_deref());
     if json {
-        let out = Value::obj(vec![
+        let mut out = Value::obj(vec![
             ("project", Value::str(root.display().to_string())),
             ("config", Value::str(cfg.source.clone())),
             ("ok", Value::Bool(ok)),
@@ -612,8 +628,14 @@ fn cmd_doctor(rest: &[String]) -> ExitCode {
                 Value::Array(short_lines.into_iter().map(Value::str).collect()),
             ),
         ]);
+        if let Some(ref w) = matcher_warn {
+            out.set("pre_tool_matcher_warning", Value::str(w.clone()));
+        }
         println!("{}", out.to_json());
     } else {
+        if let Some(ref w) = matcher_warn {
+            println!("{w}");
+        }
         for (name, why) in &ro.unknown {
             println!("warn annotate   {name}: {why}");
         }
@@ -703,12 +725,22 @@ fn pairs_of(lists: &[(String, Result<Vec<Value>, String>)]) -> Vec<(&str, &[Valu
         .collect()
 }
 
+#[cfg(test)]
 fn read_only_of(
     cfg: &Config,
     root: &Path,
     lists: &[(String, Result<Vec<Value>, String>)],
 ) -> mh_proxy::ReadOnly {
-    mh_proxy::read_only(cfg, &natives(root, cfg), &pairs_of(lists))
+    read_only_of_with(cfg, root, lists, &[])
+}
+
+fn read_only_of_with(
+    cfg: &Config,
+    root: &Path,
+    lists: &[(String, Result<Vec<Value>, String>)],
+    probatio_rt: &[(String, String)],
+) -> mh_proxy::ReadOnly {
+    mh_proxy::read_only_with_reviewer_tools(cfg, &natives(root, cfg), &pairs_of(lists), probatio_rt)
 }
 
 /// `doctor`'s lines on the short list (`listed_tools`): how many tools it
@@ -783,7 +815,12 @@ fn cmd_read_only(rest: &[String]) -> Result<(), String> {
     let (root, cfg) = load()?;
     prepare(&root, &cfg);
     let lists = list_backends(&cfg, &root);
-    let ro = read_only_of(&cfg, &root, &lists);
+    let probatio_rt: Vec<(String, String)> = mh_hooks::ready::check(&cfg, &root)
+        .into_iter()
+        .find(|r| r.backend == "probatio")
+        .map(|r| r.reviewer_tools)
+        .unwrap_or_default();
+    let ro = read_only_of_with(&cfg, &root, &lists, &probatio_rt);
     if json {
         let mut v = Value::obj(vec![
             ("read_only_tools", ro.to_value()),
@@ -1315,7 +1352,7 @@ mod tests {
         let ro = read_only_of(&cfg, root, &lists);
         let lines = short_list_lines(&cfg, root, &lists, &ro).join("\n");
         assert!(
-            lines.contains("lists 8 of the 9 tools that are on"),
+            lines.contains("lists 9 of the 10 tools that are on"),
             "{lines}"
         );
         assert!(
@@ -1405,6 +1442,10 @@ mod tests {
             summary: String::new(),
             fix: None,
             version: v.map(str::to_string),
+            behind_commits: None,
+            analysed_at: None,
+            reviewer_tools: Vec::new(),
+            groups_off: Vec::new(),
         };
         assert!(spend_feed_warning(&r("libellus", Some("1.4.1")))
             .unwrap()
@@ -1432,11 +1473,11 @@ mod tests {
             assert!(events.contains(&e), "{e} is not wired by install");
         }
         assert!(HOOKS.iter().any(|(k, _, _)| *k == "PostToolUse"));
-        // PreToolUse must fire for both edit tools and subagent dispatch/resume tools
-        // so brief.protected, CoordinationHub gate, DISPOSED ban, and critic short-circuit run.
+        // PreToolUse must fire for edit tools, shell tools (gate waive + sigillum guard),
+        // and subagent dispatch tools (brief.protected, CoordinationHub gate, reviewer gate).
         assert!(HOOKS.contains(&(
             "PreToolUse",
-            Some("Write|Edit|MultiEdit|NotebookEdit|Agent|Task|SendMessage"),
+            Some("Write|Edit|MultiEdit|NotebookEdit|Bash|Agent|Task|SendMessage"),
             "pre-tool"
         )));
         let cfg_json = claude_hooks_json("mem-harness");

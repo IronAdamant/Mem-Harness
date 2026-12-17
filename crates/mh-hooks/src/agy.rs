@@ -382,8 +382,10 @@ fn run_agy_hook_inner(
             let mapped = map_tool_name(raw_name);
             let is_dispatch = crate::gates::DISPATCH_TOOLS.contains(&raw_name)
                 || crate::gates::DISPATCH_TOOLS.contains(&mapped.as_str());
+            let is_shell = crate::gates::SHELL_TOOLS.contains(&raw_name)
+                || crate::gates::SHELL_TOOLS.contains(&mapped.as_str());
             let mut fields = base_claude_stdin(&v, project);
-            if is_dispatch {
+            if is_dispatch || is_shell {
                 fields.push(("tool_name", Value::str(raw_name)));
                 let args = tc
                     .and_then(|t| t.get("args"))
@@ -604,6 +606,7 @@ fn run_agy_hook_inner(
                         role: &cfg.main_agent,
                         host: "agy",
                         abnormal: true,
+                        had_activity: true,
                     };
                     hook::praxis_stop(cfg, project, &deps.state, &stop_input, deps, praxis_run);
                 }

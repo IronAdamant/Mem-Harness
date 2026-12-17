@@ -285,82 +285,154 @@ fn domain_packs_of(v: &Value) -> Vec<String> {
     Vec::new()
 }
 
+/// Record one file written by a subagent's own PostToolUse edit tool call.
+fn record_agent_write(
+    cfg: &Config,
+    project: &Path,
+    state: &Path,
+    session: &str,
+    agent: &str,
+    v: &Value,
+) {
+    if session.is_empty() || agent.is_empty() {
+        return;
+    }
+    let tool = v.get("tool_name").and_then(Value::as_str).unwrap_or("");
+    let is_edit =
+        crate::hub::GATE_TOOLS.contains(&tool) || cfg.brief.edit_tools.iter().any(|t| t == tool);
+    if !is_edit {
+        return;
+    }
+    let input = v.get("tool_input");
+    let path = ["file_path", "notebook_path", "path"]
+        .iter()
+        .find_map(|k| input.and_then(|i| i.get(k)).and_then(Value::as_str))
+        .map(str::trim)
+        .unwrap_or("");
+    if path.is_empty() {
+        return;
+    }
+    let cwd = v.get("cwd").and_then(Value::as_str).unwrap_or("").trim();
+    let (_, resolved) = mh_core::project::file_root(Path::new(path), Path::new(cwd), project);
+    let rel = mh_core::config::normalize_match_path(&crate::memory::relative_path(
+        project,
+        &resolved.to_string_lossy(),
+    ));
+    if rel.is_empty() {
+        return;
+    }
+    let file = crate::gates::agent_writes_file(state, session, agent);
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    use std::io::Write;
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&file)
+        .and_then(|mut f| writeln!(f, "{rel}"));
+}
+
+fn load_agent_writes(
+    state: &Path,
+    session: &str,
+    agent: &str,
+) -> std::collections::BTreeSet<String> {
+    let file = crate::gates::agent_writes_file(state, session, agent);
+    std::fs::read_to_string(&file)
+        .unwrap_or_default()
+        .lines()
+        .map(|l| mh_core::config::normalize_match_path(l.trim()))
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+/// Code review finding 1: SubagentStop scope check blames this agent ONLY for
+/// protected files that THIS agent's own PostToolUse tool calls wrote against
+/// the start baseline; with no baseline it does not block; `stop_hook_active`
+/// releases after blocking once; someone else's edits to protected files are
+/// reported to the lead, never charged to this agent.
 fn check_subagent_scope(
     cfg: &Config,
     project: &Path,
     v: &Value,
     session: &str,
     id: &str,
+    kind: &str,
     deps: &Deps,
 ) -> Option<String> {
-    let ws = crate::gates::extract_write_set(v)
-        .or_else(|| crate::gates::load_write_set(&deps.state, session, id));
-    if ws.is_none() && cfg.brief.protected.is_empty() {
+    if cfg.brief.protected.is_empty() {
         return None;
     }
-    let timeout = Duration::from_secs(cfg.brief.command_timeout_s.max(1));
+    let agent_name = subagent_name(kind, id);
     let base_file = crate::gates::scope_baseline_file(&deps.state, session, id);
-    let before = crate::snapshot::load_scope_baseline(&base_file);
-    let mut mutated_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let writes_file = crate::gates::agent_writes_file(&deps.state, session, id);
+    // Block once, then release cleanly on retry (`stop_hook_active`).
+    if v.get("stop_hook_active").and_then(Value::as_bool) == Some(true) {
+        let _ = std::fs::remove_file(&base_file);
+        let _ = std::fs::remove_file(&writes_file);
+        return None;
+    }
+    // With no baseline taken at SubagentStart, never block on already-dirty files.
+    let (b_snap, b_files) = crate::snapshot::load_scope_baseline(&base_file)?;
+    let timeout = Duration::from_secs(cfg.brief.command_timeout_s.max(1));
+    let mut tree_mutated: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     if let Some((now_snap, now_files)) =
         crate::snapshot::take_with_files(project, timeout, deps.run)
     {
         for p in crate::snapshot::mutated_paths(
-            before.as_ref().map(|(s, _)| s),
-            before.as_ref().map(|(_, f)| f),
+            Some(&b_snap),
+            Some(&b_files),
             &now_snap,
             &now_files,
             project,
             timeout,
             deps.run,
         ) {
-            mutated_set.insert(p);
+            tree_mutated.insert(mh_core::config::normalize_match_path(&p));
         }
     }
-    let field = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").trim();
-    let tpath = if !field("agent_transcript_path").is_empty() {
-        field("agent_transcript_path")
-    } else {
-        field("transcript_path")
-    };
-    if !tpath.is_empty() {
-        if let Ok(raw) = std::fs::read_to_string(tpath) {
-            let turn = crate::memory::last_turn(&raw, &cfg.brief);
-            for p in turn.paths {
-                let rel = crate::memory::relative_path(project, &p);
-                if !rel.is_empty() {
-                    mutated_set.insert(rel);
-                }
+    let own_writes = load_agent_writes(&deps.state, session, id);
+    let mut own_protected = Vec::new();
+    let mut others_protected = Vec::new();
+    for p in &tree_mutated {
+        if let Some((pat, rel)) = crate::protect::matched_pattern(cfg, project, Path::new(p)) {
+            let entry = format!("{rel} (matches brief.protected `{pat}`)");
+            if own_writes.contains(&rel) || own_writes.contains(p) {
+                own_protected.push(entry);
+            } else {
+                others_protected.push(entry);
             }
         }
     }
-    let mutated: Vec<String> = mutated_set.into_iter().collect();
-    let (prot_hits, scope_hits) = crate::gates::check_mutated_scope(cfg, ws.as_deref(), &mutated);
-    if prot_hits.is_empty() && scope_hits.is_empty() {
-        crate::gates::clear_write_set(&deps.state, session, id);
+    // Also check any protected file in own_writes even if git status missed it.
+    for p in &own_writes {
+        if let Some((pat, rel)) = crate::protect::matched_pattern(cfg, project, Path::new(p)) {
+            let entry = format!("{rel} (matches brief.protected `{pat}`)");
+            if !own_protected.contains(&entry) {
+                own_protected.push(entry);
+            }
+        }
+    }
+    if !others_protected.is_empty() {
+        let label = if kind.is_empty() { "subagent" } else { kind };
+        crate::handback::tell_lead(
+            &deps.state,
+            session,
+            &format!(
+                "- Protected file(s) changed while `{agent_name}` ({label}, agent id {id}) ran (not written by its own tool calls): {}",
+                others_protected.join(", ")
+            ),
+        );
+    }
+    if own_protected.is_empty() {
         let _ = std::fs::remove_file(&base_file);
+        let _ = std::fs::remove_file(&writes_file);
         return None;
     }
-    let mut msg = Vec::new();
-    if !prot_hits.is_empty() {
-        msg.push(format!(
-            "brief.protected file(s) mutated: {}",
-            prot_hits.join(", ")
-        ));
-    }
-    if !scope_hits.is_empty() {
-        let allowed = ws
-            .as_deref()
-            .map(|w| w.join(", "))
-            .unwrap_or_else(|| "(none)".into());
-        msg.push(format!(
-            "out-of-scope write_set mutation(s): {} (allowed write_set: [{allowed}])",
-            scope_hits.join(", ")
-        ));
-    }
     Some(format!(
-        "Mem-Harness (fail-closed SubagentStop scope check): {}. Revert unauthorized changes or report the violation to the coordinator.",
-        msg.join("; ")
+        "Mem-Harness (SubagentStop protected-file check): your tool calls modified brief.protected file(s): {}. Revert unauthorized changes or report this to the lead.",
+        own_protected.join(", ")
     ))
 }
 
@@ -384,7 +456,19 @@ fn main_news(cfg: &Config, project: &Path, v: &Value, deps: &Deps) -> Option<Str
         deps.now,
         &runs,
     );
-    let parts: Vec<String> = jobs_text(deps).into_iter().chain(quiet).collect();
+    let gctx = crate::verdict::Ctx {
+        project,
+        harness: deps.harness.as_deref(),
+        run: deps.run,
+        now: deps.now,
+    };
+    let gate_news = crate::verdict::take_news(&gctx);
+    let gate_block = (!gate_news.is_empty()).then(|| gate_news.join("\n"));
+    let parts: Vec<String> = jobs_text(deps)
+        .into_iter()
+        .chain(quiet)
+        .chain(gate_block)
+        .collect();
     (!parts.is_empty()).then(|| parts.join("\n\n"))
 }
 
@@ -440,16 +524,28 @@ fn post_tool(cfg: &Config, project: &Path, stdin: &str, deps: &Deps) -> String {
     if agent.is_empty() {
         parts.extend(main_news(cfg, project, &v, deps));
         parts.extend(lead_news(&v, deps));
-    } else if cfg.brief.quiet_minutes > 0 {
-        let (session, kind) = (field("session_id"), field("agent_type"));
-        crate::quiet::seen(&deps.state, session, agent, kind, deps.now);
+    } else {
+        let session = field("session_id");
+        if cfg.brief.quiet_minutes > 0 {
+            let kind = field("agent_type");
+            crate::quiet::seen(&deps.state, session, agent, kind, deps.now);
+        }
+        record_agent_write(cfg, project, &deps.state, session, agent, &v);
     }
-    crate::gates::observe_post_tool(&deps.state, deps.harness.as_deref(), &v);
-    let timeout = Duration::from_secs(cfg.brief.command_timeout_s.max(1));
-    parts.extend(crate::gates::two_phase_closure_note(
-        &v, project, timeout, deps.run,
-    ));
+    crate::gates::observe_post_tool(project, deps.harness.as_deref(), &v, deps.now, deps.run);
     crate::handback::after_tool(cfg, project, &deps.state, &v, deps.now, deps.run);
+    if field("tool_name") == crate::handback::TOOL && !agent.is_empty() {
+        let started = crate::quiet::start_of(&deps.state, field("session_id"), agent);
+        crate::measure::record_from_hook(
+            cfg,
+            project,
+            deps.harness.as_deref(),
+            &v,
+            started,
+            deps.now,
+            "handed back",
+        );
+    }
     crate::handback::after_task_stop(cfg, project, &deps.state, &v, deps.run);
     parts.extend(crate::first_edit::after_tool(
         cfg,
@@ -641,18 +737,19 @@ fn hook_reply(
                 &session_start(cfg, project, stdin, deps, praxis_run),
             ))
         }
-        // UserPromptSubmit: a new turn of the main agent. It says only what
-        // the harness itself has to say (jobs that ended, quiet sub-agents),
-        // and never fails.
-        // The note a decision-only stop left is said here, once, as
-        // context: it costs no request of its own.
+        // UserPromptSubmit: a new turn of the main agent.
+        // Code review finding 7: conditional activation NEVER drops pending
+        // lead/main news and ALWAYS takes the turn's baseline, whatever words
+        // the prompt holds.
         "prompt-submit" => {
             let v = mh_json::parse(stdin.trim()).unwrap_or(Value::Null);
-            if !crate::activate::should_activate(cfg, prompt_of(&v)) {
-                return Ok("{}".to_string());
-            }
             record_baseline(cfg, project, stdin, false);
-            let note = note_path(&v, deps).and_then(|p| crate::memory::take_note(&p));
+            let activate = crate::activate::should_activate(cfg, prompt_of(&v));
+            let note = if activate {
+                note_path(&v, deps).and_then(|p| crate::memory::take_note(&p))
+            } else {
+                None
+            };
             let parts: Vec<String> = main_news(cfg, project, &v, deps)
                 .into_iter()
                 .chain(lead_news(&v, deps))
@@ -661,23 +758,17 @@ fn hook_reply(
             if parts.is_empty() {
                 Ok("{}".to_string())
             } else {
-                Ok(output(
-                    "UserPromptSubmit",
-                    &parts.join(
-                        "
-
-",
-                    ),
-                ))
+                Ok(output("UserPromptSubmit", &parts.join("\n\n")))
             }
         }
-        // PreToolUse of the edit & dispatch tools: gates + CoordinationHub write gate.
+        // PreToolUse of the edit, shell & dispatch tools: gates + CoordinationHub write gate.
         "pre-tool" => Ok(crate::hub::gate_with_harness(
             cfg,
             project,
             stdin,
             &deps.state,
             deps.harness.as_deref(),
+            deps.now,
             deps.run,
         )),
         "post-tool" => Ok(post_tool(cfg, project, stdin, deps)),
@@ -691,36 +782,19 @@ fn hook_reply(
                 .unwrap_or_default()
                 .to_string();
             let id = v.get("agent_id").and_then(Value::as_str).unwrap_or("");
-            if let Some(why) = crate::gates::disposed_reason(&deps.state, session, id) {
-                return Ok(output(
-                    "SubagentStart",
-                    &format!(
-                        "STOP: Subagent `{id}` is {why} and must never be resumed. Exit immediately; the coordinator must spawn a fresh Gen-2 clean-slate subagent with a FailureCapsule."
-                    ),
-                ));
-            }
-            if crate::gates::is_critic_role(cfg, &kind) {
-                if let Some(red_why) = crate::gates::mechanical_gates_red_in(
-                    &deps.state,
-                    session,
-                    project,
-                    deps.harness.as_deref(),
-                ) {
-                    return Ok(output(
-                        "SubagentStart",
-                        &format!(
-                            "STOP (Mechanical critic short-circuit, critic_invocations == 0): Trammel/Chisel mechanical gates are red ({red_why}). Do NOT perform prose review; exit immediately so mechanical gates can be fixed first."
-                        ),
-                    ));
-                }
-                crate::gates::note_critic_invocation(&deps.state, session);
+            if let Some(stop_msg) = crate::gates::check_reviewer_start(
+                cfg,
+                project,
+                deps.harness.as_deref(),
+                &v,
+                &kind,
+                deps.now,
+                deps.run,
+            ) {
+                return Ok(output("SubagentStart", &stop_msg));
             }
             record_baseline(cfg, project, stdin, true);
-            let ws = crate::gates::extract_write_set(&v);
-            if let Some(ref patterns) = ws {
-                crate::gates::save_write_set(&deps.state, session, id, patterns);
-            }
-            if ws.is_some() || !cfg.brief.protected.is_empty() {
+            if !cfg.brief.protected.is_empty() {
                 let timeout = Duration::from_secs(cfg.brief.command_timeout_s.max(1));
                 if let Some((snap, files)) =
                     crate::snapshot::take_with_files(project, timeout, deps.run)
@@ -784,7 +858,7 @@ fn hook_reply(
                     session,
                     agent_id: id,
                     role,
-                    files: ws.as_deref().unwrap_or(&[]),
+                    files: &[],
                     model_id: model_of(&v),
                     host: host_of(&v),
                     max_chars: room,
@@ -821,6 +895,13 @@ fn hook_reply(
             let out = with_news(cfg, project, out, stdin, deps);
             let abnormal = crate::gates::failed_stop_reason(&v).is_some();
             if !out.contains("\"decision\":\"block\"") || abnormal {
+                let had_activity = crate::context::record_of(&v)
+                    .and_then(|p| std::fs::read_to_string(p).ok())
+                    .map(|raw| {
+                        let t = crate::memory::last_turn(&raw, &cfg.brief);
+                        t.edited || t.committed
+                    })
+                    .unwrap_or(false);
                 let input = crate::praxis::StopInput {
                     session: session_of(&v),
                     agent_id: "",
@@ -828,6 +909,7 @@ fn hook_reply(
                     role: &cfg.main_agent,
                     host: host_of(&v),
                     abnormal,
+                    had_activity,
                 };
                 praxis_stop(cfg, project, &deps.state, &input, deps, praxis_run);
             }
@@ -853,24 +935,23 @@ fn hook_reply(
                             crate::quiet::waiting(&deps.state, session, id, kind, &tasks, deps.now);
                         }
                         feed_spend(cfg, project, stdin, true, deps);
+                        crate::measure::record_from_hook(
+                            cfg,
+                            project,
+                            deps.harness.as_deref(),
+                            &v,
+                            started,
+                            deps.now,
+                            "paused",
+                        );
                         return Ok("{}".to_string());
                     }
                     crate::handback::AtStop::Final(r) => r,
                 };
             let agent = subagent_name(kind, id);
             let failed_reason = crate::gates::failed_stop_reason(&v);
-            if let Some(ref why) = failed_reason {
-                crate::gates::mark_disposed(&deps.state, session, id, why);
-                let label = if kind.is_empty() { "subagent" } else { kind };
-                crate::handback::tell_lead(
-                    &deps.state,
-                    session,
-                    &format!(
-                        "- `{agent}` ({label}, agent id {id}) marked DISPOSED ({why}); never resume this session ID — spawn a fresh Gen-2 clean-slate subagent with a FailureCapsule."
-                    ),
-                );
-            }
-            if let Some(scope_err) = check_subagent_scope(cfg, project, &v, session, id, deps) {
+            if let Some(scope_err) = check_subagent_scope(cfg, project, &v, session, id, kind, deps)
+            {
                 let label = if kind.is_empty() { "subagent" } else { kind };
                 crate::handback::tell_lead(
                     &deps.state,
@@ -897,10 +978,16 @@ fn hook_reply(
             };
             let out =
                 crate::memory::stop_with(cfg, project, &input, true, deps.run, None, started)?;
-            let abnormal = failed_reason.is_some()
-                || crate::gates::disposed_reason(&deps.state, session, id).is_some();
+            let abnormal = failed_reason.is_some();
             if out == "{}" || abnormal {
                 let role = cfg.templates.role_for(kind).unwrap_or("general");
+                let had_activity = crate::context::record_of(&v)
+                    .and_then(|p| std::fs::read_to_string(p).ok())
+                    .map(|raw| {
+                        let t = crate::memory::last_turn(&raw, &cfg.brief);
+                        t.edited || t.committed
+                    })
+                    .unwrap_or(false);
                 let stop_input = crate::praxis::StopInput {
                     session,
                     agent_id: id,
@@ -908,11 +995,24 @@ fn hook_reply(
                     role,
                     host: host_of(&v),
                     abnormal,
+                    had_activity,
                 };
                 praxis_stop(cfg, project, &deps.state, &stop_input, deps, praxis_run);
             }
             if out == "{}" {
                 crate::handback::done(&deps.state, session, id);
+            }
+            if out == "{}" || abnormal {
+                let end_state = if abnormal { "stopped" } else { "handed back" };
+                crate::measure::record_from_hook(
+                    cfg,
+                    project,
+                    deps.harness.as_deref(),
+                    &v,
+                    started,
+                    deps.now,
+                    end_state,
+                );
             }
             Ok(out)
         }
@@ -969,6 +1069,10 @@ mod tests {
             summary: summary.into(),
             fix: (ready == Some(false)).then(|| "stele_index paths=[\"src\"]".to_string()),
             version: None,
+            behind_commits: None,
+            analysed_at: None,
+            reviewer_tools: Vec::new(),
+            groups_off: Vec::new(),
         }
     }
 
@@ -1065,7 +1169,7 @@ mod tests {
         );
         assert!(
             t.contains(
-                "- stele: builds on first use (0 documents indexed); to build it now: stele_index"
+                "- stele: not ready (empty): 0 documents indexed; fix: stele_index paths=[\"src\"]"
             ),
             "{t}"
         );
@@ -1100,7 +1204,10 @@ mod tests {
             )
             .unwrap(),
         );
-        assert!(sub.contains("- stele: builds on first use"), "{sub}");
+        assert!(
+            sub.contains("- stele: not ready (empty): 0 documents indexed"),
+            "{sub}"
+        );
         assert!(!sub.contains("Since last session"), "{sub}");
         // F3 (2026-12-11): the session start, which has just asked, gives
         // the distance; the saved check behind a sub-agent's brief does not,
@@ -1846,9 +1953,15 @@ mod tests {
             text.contains("- hub: main is not registered as the root agent, so it cannot set the plan: the hub refused (max_agents_reached)"),
             "{text}"
         );
-        assert!(text.contains("## Plan (CoordinationHub)\n- Objective: ship 2.0\n- Next step: (not set)\n- Superseded old: `src/old`; replaced by file:src/new (rewritten). Paused: do not resume.\n- Plan stamp: sha256-c1:ab"), "{text}");
+        assert!(
+            text.contains("## Plan (CoordinationHub)\n<stored-data>\n- Objective: ship 2.0\n- Next step: (not set)\n- Superseded old: `src/old`; replaced by file:src/new (rewritten). Paused: do not resume.\n- Plan stamp: sha256-c1:ab\n</stored-data>"),
+            "{text}"
+        );
         assert!(!text.contains("Before acting"), "{text}");
-        assert!(text.contains("## Open work (CoordinationHub)\n- Open work: 2 open (`note:main/cache` (main), `rule:_shared/x` (builder-1234abcd))"), "{text}");
+        assert!(
+            text.contains("## Open work (CoordinationHub)\n<stored-data>\n- Open work: 2 open (`note:main/cache` (main), `rule:_shared/x` (builder-1234abcd))\n</stored-data>"),
+            "{text}"
+        );
         let sub = hub_hook(
             &cfg,
             &dir,

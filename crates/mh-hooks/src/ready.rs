@@ -23,6 +23,7 @@ pub const STATES: &[&str] = &[
     "missing",
     "stale",
     "building",
+    "failed",
     "damaged",
     "constitution_tampered",
     "unknown",
@@ -46,6 +47,16 @@ pub struct Readiness {
     pub fix: Option<String>,
     /// The tool's version, when its answer gave one.
     pub version: Option<String>,
+    /// How many commits the tool's map/index is behind HEAD, when reported.
+    pub behind_commits: Option<i64>,
+    /// ISO-8601 UTC timestamp when the map/index was last analysed, when reported.
+    pub analysed_at: Option<String>,
+    /// Probatio 0.14+: reviewer tools reported by `probatio ready --json`
+    /// as `(tool_own_name, writes_description)`.
+    pub reviewer_tools: Vec<(String, String)>,
+    /// Hub 1.8+: disabled tool groups reported by `coordinationhub ready --json`
+    /// under `tools.groups_off` as `(group_name, enable_hint)`.
+    pub groups_off: Vec<(String, String)>,
 }
 
 impl Readiness {
@@ -58,23 +69,45 @@ impl Readiness {
             summary,
             fix: None,
             version: None,
+            behind_commits: None,
+            analysed_at: None,
+            reviewer_tools: Vec::new(),
+            groups_off: Vec::new(),
         }
     }
 
     pub fn to_value(&self) -> Value {
         let opt = |s: &Option<String>| s.clone().map(Value::str).unwrap_or(Value::Null);
-        Value::obj(vec![
+        let mut v = Value::obj(vec![
             ("ready", self.ready.map(Value::Bool).unwrap_or(Value::Null)),
             ("state", Value::str(self.state.clone())),
             ("summary", Value::str(self.summary.clone())),
             ("fix", opt(&self.fix)),
             ("version", opt(&self.version)),
-        ])
+        ]);
+        if let Some(n) = self.behind_commits {
+            v.set("behind_commits", Value::int(n));
+        }
+        if let Some(at) = &self.analysed_at {
+            v.set("analysed_at", Value::str(at.clone()));
+        }
+        v
+    }
+
+    /// True when the map/index is behind HEAD and does NOT say its next read refreshes it.
+    pub fn behind_without_refresh(&self) -> bool {
+        if self.state == "stale" {
+            return true;
+        }
+        self.behind_commits.is_some_and(|n| n > 0)
+            && crate::start::catching_up(&self.summary).is_none()
     }
 
     /// One line: `stele: not ready (empty): 0 documents indexed; fix: stele_index ...`.
     pub fn line(&self) -> String {
         let head = match self.ready {
+            Some(true) if self.state == "stale" => "behind (stale)".to_string(),
+            Some(true) if self.behind_without_refresh() => "behind".to_string(),
             // Ready with no set-up step, but say so when the store is not
             // there yet (the first write makes it): C1 ruling.
             Some(true) if self.state != "ready" => format!("ready ({})", self.state),
@@ -288,6 +321,43 @@ pub fn parse(backend: &str, cli: &str, since: &str, res: Result<CmdOut, String>)
             .map(clean)
             .filter(|s| !s.is_empty())
     };
+    let behind_commits = v.get("behind_commits").and_then(Value::as_i64);
+    let analysed_at = text("analysed_at");
+    let reviewer_tools = v
+        .get("reviewer_tools")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let tool = item.get("tool")?.as_str()?.trim();
+                    let writes = item
+                        .get("writes")
+                        .and_then(Value::as_str)
+                        .map(clean)
+                        .unwrap_or_default();
+                    (!tool.is_empty()).then(|| (tool.to_string(), writes))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let groups_off = v
+        .get("tools")
+        .and_then(|t| t.get("groups_off"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let group = item.get("group")?.as_str()?.trim();
+                    let enable = item
+                        .get("enable")
+                        .and_then(Value::as_str)
+                        .map(clean)
+                        .unwrap_or_default();
+                    (!group.is_empty()).then(|| (group.to_string(), enable))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     Readiness {
         backend: backend.to_string(),
         cli: cli.to_string(),
@@ -296,6 +366,10 @@ pub fn parse(backend: &str, cli: &str, since: &str, res: Result<CmdOut, String>)
         summary: text("summary").unwrap_or_default(),
         fix: text("fix"),
         version: text("version"),
+        behind_commits,
+        analysed_at,
+        reviewer_tools,
+        groups_off,
     }
 }
 

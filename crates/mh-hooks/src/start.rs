@@ -75,6 +75,10 @@ pub fn load_ready_aged(harness: &Path, max_age: Duration) -> Option<(Vec<Readine
                 summary: s(x, "summary").unwrap_or_default(),
                 fix: s(x, "fix"),
                 version: s(x, "version"),
+                behind_commits: x.get("behind_commits").and_then(Value::as_i64),
+                analysed_at: s(x, "analysed_at"),
+                reviewer_tools: Vec::new(),
+                groups_off: Vec::new(),
             })
         })
         .collect::<Option<Vec<_>>>()?;
@@ -179,6 +183,18 @@ pub fn cached_ready_lines(cfg: &Config, list: &[Readiness], age: u64) -> Vec<Str
     lines_of(cfg, list, Some(age))
 }
 
+/// Whether a `missing` / `empty` readiness answer actually says the tool
+/// builds its store or graph on first use (so the brief never promises
+/// "builds on first use" for an older tool or one that requires a setup step).
+fn promises_first_use_build(r: &Readiness) -> bool {
+    let low = r.summary.to_ascii_lowercase();
+    let fix = r.fix.as_deref().unwrap_or("").to_ascii_lowercase();
+    low.contains("first")
+        || low.contains("auto")
+        || fix.contains("first")
+        || fix.contains("atlas_build")
+}
+
 fn lines_of(cfg: &Config, list: &[Readiness], cached: Option<u64>) -> Vec<String> {
     let mut ready = Vec::new();
     let mut first_write = Vec::new();
@@ -186,12 +202,47 @@ fn lines_of(cfg: &Config, list: &[Readiness], cached: Option<u64>) -> Vec<String
     let mut said = Vec::new();
     for (whole, r) in list.iter().zip(list.iter().map(for_brief)) {
         let r = &r;
-        let behind = (r.ready == Some(true) && r.state == "ready" && r.fix.is_none())
+        let behind_auto = (r.ready == Some(true) && r.state == "ready" && r.fix.is_none())
             .then(|| catching_up(&whole.summary))
             .flatten();
+        let behind_no_refresh = r.ready == Some(true) && whole.behind_without_refresh();
         match r.ready {
-            Some(true) if behind.is_some() && cached.is_some() => ready.push(r.backend.clone()),
-            // An older tool's `stale`: its summary names commits.
+            Some(true) if behind_no_refresh && cached.is_some() => said.push(format!(
+                "- {}: behind ({}){}",
+                r.backend,
+                if r.state == "stale" {
+                    "stale"
+                } else {
+                    "map behind HEAD"
+                },
+                r.fix
+                    .as_ref()
+                    .map(|f| format!("; fix: {f}"))
+                    .unwrap_or_default()
+            )),
+            Some(true) if behind_no_refresh => {
+                let mut line = format!(
+                    "- {}: {}",
+                    r.backend,
+                    if r.state == "stale" {
+                        "behind (stale)".to_string()
+                    } else if let Some(n) = whole.behind_commits.filter(|n| *n > 0) {
+                        format!("behind ({n} commits)")
+                    } else {
+                        "behind".to_string()
+                    }
+                );
+                if !r.summary.is_empty() {
+                    line.push_str(&format!(": {}", r.summary));
+                }
+                if let Some(f) = &r.fix {
+                    line.push_str(&format!("; fix: {f}"));
+                }
+                said.push(line);
+            }
+            Some(true) if behind_auto.is_some() && cached.is_some() => {
+                ready.push(r.backend.clone());
+            }
             Some(true) if cached.is_some() && r.state != "ready" && r.state != "missing" => said
                 .push(format!(
                     "- {}: ready ({}){}",
@@ -202,30 +253,32 @@ fn lines_of(cfg: &Config, list: &[Readiness], cached: Option<u64>) -> Vec<String
                         .map(|f| format!("; fix: {f}"))
                         .unwrap_or_default()
                 )),
-            Some(true) if behind.is_some() => said.push(format!(
+            Some(true) if behind_auto.is_some() => said.push(format!(
                 "- {}: ready, {}",
                 r.backend,
-                behind.unwrap_or_default()
+                behind_auto.unwrap_or_default()
             )),
             Some(true) if r.state == "ready" => ready.push(r.backend.clone()),
             // C1 ruling: the first write makes the store; nothing to do.
             Some(true) if r.state == "missing" => first_write.push(r.backend.clone()),
-            // Never built, and the first call builds it (Chisel 0.26): not a fault.
-            // Stele, Wikifier and Chisel build an empty or missing index on
-            // their first call (C5).
-            Some(false) if r.state == "missing" || r.state == "empty" => said.push(format!(
-                "- {}: builds on first use{}{}",
-                r.backend,
-                if r.summary.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({})", r.summary)
-                },
-                r.fix
-                    .as_ref()
-                    .map(|f| format!("; to build it now: {f}"))
-                    .unwrap_or_default()
-            )),
+            Some(false)
+                if (r.state == "missing" || r.state == "empty")
+                    && promises_first_use_build(whole) =>
+            {
+                said.push(format!(
+                    "- {}: builds on first use{}{}",
+                    r.backend,
+                    if r.summary.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", r.summary)
+                    },
+                    r.fix
+                        .as_ref()
+                        .map(|f| format!("; to build it now: {f}"))
+                        .unwrap_or_default()
+                ))
+            }
             None if r.summary.starts_with("unknown: upgrade ") => {
                 let since = cfg
                     .backends
@@ -421,6 +474,10 @@ mod tests {
             summary: summary.into(),
             fix: (ready == Some(false)).then(|| format!("{name}_index")),
             version: None,
+            behind_commits: None,
+            analysed_at: None,
+            reviewer_tools: Vec::new(),
+            groups_off: Vec::new(),
         }
     }
 
@@ -498,7 +555,7 @@ mod tests {
                 "- chisel: ready, update job j-1 is bringing it up to HEAD, answers until then say how far behind they are",
                 "- wikifier: ready, behind the last commit, the next lookup refreshes it",
                 "- wikifier: ready, 3 files (2 edited, 1 new) changed since the map, the next lookup refreshes it",
-                "- chisel: ready (stale): analysed at 59b79140e6, HEAD is 1a2b3c4d5e; fix: chisel_update",
+                "- chisel: behind (stale): analysed at 59b79140e6, HEAD is 1a2b3c4d5e; fix: chisel_update",
                 "- stele: ready, HEAD is now c52b0047: the next lookup refreshes it.",
             ]
         );
@@ -552,8 +609,8 @@ mod tests {
             lines,
             [
                 "- ready: chisel, stele",
-                "- chisel: ready (stale); fix: chisel_update",
-                "- trammel: builds on first use (no plans); to build it now: trammel_index",
+                "- chisel: behind (stale); fix: chisel_update",
+                "- trammel: not ready (missing): no plans; fix: trammel_index",
                 "- Readiness as of the session start 12 min ago: a map behind HEAD is brought up to date by the next read call; harness_status asks now.",
             ]
         );
@@ -576,7 +633,12 @@ mod tests {
     fn ready_ones_are_one_line_and_the_rest_say_why() {
         let cfg = Config::builtin();
         let list = vec![
-            r("stele", Some(false), "empty", "0 documents indexed"),
+            r(
+                "stele",
+                Some(false),
+                "empty",
+                "0 documents indexed; first lookup builds it",
+            ),
             r("wikifier", Some(true), "ready", "40 files"),
             r("hub", Some(true), "ready", "2 agents"),
             r(
@@ -601,12 +663,12 @@ mod tests {
         );
         assert_eq!(
             lines[1],
-            "- stele: builds on first use (0 documents indexed); to build it now: stele_index"
+            "- stele: builds on first use (0 documents indexed; first lookup builds it); to build it now: stele_index"
         );
-        assert_eq!(lines[2], "- chisel: ready (stale): 12 files behind");
+        assert_eq!(lines[2], "- chisel: behind (stale): 12 files behind");
         assert_eq!(
             lines[3],
-            "- probatio: builds on first use (never analysed); to build it now: probatio_index"
+            "- probatio: not ready (missing): never analysed; fix: probatio_index"
         );
         assert!(lines[4].starts_with("- Too old to report readiness (upgrade to): trammel 4.6.0."));
         assert_eq!(lines.len(), 5);
@@ -617,7 +679,7 @@ mod tests {
         long.fix = Some(format!("chisel_update {}", "x ".repeat(120)));
         assert_eq!(
             ready_lines(&cfg, &[long])[0],
-            "- chisel: ready (stale): Behind by 12 files. (cut; harness_status gives the rest); fix: harness_status gives it"
+            "- chisel: behind (stale): Behind by 12 files. (cut; harness_status gives the rest); fix: harness_status gives it"
         );
         assert_eq!(
             made_on_first_write(&list),

@@ -653,12 +653,12 @@ mod tests {
             &all,
             "seed these faults and say which survive",
         );
-        assert_eq!(first_tool(&v), "probatio_mutate_patch");
+        assert_eq!(first_tool(&v), "probatio_seed_faults");
         let t = &v.get("tools").unwrap().as_array().unwrap()[0];
         assert!(t
             .get("how")
             .and_then(Value::as_str)
-            .is_some_and(|h| h.contains("faults: [{file, line, replacement}]")));
+            .is_some_and(|h| h.contains("faults: [{file, line, replacement")));
         // A route with no `how` adds none, and `also` tools carry none.
         let v = ask(&cfg, &tools, &all, "who breaks if I change this file");
         assert!(!v.to_json().contains("\"how\""), "{}", v.to_json());
@@ -708,7 +708,7 @@ mod tests {
                 "probatio_mutate_diff",
             ),
             ("find tests that cannot fail", "probatio_mutate_diff"),
-            ("does a test hold this fix", "probatio_mutate_patch"),
+            ("does a test hold this fix", "probatio_seed_faults"),
             ("take nothing on its word", "adsertio_claim"),
             ("state a result so it can be checked", "adsertio_claim"),
             (
@@ -742,7 +742,7 @@ mod tests {
         fewer.remove("probatio_mutate_diff");
         let v = ask(&cfg, &fewer, &all, "tests that cannot fail");
         assert!(!v.to_json().contains("\"probatio_mutate_diff\""));
-        // Faults seeded by hand go to mutate_patch's `faults` list.
+        // Faults seeded by hand go to probatio_seed_faults (with mutate_patch alongside).
         for q in [
             "seed these faults",
             "sed a fault in and run the narrow test",
@@ -751,7 +751,7 @@ mod tests {
             let first = v.get("tools").unwrap().as_array().unwrap()[0].clone();
             assert_eq!(
                 first.get("tool").and_then(Value::as_str),
-                Some("probatio_mutate_patch"),
+                Some("probatio_seed_faults"),
                 "{q}"
             );
         }

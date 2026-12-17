@@ -103,12 +103,19 @@ pub fn file_root_with(file: &Path, cwd: &Path, session: &Path, pinned: bool) -> 
     };
     let full = sanitize_windows_path(&base.join(file));
     let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
-    let mut found: Option<PathBuf> = None;
+    let mut found: Option<(PathBuf, bool)> = None;
     let mut at: Option<&Path> = Some(full.as_path());
     while let Some(p) = at {
         if p.is_dir() {
             if let Ok(c) = canonical(p) {
-                found = Some(c);
+                found = Some((c, true));
+                break;
+            }
+        } else if p.exists() {
+            // Canonicalise existing files too so Windows 8.3 short names
+            // (e.g. `POLICY~1.TOM`) and symlinks resolve to their real long name.
+            if let Ok(c) = canonical(p) {
+                found = Some((c, false));
                 break;
             }
         }
@@ -119,13 +126,18 @@ pub fn file_root_with(file: &Path, cwd: &Path, session: &Path, pinned: bool) -> 
         }
         at = p.parent();
     }
-    let Some(dir) = found else {
+    let Some((anchor, is_dir)) = found else {
         return (session.to_path_buf(), full);
     };
-    let mut path = dir.clone();
+    let mut path = anchor.clone();
     for c in rest.iter().rev() {
         path.push(c);
     }
+    let dir = if is_dir {
+        anchor
+    } else {
+        anchor.parent().unwrap_or(&anchor).to_path_buf()
+    };
     if pinned && dir.starts_with(session) {
         return (session.to_path_buf(), path);
     }

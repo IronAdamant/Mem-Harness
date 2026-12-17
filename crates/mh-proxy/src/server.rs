@@ -1540,6 +1540,21 @@ impl Shared {
                 version.unwrap_or_default()
             );
         }
+        // Ask `coordinationhub ready --json` if available: Hub 1.8+ reports
+        // `tools.groups_off` with the exact `enable` instruction.
+        if let (Some(root), Some(spec)) = (self.project.as_deref(), self.cfg.backend(seals::HUB)) {
+            if let Some((argv, env)) = mh_hooks::ready::command_for(&self.cfg, spec, root) {
+                let args: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
+                let res =
+                    mh_hooks::run_command_env(&argv[0], &args, root, Duration::from_secs(3), &env);
+                let rd = mh_hooks::ready::parse(seals::HUB, &argv[0], "", res);
+                if let Some((_, enable)) = rd.groups_off.iter().find(|(g, _)| g == "seals") {
+                    if !enable.is_empty() {
+                        return format!("the hub's seals group is switched off: {enable}");
+                    }
+                }
+            }
+        }
         let allow = self.project.as_deref().and_then(|root| {
             let md = mh_core::agents_md::read(root)?;
             mh_core::agents_md::allow_list(&md, mh_core::config::SEAL_HUB_AGENTS_NAME)
@@ -1940,8 +1955,10 @@ impl Shared {
         };
         if let Some(tool_name) = gate_tool {
             mh_hooks::gates::observe_proxy_result(
+                self.project.as_deref(),
                 self.data_dir.as_deref(),
                 tool_name,
+                args,
                 result_failed(v),
                 p.as_ref(),
             );
@@ -2240,6 +2257,11 @@ impl Shared {
             Some(root) => mh_hooks::ready::check(&self.cfg, root),
             None => Vec::new(),
         };
+        let probatio_reviewer_tools: Vec<(String, String)> = readiness
+            .iter()
+            .find(|r| r.backend == "probatio")
+            .map(|r| r.reviewer_tools.clone())
+            .unwrap_or_default();
         let names: Vec<&str> = self.backends().iter().map(|b| b.name()).collect();
         let (slots, counts, hidden, ignored, read_only, listing) = {
             let st = lock(&self.state);
@@ -2262,7 +2284,11 @@ impl Shared {
                 st.catalog.counts.clone(),
                 st.catalog.hidden.clone(),
                 st.catalog.ignored_disable.clone(),
-                st.catalog.read_only(&self.cfg, &names),
+                st.catalog.read_only_with_reviewer_tools(
+                    &self.cfg,
+                    &names,
+                    &probatio_reviewer_tools,
+                ),
                 st.catalog.listing_value(&self.cfg, &down),
             )
         };
@@ -2357,12 +2383,12 @@ impl Shared {
                         format!("v{ver} ({tool_count} tools): {}", r.summary),
                     ),
                     Some(r) => (
-                        mh_core::contract::ToolStatus::Pass,
+                        mh_core::contract::ToolStatus::NotRun,
                         format!("v{ver} ({tool_count} tools): {}", r.summary),
                     ),
                     None => (
-                        mh_core::contract::ToolStatus::Pass,
-                        format!("up v{ver} ({tool_count} tools)"),
+                        mh_core::contract::ToolStatus::NotRun,
+                        format!("up v{ver} ({tool_count} tools); readiness unknown"),
                     ),
                 },
             };
@@ -2425,6 +2451,18 @@ impl Shared {
                 ])
             })
             .collect();
+        let gate = self.project.as_deref().map(|proj| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let ctx = mh_hooks::verdict::Ctx {
+                project: proj,
+                harness: self.data_dir.as_deref(),
+                run: &mh_hooks::run_command,
+                now,
+            };
+            mh_hooks::verdict::status_value(&ctx)
+        });
         let mut out = Value::obj(vec![
             ("config", Value::str(self.cfg.source.clone())),
             ("tools", listing),
@@ -2451,6 +2489,9 @@ impl Shared {
             ("coordinator_non_ic", Value::Bool(self.cfg.brief.coordinator_non_ic)),
             ("native_tools", Value::int(self.native_defs.len() as i64)),
         ]);
+        if let Some(g) = gate {
+            out.set("gate", g);
+        }
         if let Some(line) = read_only.not_listed_line() {
             out.set("read_only_not_listed", Value::str(line));
         }

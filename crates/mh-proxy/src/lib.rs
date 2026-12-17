@@ -39,8 +39,22 @@ pub use text::{instructions, INSTRUCTIONS_MAX};
 /// proxy would expose it: for `mem-harness read-only-tools`, which lists
 /// the backends without serving.
 pub fn read_only(cfg: &Config, natives: &[NativeTool], backends: &[(&str, &[Value])]) -> ReadOnly {
+    read_only_with_reviewer_tools(cfg, natives, backends, &[])
+}
+
+/// [`read_only`] with live `reviewer_tools` from `probatio ready --json`.
+pub fn read_only_with_reviewer_tools(
+    cfg: &Config,
+    natives: &[NativeTool],
+    backends: &[(&str, &[Value])],
+    probatio_reviewer_tools: &[(String, String)],
+) -> ReadOnly {
     let names: Vec<&str> = backends.iter().map(|(n, _)| *n).collect();
-    catalog_of(cfg, natives, backends).read_only(cfg, &names)
+    catalog_of(cfg, natives, backends).read_only_with_reviewer_tools(
+        cfg,
+        &names,
+        probatio_reviewer_tools,
+    )
 }
 
 /// What the short list (`listed_tools`) makes of these backends' tools,

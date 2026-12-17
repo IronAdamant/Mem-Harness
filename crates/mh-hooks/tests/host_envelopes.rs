@@ -255,26 +255,26 @@ fn agy_camel_case_protojson_envelopes_all_nine_lifecycle_events() {
     );
     assert!(sub_s_msg.contains("r-9#rust-std"), "{sub_s_msg}");
 
-    // 5. SubagentStop (timedOut: true -> marks DISPOSED, returns {"decision":"allow"})
+    // 5. SubagentStop (timedOut: true -> returns {"decision":"allow"})
     let sub_stop = r#"{"conversationId":"agy-conv-7","hookEventName":"SubagentStop","subagentId":"s-42","subagentType":"scout","timedOut":true}"#;
     assert_eq!(
         run_agy_hook_with(&cfg, &dir, "subagent-stop", sub_stop, &deps).unwrap(),
         r#"{"decision":"allow"}"#
     );
 
-    // 6. PreToolUse (invoke_subagent resuming DISPOSED s-42) -> {"decision":"deny"}
-    let resume = r#"{"conversationId":"agy-conv-7","hookEventName":"PreToolUse","toolCall":{"id":"tc-2","name":"invoke_subagent","args":{"agentId":"s-42"}}}"#;
-    let resume_out =
-        mh_json::parse(&run_agy_hook_with(&cfg, &dir, "pre-tool", resume, &deps).unwrap()).unwrap();
+    // 6. PreToolUse (shell command trying to run `mem-harness gate waive`) -> {"decision":"deny"}
+    let waive = r#"{"conversationId":"agy-conv-7","hookEventName":"PreToolUse","toolCall":{"id":"tc-2","name":"run_command","args":{"CommandLine":"mem-harness gate waive --worktree . --base a --head b --reason ok"}}}"#;
+    let waive_out =
+        mh_json::parse(&run_agy_hook_with(&cfg, &dir, "pre-tool", waive, &deps).unwrap()).unwrap();
     assert_eq!(
-        resume_out.get("decision").and_then(Value::as_str),
+        waive_out.get("decision").and_then(Value::as_str),
         Some("deny")
     );
-    assert!(resume_out
+    assert!(waive_out
         .get("reason")
         .and_then(Value::as_str)
         .unwrap()
-        .contains("DISPOSED"));
+        .contains("person"));
 
     // 7. PreCompact -> injectSteps.systemMessage containing "## Not yet recorded"
     let pc_out = run_agy_hook_with(

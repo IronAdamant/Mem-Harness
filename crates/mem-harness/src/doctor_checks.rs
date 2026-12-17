@@ -34,12 +34,35 @@ fn mentions_mem_harness(text: &str) -> bool {
     low.contains("mem-harness") || low.contains("mem_harness")
 }
 
+/// Returns true only when a settings JSON file defines `hooks` entries that
+/// invoke `mem-harness`. A project `.claude/settings.local.json` that only
+/// allow-lists `mcp__mem-harness__*` under `permissions.allow` is NOT a
+/// shadow copy of hooks (code review finding 12).
+fn settings_json_shadows_hooks(rel: &str, text: &str) -> bool {
+    if !mentions_mem_harness(text) {
+        return false;
+    }
+    if rel.ends_with("hooks.json") {
+        return true;
+    }
+    if let Ok(v) = mh_json::parse(text.trim()) {
+        if v.as_object().is_some() {
+            return v
+                .get("hooks")
+                .is_some_and(|h| mentions_mem_harness(&h.to_json()));
+        }
+    }
+    // Malformed settings JSON: only flag if it looks like a hook command, not an MCP allow-list.
+    let low = text.to_ascii_lowercase();
+    low.contains("mem-harness hook") || low.contains("mem_harness hook")
+}
+
 /// Scan `project` for stale workspace-local hook/rule/plugin shadow copies
 /// that duplicate or override the active global `mem-harness` installation.
 pub fn find_shadow_copies(project: &Path) -> Vec<ShadowCopy> {
     let mut found = Vec::new();
 
-    // 1. Workspace-local hook settings files referencing mem-harness.
+    // 1. Workspace-local hook settings files referencing mem-harness hooks.
     const HOOK_CONFIGS: &[&str] = &[
         ".claude/settings.json",
         ".claude/settings.local.json",
@@ -51,7 +74,7 @@ pub fn find_shadow_copies(project: &Path) -> Vec<ShadowCopy> {
     for rel in HOOK_CONFIGS {
         let p = project.join(rel);
         if let Ok(text) = std::fs::read_to_string(&p) {
-            if mentions_mem_harness(&text) {
+            if settings_json_shadows_hooks(rel, &text) {
                 found.push(ShadowCopy {
                     path: (*rel).to_string(),
                     reason: "workspace-local hook config shadows the global mem-harness bundle; remove duplicate mem-harness hook entries here".into(),
@@ -180,10 +203,13 @@ pub fn build_doctor_ledger(
                     (st, format!("{}: {}", r.state, r.summary))
                 }
                 Some(r) => (
-                    ToolStatus::Pass,
+                    ToolStatus::NotRun,
                     format!("{tool_count} tools; {}", r.summary),
                 ),
-                None => (ToolStatus::Pass, format!("{tool_count} tools listed")),
+                None => (
+                    ToolStatus::NotRun,
+                    format!("{tool_count} tools listed; readiness unknown"),
+                ),
             }
         };
         entries.push(ToolLedgerEntry::new(&b.name, status, &evidence));
@@ -205,6 +231,41 @@ pub fn build_doctor_ledger(
     };
     entries.push(shadow_entry);
     entries
+}
+
+/// Check `~/.claude/settings.json` (read-only) for a `mem-harness` `PreToolUse`
+/// entry whose matcher is missing any of `Agent`, `Task`, or `SendMessage`
+/// (code review finding 6). Returns a warning with the exact matcher snippet to
+/// ask the owner to paste; never edits any settings file.
+pub fn check_claude_pre_tool_matcher(home: Option<&Path>) -> Option<String> {
+    let settings = home?.join(".claude").join("settings.json");
+    let text = std::fs::read_to_string(&settings).ok()?;
+    let v = mh_json::parse(text.trim()).ok()?;
+    let pre = v.get("hooks")?.get("PreToolUse")?.as_array()?;
+    let mut saw_mh = false;
+    let mut missing: Vec<&str> = Vec::new();
+    for entry in pre {
+        if !mentions_mem_harness(&entry.to_json()) {
+            continue;
+        }
+        saw_mh = true;
+        let matcher = entry.get("matcher").and_then(Value::as_str).unwrap_or("");
+        let parts: Vec<&str> = matcher.split('|').map(str::trim).collect();
+        for need in ["Agent", "Task", "SendMessage"] {
+            if !parts.contains(&need) && !missing.contains(&need) {
+                missing.push(need);
+            }
+        }
+    }
+    if !saw_mh || missing.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "warn hooks     {} PreToolUse matcher for mem-harness is missing {}; reviewer dispatch gate will not fire until updated to: \"matcher\": \"{}\"",
+        settings.display(),
+        missing.join(", "),
+        mh_hooks::hub::GATE_MATCHER
+    ))
 }
 
 #[cfg(test)]
@@ -262,6 +323,44 @@ mod tests {
                 ".gemini/hooks/mem-harness-pre.sh",
             ]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_local_allow_list_only_is_not_a_shadow_copy_and_matcher_warning_fires() {
+        let dir = tmp("finding12-6");
+        std::fs::create_dir_all(dir.join(".claude")).unwrap();
+        // Finding 12: allow-listing mcp__mem-harness__* in settings.local.json is NOT a shadow copy.
+        std::fs::write(
+            dir.join(".claude/settings.local.json"),
+            r#"{"permissions":{"allow":["mcp__mem-harness__*"]}}"#,
+        )
+        .unwrap();
+        assert!(find_shadow_copies(&dir).is_empty());
+
+        // Finding 6: PreToolUse matcher missing Agent|Task|SendMessage is flagged with exact snippet.
+        std::fs::write(
+            dir.join(".claude/settings.json"),
+            r#"{"hooks":{"PreToolUse":[{"matcher":"Write|Edit|MultiEdit|NotebookEdit","hooks":[{"type":"command","command":"mem-harness hook pre-tool"}]}]}}"#,
+        )
+        .unwrap();
+        let warn =
+            check_claude_pre_tool_matcher(Some(&dir)).expect("must warn on missing dispatch tools");
+        assert!(
+            warn.contains("Agent, Task, SendMessage") && warn.contains(mh_hooks::hub::GATE_MATCHER),
+            "{warn}"
+        );
+
+        // Updated matcher produces no warning.
+        std::fs::write(
+            dir.join(".claude/settings.json"),
+            format!(
+                r#"{{"hooks":{{"PreToolUse":[{{"matcher":"{}","hooks":[{{"type":"command","command":"mem-harness hook pre-tool"}}]}}]}}}}"#,
+                mh_hooks::hub::GATE_MATCHER
+            ),
+        )
+        .unwrap();
+        assert!(check_claude_pre_tool_matcher(Some(&dir)).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

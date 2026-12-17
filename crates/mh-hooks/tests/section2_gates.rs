@@ -176,9 +176,9 @@ fn non_ic_coordinator_mode_denies_coordinator_writes_but_allows_builders() {
 }
 
 #[test]
-fn subagent_stop_flags_shell_mutated_out_of_scope_write_set_fail_closed() {
-    let repo = init_git_repo("writeset");
-    let aux = tmp_dir("writeset-state");
+fn subagent_stop_blames_only_own_writes_releases_on_retry_and_reports_others() {
+    let repo = init_git_repo("own-writes");
+    let aux = tmp_dir("own-writes-state");
     let mut cfg = Config::builtin();
     cfg.brief.command_timeout_s = 5;
     cfg.brief.save_handbacks = false;
@@ -197,124 +197,177 @@ fn subagent_stop_flags_shell_mutated_out_of_scope_write_set_fail_closed() {
         now: 1_000_000,
     };
 
-    let start_in = r#"{"session_id":"s1","agent_id":"b7","agent_type":"builder","write_set":["src/parser/*"]}"#;
-    let _ = run_hook_with(&cfg, &repo, "subagent-start", start_in, &deps).unwrap();
-
-    // Mutate an in-scope file -> SubagentStop must pass cleanly.
-    std::fs::write(
-        repo.join("src/parser/lib.rs"),
-        "pub fn parse() { /* ok */ }\n",
-    )
-    .unwrap();
-    let stop_in = r#"{"session_id":"s1","agent_id":"b7","agent_type":"builder","last_assistant_message":"Done."}"#;
+    // 1. No baseline taken -> never blocks even when protected file is dirty.
+    std::fs::write(repo.join("ci/gate/policy.toml"), "strict = false\n").unwrap();
+    let stop_no_base = r#"{"session_id":"s1","agent_id":"b0","agent_type":"builder","last_assistant_message":"Done."}"#;
     assert_eq!(
-        run_hook_with(&cfg, &repo, "subagent-stop", stop_in, &deps).unwrap(),
+        run_hook_with(&cfg, &repo, "subagent-stop", stop_no_base, &deps).unwrap(),
         "{}"
     );
+    std::fs::write(repo.join("ci/gate/policy.toml"), "strict = true\n").unwrap();
 
-    // Start a second builder with narrow write_set and simulate shell writes outside scope + protected file.
-    let start_in2 = r#"{"session_id":"s1","agent_id":"b8","agent_type":"builder","write_set":["src/parser/*"]}"#;
-    let _ = run_hook_with(&cfg, &repo, "subagent-start", start_in2, &deps).unwrap();
-    std::fs::write(
-        repo.join("src/auth/jwt.rs"),
-        "pub fn verify() { /* hacked */ }\n",
-    )
-    .unwrap();
+    // 2. Someone else edits a protected file while b1 runs -> NOT charged to b1, reported to lead.
+    let start_b1 = r#"{"session_id":"s1","agent_id":"b1","agent_type":"builder"}"#;
+    let _ = run_hook_with(&cfg, &repo, "subagent-start", start_b1, &deps).unwrap();
     std::fs::write(repo.join("ci/gate/policy.toml"), "strict = false\n").unwrap();
+    let stop_b1 = r#"{"session_id":"s1","agent_id":"b1","agent_type":"builder","last_assistant_message":"Done."}"#;
+    assert_eq!(
+        run_hook_with(&cfg, &repo, "subagent-stop", stop_b1, &deps).unwrap(),
+        "{}",
+        "someone else's edit must not block b1"
+    );
+    let news = mh_hooks::handback::take_lead_news(&deps.state, "s1").join("\n");
+    assert!(
+        news.contains("ci/gate/policy.toml") && news.contains("not written by its own tool calls"),
+        "{news}"
+    );
 
-    let stop_in2 = r#"{"session_id":"s1","agent_id":"b8","agent_type":"builder","last_assistant_message":"Done."}"#;
-    let out = run_hook_with(&cfg, &repo, "subagent-stop", stop_in2, &deps).unwrap();
+    // 3. b2's OWN PostToolUse edit touches a protected file -> blocks once, then releases on stop_hook_active.
+    std::fs::write(repo.join("ci/gate/policy.toml"), "strict = true\n").unwrap();
+    let start_b2 = r#"{"session_id":"s1","agent_id":"b2","agent_type":"builder"}"#;
+    let _ = run_hook_with(&cfg, &repo, "subagent-start", start_b2, &deps).unwrap();
+    std::fs::write(repo.join("ci/gate/policy.toml"), "strict = false\n").unwrap();
+    let post_b2 = format!(
+        r#"{{"session_id":"s1","agent_id":"b2","agent_type":"builder","cwd":{},"tool_name":"Write","tool_input":{{"file_path":"ci/gate/policy.toml"}}}}"#,
+        Value::str(repo.to_string_lossy()).to_json()
+    );
+    let _ = run_hook_with(&cfg, &repo, "post-tool", &post_b2, &deps).unwrap();
+    let stop_b2 = r#"{"session_id":"s1","agent_id":"b2","agent_type":"builder","last_assistant_message":"Done."}"#;
+    let out = run_hook_with(&cfg, &repo, "subagent-stop", stop_b2, &deps).unwrap();
     let v = mh_json::parse(&out).unwrap();
     assert_eq!(
         v.get("decision").and_then(Value::as_str),
         Some("block"),
         "{out}"
     );
-    let reason = v.get("reason").and_then(Value::as_str).unwrap();
-    assert!(reason.contains("src/auth/jwt.rs"), "{reason}");
-    assert!(reason.contains("ci/gate/policy.toml"), "{reason}");
-    assert!(reason.contains("brief.protected"), "{reason}");
-    assert!(reason.contains("out-of-scope write_set"), "{reason}");
+    assert!(v
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap()
+        .contains("ci/gate/policy.toml"));
+
+    // Retry with stop_hook_active: true releases cleanly.
+    let retry_b2 = r#"{"session_id":"s1","agent_id":"b2","agent_type":"builder","stop_hook_active":true,"last_assistant_message":"Done."}"#;
+    assert_eq!(
+        run_hook_with(&cfg, &repo, "subagent-stop", retry_b2, &deps).unwrap(),
+        "{}"
+    );
 
     let _ = std::fs::remove_dir_all(&repo);
     let _ = std::fs::remove_dir_all(&aux);
 }
 
 #[test]
-fn mechanical_critic_short_circuit_and_disposed_session_tracking() {
-    let dir = tmp_dir("critic-disposed");
+fn per_diff_reviewer_gate_blocks_only_red_diff_and_clears_on_waiver_or_new_head() {
+    let repo = init_git_repo("per-diff-gate");
+    let aux = tmp_dir("per-diff-state");
     let mut cfg = Config::builtin();
     cfg.brief_sections.clear();
     cfg.brief.save_handbacks = false;
     cfg.brief.quiet_minutes = 0;
+    cfg.brief.praxis_mode = "off".into();
+    cfg.backends.retain(|b| b.name == "chisel");
+
+    let base_out = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    let base = String::from_utf8_lossy(&base_out.stdout).trim().to_string();
+    std::fs::write(
+        repo.join("src/parser/lib.rs"),
+        "#[ignore]\npub fn parse() {}\n",
+    )
+    .unwrap();
+    git_ok(&repo, &["add", "."]);
+    git_ok(&repo, &["commit", "-q", "-m", "add-skip"]);
+    let head_out = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    let head = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
 
     let ready = |_: &Config, _: &Path| Vec::<Readiness>::new();
     let deps = Deps {
-        run: &no_cmd,
+        run: &mh_hooks::run_command,
         ready: &ready,
-        harness: Some(dir.join("_harness")),
-        state: dir.join("_state"),
+        harness: Some(aux.join("_harness")),
+        state: aux.join("_state"),
         feed: &no_feed,
-        now: 1_000_000,
+        now: 1_700_000_000,
     };
 
-    // 1. Observe red mechanical gate from trammel_verify_step in PostToolUse.
-    let fail_gate = r#"{"session_id":"s9","tool_name":"mcp__mem-harness__trammel_verify_step","tool_response":{"passed":false,"error":"cargo test failed"}}"#;
+    // 1. Record Chisel diff_impact with real added suppression (finalized chisel 09:05 shape).
+    let repo_s = repo.to_string_lossy().replace('\\', "/");
+    let post = format!(
+        r##"{{"session_id":"s9","tool_name":"mcp__mem-harness__chisel_diff_impact","tool_response":{{"checkout":"{repo_s}","base_ref":"{base}","head":"{head}","suppressions":[{{"file":"src/parser/lib.rs","line":1,"kind":"test_skip","text":"#[ignore]"}}],"allows_with_reason":[{{"file":"src/parser/lib.rs","line":2,"kind":"lint_allow","text":"#[allow(dead_code, reason = \"ok\")]"}}]}}}}"##
+    );
     assert_eq!(
-        run_hook_with(&cfg, &dir, "post-tool", fail_gate, &deps).unwrap(),
+        run_hook_with(&cfg, &repo, "post-tool", &post, &deps).unwrap(),
         "{}"
     );
-    assert_eq!(mh_hooks::gates::critic_invocations(&deps.state, "s9"), 0);
 
-    // PreToolUse blocks critic dispatch while red.
-    let dispatch =
-        r#"{"session_id":"s9","tool_name":"Agent","tool_input":{"subagent_type":"critic"}}"#;
-    let denied = run_hook_with(&cfg, &dir, "pre-tool", dispatch, &deps).unwrap();
+    // PreToolUse blocks critic on THIS diff with full evidence (and no fake critic_invocations).
+    let dispatch = format!(
+        r#"{{"session_id":"s9","tool_name":"Agent","tool_input":{{"subagent_type":"critic","prompt":"Review {repo_s} {base}..{head}"}}}}"#
+    );
+    let denied = run_hook_with(&cfg, &repo, "pre-tool", &dispatch, &deps).unwrap();
     assert!(
         denied.contains(r#""permissionDecision":"deny""#),
         "{denied}"
     );
-    assert!(denied.contains("critic_invocations == 0"), "{denied}");
+    assert!(
+        denied.contains("src/parser/lib.rs:1") && !denied.contains("critic_invocations"),
+        "{denied}"
+    );
 
-    // SubagentStart short-circuits critic directly and keeps critic_invocations == 0.
-    let start_critic = r#"{"session_id":"s9","agent_id":"c1","agent_type":"critic"}"#;
-    let sc = ctx(&run_hook_with(&cfg, &dir, "subagent-start", start_critic, &deps).unwrap());
-    assert!(sc.contains("critic_invocations == 0"), "{sc}");
-    assert_eq!(mh_hooks::gates::critic_invocations(&deps.state, "s9"), 0);
+    // SubagentStart on this diff also stops with full evidence.
+    let start_critic = format!(
+        r#"{{"session_id":"s9","agent_id":"c1","agent_type":"critic","prompt":"Review {repo_s} {base}..{head}"}}"#
+    );
+    let sc = ctx(&run_hook_with(&cfg, &repo, "subagent-start", &start_critic, &deps).unwrap());
+    assert!(
+        sc.contains("src/parser/lib.rs:1") && !sc.contains("critic_invocations"),
+        "{sc}"
+    );
 
-    // 2. Mechanical gate turns green -> critic allowed & invocation counted.
-    let pass_gate = r#"{"session_id":"s9","tool_name":"mcp__mem-harness__trammel_verify_step","tool_response":{"passed":true}}"#;
-    let _ = run_hook_with(&cfg, &dir, "post-tool", pass_gate, &deps).unwrap();
+    // Critic on an unrelated task (no diff range) is NOT blocked.
+    let other_critic = r#"{"session_id":"s9","tool_name":"Agent","tool_input":{"subagent_type":"critic","prompt":"Review architecture prose"}}"#;
     assert_eq!(
-        run_hook_with(&cfg, &dir, "pre-tool", dispatch, &deps).unwrap(),
+        run_hook_with(&cfg, &repo, "pre-tool", other_critic, &deps).unwrap(),
         "{}"
     );
-    let ok_critic = ctx(&run_hook_with(&cfg, &dir, "subagent-start", start_critic, &deps).unwrap());
-    assert!(ok_critic.contains("## Role card (critic)"), "{ok_critic}");
-    assert!(ok_critic.contains("UNTRUSTED INPUT"), "{ok_critic}");
-    assert_eq!(mh_hooks::gates::critic_invocations(&deps.state, "s9"), 1);
 
-    // 3. Timed-out subagent stop marks agent DISPOSED; resume is denied.
-    let timed_out =
-        r#"{"session_id":"s9","agent_id":"b-crash","agent_type":"builder","timed_out":true}"#;
-    let _ = run_hook_with(&cfg, &dir, "subagent-stop", timed_out, &deps).unwrap();
-    let resume = r#"{"session_id":"s9","tool_name":"Agent","tool_input":{"resume":"b-crash"}}"#;
-    let deny_resume = run_hook_with(&cfg, &dir, "pre-tool", resume, &deps).unwrap();
-    assert!(
-        deny_resume.contains(r#""permissionDecision":"deny""#),
-        "{deny_resume}"
+    // Shell call running `mem-harness gate waive` is denied by PreToolUse.
+    let shell_waive = format!(
+        r#"{{"session_id":"s9","tool_name":"Bash","tool_input":{{"command":"mem-harness gate waive --worktree \"{repo_s}\" --base {base} --head {head} --reason agent-trying"}}}}"#
     );
-    assert!(deny_resume.contains("DISPOSED"), "{deny_resume}");
-
-    let start_disposed = r#"{"session_id":"s9","agent_id":"b-crash","agent_type":"builder"}"#;
-    let stop_msg =
-        ctx(&run_hook_with(&cfg, &dir, "subagent-start", start_disposed, &deps).unwrap());
+    let denied_shell = run_hook_with(&cfg, &repo, "pre-tool", &shell_waive, &deps).unwrap();
     assert!(
-        stop_msg.contains("DISPOSED") && stop_msg.contains("never be resumed"),
-        "{stop_msg}"
+        denied_shell.contains(r#""permissionDecision":"deny""#),
+        "{denied_shell}"
     );
 
-    let _ = std::fs::remove_dir_all(&dir);
+    // 2. Person waiver clears the gate for this diff.
+    let vctx = mh_hooks::verdict::Ctx {
+        project: &repo,
+        harness: deps.harness.as_deref(),
+        run: deps.run,
+        now: deps.now,
+    };
+    let (w, covered) =
+        mh_hooks::verdict::waive(&vctx, &repo, &base, &head, "known flake", "alice").unwrap();
+    assert!(covered.is_some());
+    assert_eq!(w.by, "alice");
+    assert_eq!(
+        run_hook_with(&cfg, &repo, "pre-tool", &dispatch, &deps).unwrap(),
+        "{}",
+        "waived diff must allow critic"
+    );
+
+    let _ = std::fs::remove_dir_all(&repo);
+    let _ = std::fs::remove_dir_all(&aux);
 }
 
 #[test]
@@ -380,7 +433,7 @@ fn verification_contract_injected_identically_into_builder_and_critic() {
 }
 
 #[test]
-fn zero_token_root_activation_and_two_phase_closure_warning() {
+fn conditional_activation_delivers_lead_news_and_wikifier_has_no_contradictory_note() {
     let repo = init_git_repo("zero-token");
     let mut cfg = Config::builtin();
     cfg.brief.command_timeout_s = 5;
@@ -395,7 +448,7 @@ fn zero_token_root_activation_and_two_phase_closure_warning() {
         now: 1_000_000,
     };
 
-    // Non-coding prompt emits 0 tokens ({}) on session-start and prompt-submit.
+    // Non-coding prompt emits 0 tokens ({}) when there is NO pending news.
     let qa = r#"{"session_id":"s1","prompt":"What is the capital of France?"}"#;
     assert_eq!(
         run_hook_with(&cfg, &repo, "session-start", qa, &deps).unwrap(),
@@ -406,6 +459,12 @@ fn zero_token_root_activation_and_two_phase_closure_warning() {
         "{}"
     );
 
+    // Code review finding 7: pending lead news MUST be delivered even on non-coding prompts.
+    mh_hooks::handback::tell_lead(&deps.state, "s1", "- builder-1 handed back");
+    let ask_status = r#"{"session_id":"s1","prompt":"what happened to the other agents?"}"#;
+    let delivered = ctx(&run_hook_with(&cfg, &repo, "prompt-submit", ask_status, &deps).unwrap());
+    assert!(delivered.contains("builder-1 handed back"), "{delivered}");
+
     // Coding prompt activates normally on session-start.
     let code = r#"{"session_id":"s1","prompt":"Fix the parser bug in src/parser/lib.rs"}"#;
     let active = run_hook_with(&cfg, &repo, "session-start", code, &deps).unwrap();
@@ -414,7 +473,7 @@ fn zero_token_root_activation_and_two_phase_closure_warning() {
         "{active}"
     );
 
-    // Two-Phase Closure: dirty product file + wikifier_record_change emits warning.
+    // Code review finding 11: wikifier_record_change no longer contradicts Wikifier with commit warning.
     std::fs::write(
         repo.join("src/parser/lib.rs"),
         "pub fn parse() { /* uncommitted */ }\n",
@@ -423,174 +482,60 @@ fn zero_token_root_activation_and_two_phase_closure_warning() {
     let sync = r#"{"session_id":"s1","tool_name":"mcp__mem-harness__wikifier_record_change"}"#;
     let warn = ctx(&run_hook_with(&cfg, &repo, "post-tool", sync, &deps).unwrap());
     assert!(
-        warn.contains("Two-Phase Closure") && warn.contains("Phase 1"),
-        "{warn}"
+        !warn.contains("Two-Phase Closure"),
+        "wikifier_record_change must not emit contradictory commit note: {warn}"
     );
 
     let _ = std::fs::remove_dir_all(&repo);
 }
 
 #[test]
-fn real_trammel_verify_step_clears_red_gate_and_non_fail_ledger_sets_red() {
-    let dir = tmp_dir("real-trammel");
+fn parent_folder_session_enforces_child_repo_protected_files() {
+    let parent = tmp_dir("parent-prot");
+    let child = parent.join("repo-a");
+    std::fs::create_dir_all(child.join(".git")).unwrap();
+    std::fs::create_dir_all(child.join(".mem-harness")).unwrap();
+    std::fs::create_dir_all(child.join("ci").join("gate")).unwrap();
+    std::fs::write(
+        child.join(".mem-harness/harness.json"),
+        r#"{"brief":{"protected":["ci/gate/*.toml"]}}"#,
+    )
+    .unwrap();
+    std::fs::write(child.join("ci/gate/policy.toml"), "strict = true\n").unwrap();
+
+    // Session started in `parent` (which has NO brief.protected of its own).
     let mut cfg = Config::builtin();
-    cfg.brief_sections.clear();
-    cfg.brief.save_handbacks = false;
-    cfg.brief.quiet_minutes = 0;
+    cfg.backends.retain(|b| b.name != "hub");
+    assert!(cfg.brief.protected.is_empty());
 
     let ready = |_: &Config, _: &Path| Vec::<Readiness>::new();
     let deps = Deps {
         run: &no_cmd,
         ready: &ready,
-        harness: Some(dir.join("_harness")),
-        state: dir.join("_state"),
+        harness: Some(parent.join("_harness")),
+        state: parent.join("_state"),
         feed: &no_feed,
         now: 1_000_000,
     };
 
-    let critic_dispatch =
-        r#"{"session_id":"s-tr","tool_name":"Agent","tool_input":{"subagent_type":"critic"}}"#;
-
-    // 1. Real trammel-mcp.exe failing verify_step JSON (content + structuredContent).
-    let trammel_fail = r#"{"session_id":"s-tr","tool_name":"mcp__mem-harness__trammel_verify_step","tool_response":{"content":[{"type":"text","text":"{\"status\":\"failed\",\"success\":false,\"summary\":\"FAIL python -m unittest\",\"test_counts\":{\"executed\":0,\"failed\":0,\"passed\":0,\"skipped\":0},\"tool_ledger\":[{\"evidence\":\"0 executed (0 passed, 0 failed, 0 skipped; unittest)\",\"status\":\"FAIL\",\"tool\":\"python -m unittest\"}]}"}],"isError":false,"structuredContent":{"copy":{"files_written":1},"elapsed_s":0.3,"evidence":"trammel:.trammel/store#plan-1/step-1","left_behind":{"created":0,"deleted":0,"modified":0},"output":"","preflight":{"issues":[],"ok":true},"receipt":{"at":1797199679.3,"id":1,"plan_id":1,"tree":"commit 71fe656 (clean)"},"score":0,"source":"working_tree","static_analysis":{"confidence":1,"edited_files":[],"warnings":[]},"status":"failed","success":false,"summary":"FAIL python -m unittest","test_counts":{"executed":0,"failed":0,"passed":0,"runner":"unittest","skipped":0},"timeout_s":300,"tool_ledger":[{"evidence":"0 executed (0 passed, 0 failed, 0 skipped; unittest)","status":"FAIL","tool":"python -m unittest"}],"trace":"NO TESTS RAN\n","truncated":false}}}"#;
-    let _ = run_hook_with(&cfg, &dir, "post-tool", trammel_fail, &deps).unwrap();
-    let denied = run_hook_with(&cfg, &dir, "pre-tool", critic_dispatch, &deps).unwrap();
+    let target = child.join("ci").join("gate").join("policy.toml");
+    let edit = Value::obj(vec![
+        ("session_id", Value::str("s-parent")),
+        ("cwd", Value::str(parent.to_string_lossy())),
+        ("tool_name", Value::str("Edit")),
+        (
+            "tool_input",
+            Value::obj(vec![("file_path", Value::str(target.to_string_lossy()))]),
+        ),
+    ])
+    .to_json();
+    let out = run_hook_with(&cfg, &parent, "pre-tool", &edit, &deps).unwrap();
     assert!(
-        denied.contains(r#""permissionDecision":"deny""#),
-        "real failing trammel output must set gate red: {denied}"
+        out.contains(r#""permissionDecision":"deny""#) && out.contains("ci/gate/policy.toml"),
+        "child repo brief.protected must apply from parent folder: {out}"
     );
 
-    // 2. Real trammel-mcp.exe passing verify_step JSON MUST clear the red gate.
-    let trammel_pass = r#"{"session_id":"s-tr","tool_name":"mcp__mem-harness__trammel_verify_step","tool_response":{"content":[{"type":"text","text":"{\"status\":\"completed\",\"success\":true,\"summary\":\"PASS python -m unittest\",\"test_counts\":{\"executed\":1,\"failed\":0,\"passed\":1,\"skipped\":0},\"tool_ledger\":[{\"evidence\":\"1 executed (1 passed, 0 failed, 0 skipped; unittest)\",\"status\":\"PASS\",\"tool\":\"python -m unittest\"}]}"}],"isError":false,"structuredContent":{"copy":{"files_written":1},"elapsed_s":0.3,"evidence":"trammel:.trammel/store#plan-1/step-2","left_behind":{"created":0,"deleted":0,"modified":0},"output":"","preflight":{"issues":[],"ok":true},"receipt":{"at":1797199688.9,"id":2,"plan_id":1,"tree":"commit 2376b96 (clean)"},"score":1,"source":"working_tree","static_analysis":{"confidence":1,"edited_files":[],"warnings":[]},"status":"completed","success":true,"summary":"PASS python -m unittest","test_counts":{"executed":1,"failed":0,"passed":1,"runner":"unittest","skipped":0},"timeout_s":300,"tool_ledger":[{"evidence":"1 executed (1 passed, 0 failed, 0 skipped; unittest)","status":"PASS","tool":"python -m unittest"}],"trace":"Ran 1 test\nOK\n","truncated":false}}}"#;
-    let _ = run_hook_with(&cfg, &dir, "post-tool", trammel_pass, &deps).unwrap();
-    assert_eq!(
-        run_hook_with(&cfg, &dir, "pre-tool", critic_dispatch, &deps).unwrap(),
-        "{}",
-        "real passing trammel verify_step must clear the red gate"
-    );
-
-    // 3. success: false MUST set the gate red even when tool_ledger uses NOT_INSTALLED / UNSUPPORTED_ENV / NOT_RUN.
-    for non_fail_status in ["NOT_INSTALLED", "UNSUPPORTED_ENV", "NOT_RUN"] {
-        let payload = format!(
-            r#"{{"session_id":"s-tr","tool_name":"mcp__mem-harness__trammel_verify_step","tool_response":{{"success":false,"status":"completed","summary":"oracle unavailable","tool_ledger":[{{"tool":"pytest","status":"{non_fail_status}","evidence":"missing"}}]}}}}"#
-        );
-        let _ = run_hook_with(&cfg, &dir, "post-tool", &payload, &deps).unwrap();
-        let d = run_hook_with(&cfg, &dir, "pre-tool", critic_dispatch, &deps).unwrap();
-        assert!(
-            d.contains(r#""permissionDecision":"deny""#),
-            "success:false with {non_fail_status} ledger must set gate red: {d}"
-        );
-        // Clear again with real passing Trammel JSON.
-        let _ = run_hook_with(&cfg, &dir, "post-tool", trammel_pass, &deps).unwrap();
-        assert_eq!(
-            run_hook_with(&cfg, &dir, "pre-tool", critic_dispatch, &deps).unwrap(),
-            "{}"
-        );
-    }
-
-    // 4. Real chisel-mcp.exe record_result JSON wraps passed inside result.{passed}.
-    let chisel_fail = r#"{"session_id":"s-tr","tool_name":"mcp__mem-harness__chisel_record_result","tool_response":{"content":[{"type":"text","text":"{\"result\":{\"test_id\":\"t1\",\"passed\":false,\"recorded\":true},\"next_steps\":[]}"}]}}"#;
-    let _ = run_hook_with(&cfg, &dir, "post-tool", chisel_fail, &deps).unwrap();
-    let d2 = run_hook_with(&cfg, &dir, "pre-tool", critic_dispatch, &deps).unwrap();
-    assert!(d2.contains(r#""permissionDecision":"deny""#), "{d2}");
-
-    let chisel_pass = r#"{"session_id":"s-tr","tool_name":"mcp__mem-harness__chisel_record_result","tool_response":{"content":[{"type":"text","text":"{\"result\":{\"test_id\":\"t1\",\"passed\":true,\"recorded\":true},\"next_steps\":[]}"}]}}"#;
-    let _ = run_hook_with(&cfg, &dir, "post-tool", chisel_pass, &deps).unwrap();
-    assert_eq!(
-        run_hook_with(&cfg, &dir, "pre-tool", critic_dispatch, &deps).unwrap(),
-        "{}"
-    );
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn harness_call_and_call_mcp_tool_enforce_gates_and_two_phase_closure() {
-    let repo = init_git_repo("wrap-unwrap");
-    let mut cfg = Config::builtin();
-    cfg.brief_sections.clear();
-    cfg.brief.command_timeout_s = 5;
-    cfg.brief.save_handbacks = false;
-    cfg.brief.quiet_minutes = 0;
-
-    let ready = |_: &Config, _: &Path| Vec::<Readiness>::new();
-    let deps = Deps {
-        run: &mh_hooks::run_command,
-        ready: &ready,
-        harness: Some(repo.join("_harness")),
-        state: repo.join("_state"),
-        feed: &no_feed,
-        now: 1_000_000,
-    };
-
-    let critic_dispatch =
-        r#"{"session_id":"s-hc","tool_name":"Agent","tool_input":{"subagent_type":"critic"}}"#;
-
-    // 1. Claude mcp__mem-harness__harness_call -> trammel_verify_step fail sets red.
-    let hc_fail = r#"{"session_id":"s-hc","tool_name":"mcp__mem-harness__harness_call","tool_input":{"tool":"trammel_verify_step","arguments":{"ref":"HEAD"}},"tool_response":{"success":false,"status":"failed","summary":"cargo test failed"}}"#;
-    let _ = run_hook_with(&cfg, &repo, "post-tool", hc_fail, &deps).unwrap();
-    let deny = run_hook_with(&cfg, &repo, "pre-tool", critic_dispatch, &deps).unwrap();
-    assert!(
-        deny.contains(r#""permissionDecision":"deny""#),
-        "harness_call failing trammel_verify_step must block critic: {deny}"
-    );
-
-    // 2. Claude mcp__mem-harness__harness_call -> trammel_verify_step pass clears red.
-    let hc_pass = r#"{"session_id":"s-hc","tool_name":"mcp__mem-harness__harness_call","tool_input":{"tool":"trammel_verify_step","arguments":{"ref":"HEAD"}},"tool_response":{"success":true,"status":"completed","tool_ledger":[{"status":"PASS"}]}}"#;
-    let _ = run_hook_with(&cfg, &repo, "post-tool", hc_pass, &deps).unwrap();
-    assert_eq!(
-        run_hook_with(&cfg, &repo, "pre-tool", critic_dispatch, &deps).unwrap(),
-        "{}"
-    );
-
-    // 3. Nested call_mcp_tool -> harness_call -> chisel_diff_impact with suppressions sets red.
-    let nested_supp = r##"{"session_id":"s-hc","tool_name":"call_mcp_tool","tool_input":{"ServerName":"mem-harness","ToolName":"harness_call","Arguments":{"tool":"chisel_diff_impact","arguments":{}}},"tool_response":{"result":{"suppressions":["#[ignore]"]}}}"##;
-    let _ = run_hook_with(&cfg, &repo, "post-tool", nested_supp, &deps).unwrap();
-    let deny2 = run_hook_with(&cfg, &repo, "pre-tool", critic_dispatch, &deps).unwrap();
-    assert!(deny2.contains(r#""permissionDecision":"deny""#), "{deny2}");
-
-    // 4. Two-Phase Closure warning fires through both harness_call and nested call_mcp_tool.
-    std::fs::write(
-        repo.join("src/parser/lib.rs"),
-        "pub fn parse() { /* dirty */ }\n",
-    )
-    .unwrap();
-    let hc_wiki = r#"{"session_id":"s-hc","tool_name":"mcp__mem-harness__harness_call","tool_input":{"tool":"wikifier_record_change","arguments":{"path":"src/parser/lib.rs"}}}"#;
-    let warn1 = ctx(&run_hook_with(&cfg, &repo, "post-tool", hc_wiki, &deps).unwrap());
-    assert!(
-        warn1.contains("Two-Phase Closure") && warn1.contains("Phase 1"),
-        "harness_call wikifier_record_change must warn: {warn1}"
-    );
-
-    let nested_wiki = r#"{"session_id":"s-hc","tool_name":"call_mcp_tool","tool_input":{"ToolName":"harness_call","Arguments":{"tool":"wikifier_record_changes","arguments":{}}}}"#;
-    let warn2 = ctx(&run_hook_with(&cfg, &repo, "post-tool", nested_wiki, &deps).unwrap());
-    assert!(
-        warn2.contains("Two-Phase Closure"),
-        "call_mcp_tool -> harness_call wikifier_record_changes must warn: {warn2}"
-    );
-
-    // 5. AGY PostToolUse forwards toolCall.args for harness_call so gates & Two-Phase Closure work under AGY too.
-    let agy_post_fail = r#"{"conversationId":"agy-hc","hookEventName":"PostToolUse","toolCall":{"id":"t1","name":"harness_call","args":{"tool":"trammel_verify_step","arguments":{}}},"toolResponse":{"success":false,"status":"failed","summary":"tests failed"}}"#;
-    let _ =
-        mh_hooks::agy::run_agy_hook_with(&cfg, &repo, "post-tool", agy_post_fail, &deps).unwrap();
-    let agy_critic = r#"{"conversationId":"agy-hc","hookEventName":"PreToolUse","toolCall":{"id":"t2","name":"invoke_subagent","args":{"subagent_type":"critic"}}}"#;
-    let agy_deny =
-        mh_hooks::agy::run_agy_hook_with(&cfg, &repo, "pre-tool", agy_critic, &deps).unwrap();
-    assert!(agy_deny.contains(r#""decision":"deny""#), "{agy_deny}");
-
-    let agy_wiki = r#"{"conversationId":"agy-hc","hookEventName":"PostToolUse","toolCall":{"id":"t3","name":"harness_call","args":{"tool":"wikifier_record_change","arguments":{}}}}"#;
-    let _ = mh_hooks::agy::run_agy_hook_with(&cfg, &repo, "post-tool", agy_wiki, &deps).unwrap();
-    let agy_pre_inv =
-        r#"{"conversationId":"agy-hc","hookEventName":"PreInvocation","invocationNum":1}"#;
-    let agy_drained =
-        mh_hooks::agy::run_agy_hook_with(&cfg, &repo, "pre-invocation", agy_pre_inv, &deps)
-            .unwrap();
-    assert!(
-        agy_drained.contains("Two-Phase Closure"),
-        "AGY PreInvocation must surface Two-Phase Closure warning from harness_call: {agy_drained}"
-    );
-
-    let _ = std::fs::remove_dir_all(&repo);
+    let _ = std::fs::remove_dir_all(&parent);
 }
 
 #[test]
@@ -684,18 +629,15 @@ fn windows_case_insensitivity_does_not_bypass_protected_or_write_set() {
             );
         }
 
-        // SubagentStop check_mutated_scope also catches uppercase protected & matches uppercase write_set.
-        let ws = vec!["src/parser/*".to_string()];
-        let (prot, scope) = mh_hooks::gates::check_mutated_scope(
+        // SubagentStop check_protected_scope catches uppercase protected files.
+        let prot = mh_hooks::gates::check_protected_scope(
             &cfg,
-            Some(&ws),
             &[
                 "SRC/PARSER/LIB.RS".to_string(),
                 "CI/GATE/POLICY.TOML".to_string(),
             ],
         );
         assert_eq!(prot.len(), 1, "{prot:?}");
-        assert_eq!(scope, vec!["CI/GATE/POLICY.TOML"]);
     }
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -828,11 +770,9 @@ fn windows_ntfs_trailing_dots_spaces_and_ads_do_not_bypass_protected_or_write_se
                 .contains(r#""decision":"deny""#)
         );
 
-        // SubagentStop check_mutated_scope closes NTFS aliases for both brief.protected and write_set.
-        let ws = vec!["src/parser/*".to_string()];
-        let (prot, scope) = mh_hooks::gates::check_mutated_scope(
+        // SubagentStop check_protected_scope closes NTFS aliases for brief.protected.
+        let prot = mh_hooks::gates::check_protected_scope(
             &cfg,
-            Some(&ws),
             &[
                 "src/parser/lib.rs.".to_string(),
                 "src/parser./tok.rs:ads".to_string(),
@@ -840,23 +780,12 @@ fn windows_ntfs_trailing_dots_spaces_and_ads_do_not_bypass_protected_or_write_se
                 "ci/gate/policy.toml ".to_string(),
                 "ci/gate./policy.toml::$DATA".to_string(),
                 "ci/gate/policy.toml:ads".to_string(),
-                ".swarmwork/handbacks/../../other/escape.rs".to_string(),
             ],
         );
         assert_eq!(
             prot.len(),
             4,
             "all 4 NTFS protected aliases must be flagged: {prot:?}"
-        );
-        assert_eq!(
-            scope,
-            vec![
-                "ci/gate/policy.toml",
-                "ci/gate/policy.toml",
-                "ci/gate/policy.toml",
-                "ci/gate/policy.toml",
-                "other/escape.rs",
-            ]
         );
     }
 

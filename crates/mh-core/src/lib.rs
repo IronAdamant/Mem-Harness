@@ -16,6 +16,7 @@ pub mod project;
 pub mod storage;
 pub mod text;
 pub mod usage;
+pub mod velum;
 
 pub use config::{
     BackendSpec, Config, NegativeTrigger, Ownership, ReadySpec, Route, SectionSpec, StorageSpec,

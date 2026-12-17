@@ -15,6 +15,9 @@
 //! are no-ops on Unix, each returning `false`, `None` or nothing, and
 //! callers fall back to what std offers (`Child::kill`).
 
+mod file_id;
+pub use file_id::{file_identity, os_home_dir, same_file};
+
 /// `SIGTERM`: ask a process to exit. 15 on every Unix this builds for.
 pub const SIGTERM: i32 = 15;
 /// `SIGKILL`: end a process. 9 on every Unix this builds for.

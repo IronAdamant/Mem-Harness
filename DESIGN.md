@@ -1160,3 +1160,37 @@ pointers come only from Adsertio (`adsertio_view`).
   concurrent sub-agent's. Outside git, edits made with shell commands are
   not seen.
 
+## Per-diff reviewer gate, brief fencing, protection guards, and measurement
+
+- **Per-diff reviewer gate (`mh-hooks/src/verdict/`, `crates/mem-harness/src/gate_cmd.rs`):**
+  Verdicts live in `<harness>/gate/` keyed by `(worktree, base, head)`.
+  `verdict::record_answer` reads `chisel_diff_impact` answers (supporting both
+  Chisel 0.29's `suppressions` / `allows_with_reason` / `checkout` / `head` /
+  `base_ref` and Chisel 0.28's older shape without going red on Rust iterator
+  `.skip(`), ignores answers from maps behind `HEAD` (`behind_commits > 0` or
+  `map_age`), and confirms every reported line against `git diff base head`.
+  A red verdict blocks only a reviewer started on that diff and is cleared
+  when `HEAD` moves or a person runs `mem-harness gate waive` from an
+  interactive terminal (TTY check + refuses agent session env vars; `PreToolUse`
+  denies shell `gate waive` and edits to `_harness/gate/`).
+- **Brief `<stored-data>` fencing (`crates/mh-core/src/velum/`, `mh-hooks/src/brief.rs`):**
+  Embeds the Velum `fence` subset (`crypto.rs`, `fence.rs`, `unicode.rs`,
+  `unicode_nfkc.rs`, `unicode_tables.rs`, verified by `velum embed-check`) and
+  wraps stored sections (Libellus notes, Relatum rules, Adsertio claims,
+  CoordinationHub plan and open work) in `<stored-data>...</stored-data>`,
+  keeping headings outside the tags and escaping embedded closing tags.
+- **Protection guards (`crates/mh-sys/src/file_id.rs`, `mh-hooks/src/protect.rs`, `hub.rs`):**
+  `file_root_with` canonicalizes existing files (resolving Windows 8.3 short
+  names and symlinks); `protect.rs` matches hard links by OS file identity
+  (`GetFileInformationByHandle` / `dev`+`ino`), loads repo-root
+  `.mem-harness/harness.json` when the session started in a parent folder, and
+  unconditionally denies file-tool or shell writes under `<os-home>/.config/sigillum/`
+  (resolving `<os-home>` from the OS user profile rather than `HOME`/`USERPROFILE`).
+- **Sub-agent measurement (`mh-hooks/src/measure/`, `crates/mem-harness/src/measure_cmd.rs`):**
+  Appends per-subagent run records to `<harness>/runs.jsonl` at `SubagentStop`
+  and `SubagentHandback` (deduplicated by `(session_id, agent_id)` on read)
+  and summarizes median tokens and turns by agent kind with vs without each
+  backend. `harness_measure` refuses sub-agents and is omitted from sub-agent
+  allow-lists.
+
+
