@@ -292,9 +292,6 @@ pub const ROLE_KERNELS: &[&str] = &[
     "steward",
 ];
 
-/// Curated 17-tool shortlist (`"listed_tools": "curated"` or `MEM_HARNESS_SHORTLIST=1`):
-/// shrinks per-turn `tools/list` by ~85% while keeping every other enabled
-/// backend tool one call away via `harness_call`.
 /// The backend that keeps seals (the seal feed writes to it).
 pub const SEAL_HUB: &str = "hub";
 /// The hub's tool that records seals.
@@ -304,6 +301,18 @@ pub const SEAL_HUB_TOOLS_ENV: &str = "COORDINATIONHUB_TOOLS";
 /// The hub's name on `agent-tools` lines.
 pub const SEAL_HUB_AGENTS_NAME: &str = "coordinationhub";
 
+/// The short list's fixed part (`"listed_tools": "curated"` or
+/// `MEM_HARNESS_SHORTLIST=1`): the lookups every agent uses, what an agent
+/// needs at a hand-back (`adsertio_claim`, `relatum_new`, `hub_hand_back`)
+/// and what the review and builder texts name (Probatio's seeded faults,
+/// Trammel's verify step). [`Config::load`] adds the tools the project
+/// used most in its recent sessions and the tools the last readiness
+/// check's fix lines name ([`curated_extras`]). Only tools that are on are
+/// listed: an entry here whose tool is off is left out without a word
+/// (it is not the user's entry). Every other tool that is on stays one
+/// call away through `harness_call`. Mnema, Atlas and Praxis come in by
+/// use or by a fix line, not by default: a store that is nearly empty
+/// should not take a place.
 pub const CURATED_LISTED_TOOLS: &[&str] = &[
     "stele_find_references",
     "stele_find_definition",
@@ -311,18 +320,26 @@ pub const CURATED_LISTED_TOOLS: &[&str] = &[
     "wikifier_get_dependents",
     "chisel_diff_impact",
     "adsertio_view",
+    "adsertio_claim",
     "libellus_note",
     "libellus_board",
     "relatum_get",
-    "hub_plan_get",
+    "relatum_new",
+    "hub_hand_back",
     "sigillum_verify",
     "vigil_stale",
-    "mnema_recall",
-    "atlas_query_subgraph",
-    "atlas_diff_impact",
-    "praxis_select",
-    "praxis_test_plan",
+    "probatio_seed_faults",
+    "probatio_mutate_diff",
+    "probatio_mutate_patch",
+    "trammel_verify_step",
 ];
+
+/// The most tools the short list takes by use ([`curated_extras`]).
+pub const CURATED_BY_USE: usize = 6;
+/// A tool taken by use was called at least this often.
+const CURATED_MIN_CALLS: u64 = 2;
+/// How many recent sessions [`curated_extras`] counts.
+const CURATED_SESSIONS: usize = 10;
 
 /// Words in an agent type that pick a role card when `templates.roles`
 /// does not name the type: (word, role), first match wins.
@@ -823,6 +840,10 @@ pub struct Config {
     /// stay callable through `harness_call`. It only narrows what is
     /// listed, never turns a tool on, so a project file may set it.
     pub listed_tools: Option<Vec<String>>,
+    /// `listed_tools` is `"curated"`: the list is the harness's own
+    /// ([`CURATED_LISTED_TOOLS`] plus [`curated_extras`]), so an entry whose
+    /// tool is off is left out, not reported as a mistake.
+    pub listed_curated: bool,
     /// Where the config came from (`built-in`, a file path, plus any
     /// project overlay).
     pub source: String,
@@ -952,9 +973,26 @@ impl Config {
                 }
             }
         }
-        let cfg = parse_config(&v, &source).map_err(|e| format!("{source}: {e}"))?;
+        let mut cfg = parse_config(&v, &source).map_err(|e| format!("{source}: {e}"))?;
         cfg.validate().map_err(|e| format!("{source}: {e}"))?;
+        if cfg.listed_curated {
+            if let Some(h) = crate::inbox::harness_dir(project) {
+                let extras = curated_extras(&cfg, &h);
+                cfg.add_listed(extras);
+            }
+        }
         Ok(cfg)
+    }
+
+    /// Add names to the short list (each once).
+    pub fn add_listed(&mut self, names: Vec<String>) {
+        if let Some(list) = &mut self.listed_tools {
+            for n in names {
+                if !list.contains(&n) && list.len() < LISTED_TOOLS_MAX {
+                    list.push(n);
+                }
+            }
+        }
     }
 
     pub fn from_json(text: &str, source: &str) -> Result<Config, String> {
@@ -1615,6 +1653,57 @@ fn apply_overlay(base: &mut Value, overlay: &Value) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// What the curated short list adds for the project whose harness folder
+/// is `harness`: the backend tools called at least twice in its last
+/// sessions, most called first (at most [`CURATED_BY_USE`], as
+/// `mem-harness used-tools` counts them), then every `<backend>_<tool>`
+/// name the last readiness check's fix lines give (`_harness/ready.json`),
+/// so a fix the brief prints is a tool the agent was shown.
+pub fn curated_extras(cfg: &Config, harness: &Path) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let is_backend_tool = |t: &str| {
+        cfg.backends
+            .iter()
+            .any(|b| t.len() > b.name.len() + 1 && t.starts_with(&format!("{}_", b.name)))
+    };
+    let mut sessions = crate::usage::load_all(&crate::usage::dir(harness));
+    sessions.truncate(CURATED_SESSIONS);
+    for (t, n) in crate::usage::tool_totals(&sessions) {
+        if out.len() >= CURATED_BY_USE || n < CURATED_MIN_CALLS {
+            break;
+        }
+        if is_backend_tool(&t) && !CURATED_LISTED_TOOLS.contains(&t.as_str()) {
+            out.push(t);
+        }
+    }
+    let ready = std::fs::read_to_string(harness.join("ready.json"))
+        .ok()
+        .and_then(|t| mh_json::parse(t.trim()).ok());
+    let fixes = ready
+        .as_ref()
+        .and_then(|v| v.get("backends"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for b in &fixes {
+        let Some(fix) = b.get("fix").and_then(Value::as_str) else {
+            continue;
+        };
+        for word in fix.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+            if is_backend_tool(word)
+                && word
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+                && !out.iter().any(|o| o == word)
+                && !CURATED_LISTED_TOOLS.contains(&word)
+            {
+                out.push(word.to_string());
+            }
+        }
+    }
+    out
 }
 
 /// Does a `listed_tools` entry match an exposed tool name? An entry is the
@@ -2374,6 +2463,7 @@ fn parse_config(v: &Value, _source: &str) -> Result<Config, String> {
             }
         },
         listed_tools: listed_tools(v.get("listed_tools"))?,
+        listed_curated: matches!(v.get("listed_tools"), Some(Value::Str(s)) if s == "curated"),
         source: _source.to_string(),
     })
 }
@@ -2469,6 +2559,63 @@ mod tests {
             .iter()
             .any(|o| o.feature == "rsi-lesson-lifecycle" && o.owner == "praxis"));
         assert!(c.routes.iter().any(|r| r.tool == "praxis_select"));
+    }
+
+    /// A field report: the short list gave five places to nearly empty
+    /// stores and left out the tools the brief's own fixes named. The
+    /// curated list now adds what the project used (twice or more, most
+    /// first) and every tool a fix line names.
+    #[test]
+    fn the_curated_list_adds_tools_by_use_and_by_fix_line() {
+        let c = Config::builtin();
+        let h = std::env::temp_dir().join(format!("mh-core-curated-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&h);
+        assert!(curated_extras(&c, &h).is_empty());
+        let session = |id: &str, tools: &[(&str, u64)]| crate::usage::Session {
+            id: id.into(),
+            started_at: String::new(),
+            updated_at: String::new(),
+            ended: true,
+            backends: vec![crate::usage::BackendUse {
+                name: "x".into(),
+                calls: 0,
+                errors: 0,
+                tools: tools.iter().map(|(t, n)| (t.to_string(), *n)).collect(),
+            }],
+        };
+        let dir = crate::usage::dir(&h);
+        crate::usage::save(
+            &dir,
+            &session(
+                "100-1",
+                &[
+                    ("libellus_plan", 5),
+                    ("relatum_get", 170),
+                    ("chisel_coupling", 1),
+                ],
+            ),
+        )
+        .unwrap();
+        crate::usage::save(
+            &dir,
+            &session("200-1", &[("mnema_recall", 3), ("nosuch", 9)]),
+        )
+        .unwrap();
+        std::fs::write(
+            h.join("ready.json"),
+            r#"{"at":1,"backends":[{"backend":"atlas","fix":"call atlas_build (any atlas read tool also starts the build)"},{"backend":"wikifier","fix":"wikifier_update_maps {\"add_uncovered\":true}"},{"backend":"stele","fix":null}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            curated_extras(&c, &h),
+            [
+                "libellus_plan",
+                "mnema_recall",
+                "atlas_build",
+                "wikifier_update_maps"
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&h);
     }
 
     /// A field report: "fed 0, sealed 0, failed 43 ... the hub has no
@@ -3287,14 +3434,25 @@ mod short_list_tests {
         let curated = with_list(r#""curated""#).unwrap();
         let list = curated.listed_tools.as_ref().unwrap();
         assert_eq!(list.len(), CURATED_LISTED_TOOLS.len());
-        assert_eq!(list.len(), 17);
+        assert_eq!(list.len(), CURATED_LISTED_TOOLS.len());
+        assert!(curated.listed_curated);
         assert!(curated.short_listed("stele_find_references"));
-        assert!(curated.short_listed("mnema_recall"));
-        assert!(curated.short_listed("atlas_query_subgraph"));
-        assert!(curated.short_listed("atlas_diff_impact"));
-        assert!(curated.short_listed("praxis_select"));
-        assert!(curated.short_listed("praxis_test_plan"));
+        // What an agent needs at a hand-back is listed.
+        for t in ["adsertio_claim", "relatum_new", "hub_hand_back"] {
+            assert!(curated.short_listed(t), "{t}");
+        }
+        // Nearly empty stores come in by use, not by default; a tool that
+        // may be off (hub_plan_get) is not a fixed entry.
+        for t in [
+            "mnema_recall",
+            "atlas_query_subgraph",
+            "praxis_select",
+            "hub_plan_get",
+        ] {
+            assert!(!curated.short_listed(t), "{t}");
+        }
         assert!(!curated.short_listed("sigillum_hash"));
+        assert!(!with_list(r#"["stele_*"]"#).unwrap().listed_curated);
 
         let c = Config::builtin();
         for kernel in ROLE_KERNELS {

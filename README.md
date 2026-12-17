@@ -14,7 +14,7 @@ Giving an AI coding assistant specialized tools — code search, test-impact ana
 Mem-Harness sits cleanly in front of all fourteen tools as **one MCP server and one set of lifecycle hooks** for both **Claude Code** and **Antigravity (AGY)**:
 
 - **One owner per capability:** Overlapping features are automatically assigned to a single authoritative tool — no split lock tables, no duplicate note stores.
-- **~85% smaller tool menu:** A curated 17-tool shortlist shrinks per-turn tool overhead from ~140+ KB down to ~20–24 KB while keeping every other enabled tool one call away.
+- **~85% smaller tool menu:** A curated short list (18 fixed tools, plus the ones the project uses most and the ones a fix line names) shrinks the per-turn tool list to a small part of the whole while keeping every other enabled tool one call away.
 - **Memory that survives compaction:** Project rules, active plans, unverified claims, open work, and recent decisions return automatically in one concise brief at session start, after compaction, and for every sub-agent.
 - **Real enforcement, not just polite reminders:** Protected files, non-IC coordinator boundaries, paused plan areas, and declared sub-agent file scopes are actively enforced — even against sneaky shell edits.
 - **Clean repositories:** All search indexes, test databases, and coordination stores live outside your git checkout, with automatic `.git/info/exclude` protection.
@@ -64,8 +64,9 @@ Design & contracts: [DESIGN.md](DESIGN.md). AI agent contract: [AGENTS.md](AGENT
 ### What's New in Section 2 (`v0.13.0`)
 
 1. **8 Composable Role Kernels (`RoleKernel x DomainPack`):** `coordinator`, `scout` (+ `scout_brief` requiring `verified_absences` probe proof and `git log -S` / `git blame` fallback), `analyst`, `debugger` (5-part `S <- T <- P <- I <- D` root-cause dossier), `builder`, `runner`, `critic` (dual-input `UNTRUSTED INPUT` review, Writer Pushback Duty, Deterministic Disproof Filters `CONFIRMED` / `NEEDS_PROOF` / `HARDENING` capped at `P2`, Round-2 `RESOLVED | PARTIAL | REGRESSED | OPEN` delta scorecard, `PASS`-on-clean, tri-state `simplicity` verdict), and `steward`, composable with Relatum `<id>#<slug>` `domain_packs` and Chisel Contract 5 `verification_contract` (`R0`/`R1`/`R2`), while preserving legacy cards (`reviewer`, `finisher`, `checker`, `handback`, `review`, `lead`).
-2. **Curated 17-Tool Shortlist (`listed_tools: "curated"` / `MEM_HARNESS_SHORTLIST=1`):** Cuts `tools/list` by **~85%** (17 curated backend tools + 7 `harness_*` tools) while keeping every other enabled backend tool reachable via `harness_call {tool, arguments}` and discoverable via `harness_ask`.
-   - Curated 17 tools: `stele_find_references`, `stele_find_definition`, `stele_impact_radius`, `wikifier_get_dependents`, `chisel_diff_impact`, `adsertio_view`, `libellus_note`, `libellus_board`, `relatum_get`, `hub_plan_get`, `sigillum_verify`, `vigil_stale`, `mnema_recall`, `atlas_query_subgraph`, `atlas_diff_impact`, `praxis_select`, `praxis_test_plan`.
+2. **Curated short list (`listed_tools: "curated"` / `MEM_HARNESS_SHORTLIST=1`):** lists only tools that are on, plus the `harness_*` tools; every other enabled backend tool stays reachable via `harness_call {tool, arguments}` and discoverable via `harness_ask`.
+   - Fixed part (`CURATED_LISTED_TOOLS`, 18): `stele_find_references`, `stele_find_definition`, `stele_impact_radius`, `wikifier_get_dependents`, `chisel_diff_impact`, `adsertio_view`, `adsertio_claim`, `libellus_note`, `libellus_board`, `relatum_get`, `relatum_new`, `hub_hand_back`, `sigillum_verify`, `vigil_stale`, `probatio_seed_faults`, `probatio_mutate_diff`, `probatio_mutate_patch`, `trammel_verify_step`. A fixed entry whose tool is off (an older Probatio, a hub group switched off) is left out without a warning.
+   - Added per project: up to 6 backend tools the project called at least twice in its last 10 sessions (as `mem-harness used-tools` counts them), and every `<backend>_<tool>` name in the last readiness check's fix lines (so `atlas_build`, `wikifier_update_maps` are listed when the brief tells an agent to call them). Mnema, Atlas and Praxis come in this way, not by default.
 3. **Hard Enforcement Gates (`mh-hooks/src/gates.rs`, `protect.rs`, `snapshot.rs`):**
    - `PreToolUse` actively hard-denies edits to `brief.protected` patterns (including Windows NTFS case-folding, trailing-dot, trailing-space, Alternate Data Stream `::$DATA`/`:ads`, and `\\?\` verbatim-prefix normalization) and optional `brief.coordinator_non_ic` direct writes by the coordinator/main agent.
    - `SubagentStop` compares pre/post git working-tree snapshots against declared `write_set` fail-closed, catching shell edits missed by editor-only `PreToolUse`.
@@ -135,7 +136,7 @@ Note: Install Vigil's hooks (`vigil hook <event>`) separately beside Mem-Harness
 | `mem-harness ownership` | Print the 13 single-owner feature bindings and disabled duplicates |
 | `mem-harness doctor [--json]` | Check config, project, all 14 backend binaries & readiness, annotations, shadow-copy ban, and Contract 1 5-state `tool_ledger` |
 | `mem-harness read-only-tools [--json]` | Print read-only allow-list and reviewer allow-list (+ Probatio seeded-fault tools) |
-| `mem-harness used-tools [--sessions N] [--top N] [--curated] [--json]` | Show top used tools or print the built-in curated 17-tool shortlist (`--curated`) |
+| `mem-harness used-tools [--sessions N] [--top N] [--curated] [--json]` | Show top used tools, or print this project's curated short list (`--curated`: the fixed part plus its use and fix lines) |
 | `mem-harness env [--powershell]` | Export external store env vars for direct CLI runs |
 | `mem-harness projects [move\|forget]` | List, move, or prune per-project external store directories |
 | `mem-harness install [--host claude\|agy]` | Emit Claude Code settings or build AGY plugin bundle |
@@ -168,7 +169,7 @@ Backend tools appear as `<backend>_<tool>` (for example `stele_find_references`,
 
 1. **User layer:** `$MEM_HARNESS_CONFIG` (must be absolute), else `~/.mem-harness/harness.json`, else built-in config. Sole layer allowed to configure `backends`, `stores`, `brief_sections`, `routes`, `templates`, and `server_name`. On Windows PowerShell 5.1, save UTF-8 explicitly (`mem-harness print-config | Set-Content -Encoding utf8 $HOME\.mem-harness\harness.json`) — never `>`, which writes UTF-16.
 2. **Project overlay (`<project>/.mem-harness/harness.json`):** Restricted strictly to `profile`, `brief`, `main_agent`, and `listed_tools` (security boundary so untrusted repos cannot inject commands or prompt prose).
-3. **Environment override:** `MEM_HARNESS_PROFILE` (`lean` default, or `full`) and `MEM_HARNESS_SHORTLIST=1` (activates curated 17-tool shortlist).
+3. **Environment override:** `MEM_HARNESS_PROFILE` (`lean` default, or `full`) and `MEM_HARNESS_SHORTLIST=1` (activates the curated short list).
 
 Key `brief` settings (allowed in user or project config): `budget_chars` (`8000`), `nudge_on_stop` (`true`), `nudge_when` (`"rules"` | `"edits"`), `nudge_paths`, `decision_words`, `save_paths`, `save_unrecorded_on_compact` (`true`), `protected` (`[]`), `coordinator_non_ic` (`false`), `conditional_activation` (`true`), `praxis_mode` (`"off"` | `"shadow"` | `"canary"` | `"autonomous"`, default `"shadow"`), `context_check` (`true`), `feed_spend` (`true`), `ask_handback` (`true`), `quiet_minutes` (`30`), `first_edit_hint` (`true`), `save_handbacks` (`true`), `handbacks_keep` (`200`), `handbacks_days` (`30`).
 

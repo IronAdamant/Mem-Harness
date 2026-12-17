@@ -45,6 +45,11 @@ pub const SEEDED_FAULT_TOOLS: &[(&str, &str, &str)] = &[
         "mutate_patch",
         "mutant trees in Probatio's cache; with faults also the worktree's .probatio/faults/",
     ),
+    (
+        "probatio",
+        "seed_faults",
+        "a scratch copy of the worktree in Probatio's cache, where the faults are applied; the worktree itself is only read",
+    ),
     ("probatio", "cancel_job", "nothing: it stops a Probatio job"),
 ];
 
@@ -317,6 +322,12 @@ impl Catalog {
         let Some(list) = &cfg.listed_tools else {
             return Vec::new();
         };
+        // The curated list is the harness's own: an entry whose tool is off
+        // is simply not listed (a field report: "hub_plan_get matches no
+        // tool that is on in hub", from a list nobody there wrote).
+        if cfg.listed_curated {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         for e in list {
             if self
@@ -405,6 +416,20 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A field report: "hub_plan_get: matches no tool that is on in hub",
+    /// from the curated list nobody in the project wrote. A curated entry
+    /// whose tool is off is left out silently; a user's own entry is still
+    /// reported.
+    #[test]
+    fn a_curated_entry_that_is_off_is_not_reported() {
+        let mut cfg = Config::builtin();
+        cfg.listed_tools = Some(vec!["hub_plan_get".into()]);
+        let cat = Catalog::default();
+        assert_eq!(cat.unmatched(&cfg, &[]).len(), 1);
+        cfg.listed_curated = true;
+        assert!(cat.unmatched(&cfg, &[]).is_empty());
+    }
 
     /// The line stays short in harness_status: a count, the first few
     /// names, and where the rest are.

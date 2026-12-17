@@ -28,7 +28,8 @@ Usage:
   mem-harness read-only-tools [--json]  print the allow-list line of read-only tools for an agent definition
   mem-harness used-tools [--sessions N] [--top N] [--curated] [--json]
                                         this project's tools by calls in its newest N saved sessions (default
-                                        all kept, 20), or the built-in curated 17-tool shortlist (--curated)
+                                        all kept, 20), or the curated short list for this project (--curated):
+                                        the fixed tools plus those it used most and those a fix line names
   mem-harness env [--powershell]        print the store variables, to run the tools by hand with the same stores
   mem-harness projects                  list the projects with stores kept by the harness
   mem-harness projects move OLD NEW     carry a renamed or moved project's stores to its new path
@@ -856,10 +857,24 @@ fn cmd_used_tools(rest: &[String]) -> Result<(), String> {
         }
     }
     if curated {
-        let curated_vals: Vec<Value> = mh_core::CURATED_LISTED_TOOLS
+        // The fixed part plus what this project adds (its use, its fix
+        // lines), as the server and the hooks compute it.
+        let mut names: Vec<String> = mh_core::CURATED_LISTED_TOOLS
             .iter()
-            .map(|t| Value::str(*t))
+            .map(|t| t.to_string())
             .collect();
+        if let Ok((root, cfg)) = load() {
+            if let Some(h) = mh_core::inbox::harness_dir(&root) {
+                for t in mh_core::config::curated_extras(&cfg, &h) {
+                    if !names.contains(&t) {
+                        names.push(t);
+                    }
+                }
+            }
+        }
+        let fixed = mh_core::CURATED_LISTED_TOOLS.len();
+        let added = names.len() - fixed;
+        let curated_vals: Vec<Value> = names.into_iter().map(Value::str).collect();
         let setting = Value::obj(vec![("listed_tools", Value::Array(curated_vals))]);
         if json {
             let out = Value::obj(vec![
@@ -872,7 +887,7 @@ fn cmd_used_tools(rest: &[String]) -> Result<(), String> {
             ]);
             println!("{}", out.to_json());
         } else {
-            println!("# Built-in curated 17-tool shortlist (~85% smaller tools/list; unlisted tools run via harness_call):");
+            println!("# The curated short list: {fixed} fixed tools, {added} more by this project's use and fix lines; only the ones that are on are listed, the rest run via harness_call:");
             println!(
                 "# Shorthand: {{\"listed_tools\":\"curated\"}}  (or set MEM_HARNESS_SHORTLIST=1)"
             );

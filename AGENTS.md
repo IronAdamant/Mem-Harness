@@ -12,7 +12,7 @@ Read [DESIGN.md](DESIGN.md) for historical design rationale and [README.md](READ
 | --- | --- |
 | `crates/mh-json` | Strict, zero-dep JSON `Value`, parser, and serializer preserving raw number text for exact JSON-RPC ID and argument passthrough |
 | `crates/mh-sys` | **Sole `unsafe` crate**: OS process groups (`signal_group`, `signal`), Linux `PR_SET_PDEATHSIG`/subreaper, descendant enumeration, Windows kill-on-close Job Objects and non-inherited stdio handles |
-| `crates/mh-core` | `default-harness.json` (embedded), `config.rs` (3-layer config, 13 ownership bindings, `ROLE_KERNELS`, 17-tool `CURATED_LISTED_TOOLS`, `brief.praxis_mode`, `normalize_ntfs_segment` & `strip_windows_device_prefix`), `contract.rs` (Contract 1 `tool_ledger`, Contract 5 `VerificationContract`), `identity.rs`, `project.rs`, `storage.rs`, `inbox.rs`, `usage.rs`, `offered.rs`, `text.rs` |
+| `crates/mh-core` | `default-harness.json` (embedded), `config.rs` (3-layer config, 13 ownership bindings, `ROLE_KERNELS`, 18-tool `CURATED_LISTED_TOOLS` plus `curated_extras` (use, fix lines), `brief.praxis_mode`, `normalize_ntfs_segment` & `strip_windows_device_prefix`), `contract.rs` (Contract 1 `tool_ledger`, Contract 5 `VerificationContract`), `identity.rs`, `project.rs`, `storage.rs`, `inbox.rs`, `usage.rs`, `offered.rs`, `text.rs` |
 | `crates/mh-backend` | `Backend` trait, `stdio.rs` (`StdioBackend` spawning/supervising child MCP servers with computed `*_DISABLE` and store envs), `bin/mh-fake-mcp.rs` test double |
 | `crates/mh-adapters` | Direct read-only native readers (`relatum.rs` for `.swarmnotes/` rules and seal-open verification) |
 | `crates/mh-hooks` | `hook.rs` (Claude Code & AGY dispatcher), `agy.rs` (AGY protojson protocol & JSONL transcript parser), `activate.rs` (0-token conditional root activation), `praxis.rs` (Praxis External-RSI Start/Stop episode binding, `select`/`ingest`/`distill`/`evaluate` integration), `gates.rs` (`DISPOSED` subagent tracking, mechanical critic short-circuit, `write_set` enforcement, Contract 5 contract persistence, Two-Phase Closure warning), `protect.rs` (active `brief.protected` hard-deny), `snapshot.rs` (pre/post git working-tree delta snapshots), `brief.rs`, `start.rs`, `memory.rs`, `handback.rs`, `background.rs`, `context.rs`, `drift.rs`, `first_edit.rs`, `hub.rs`, `quiet.rs`, `ready.rs`, `spend.rs`, `stores.rs`, `run.rs` |
@@ -53,9 +53,9 @@ Read [DESIGN.md](DESIGN.md) for historical design rationale and [README.md](READ
 - **8 Composable Role Kernels (`mh-core/default-harness.json`, `mh-proxy/src/assist.rs`):**
   - `ROLE_KERNELS`: `coordinator`, `scout`, `analyst`, `debugger`, `builder`, `runner`, `critic`, `steward` (+ `scout_brief` and legacy cards `reviewer`, `finisher`, `checker`, `handback`, `review`, `lead`).
   - `harness_template` composes `RoleKernel` + optional Relatum `domain_packs` (`<id>#<slug>`) + optional Chisel Contract 5 `verification_contract` (`R0`/`R1`/`R2`, `critic_blocking_scope`).
-- **Curated 17-Tool Shortlist (`CURATED_LISTED_TOOLS` in `mh-core/src/config.rs`):**
+- **Curated short list (`CURATED_LISTED_TOOLS` and `curated_extras` in `mh-core/src/config.rs`):**
   - Enabled via `"listed_tools": "curated"`, `MEM_HARNESS_SHORTLIST=1`, or pasted from `mem-harness used-tools --curated`.
-  - Shrinks `tools/list` ~85% while activating `harness_call {tool, arguments}` for every unlisted enabled tool.
+  - 18 fixed tools (hand-back tools included) plus up to 6 by the project's use and every tool a fix line names; only tools that are on are listed; `harness_call {tool, arguments}` reaches every unlisted enabled tool.
 - **Praxis External-RSI Lifecycle Hooks (`mh-hooks/src/praxis.rs`):**
   - Controlled via `brief.praxis_mode` (`"off" | "shadow" | "canary" | "autonomous"`, default `"shadow"`).
   - `SessionStart` / `SubagentStart` runs `praxis select` (strictly capped within `BRIEF_ROOM` = 9,500 chars) and persists `(episode_token, injected_lessons)` per `(session, agent_id)`.
