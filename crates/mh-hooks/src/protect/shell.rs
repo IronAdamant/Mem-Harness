@@ -165,13 +165,68 @@ fn git_subcommand(args: &[Tok]) -> Option<String> {
     None
 }
 
-fn cd_target(seg: &Segment) -> Option<String> {
+fn git_effective_cwd(base: &Path, args: &[Tok]) -> PathBuf {
+    let mut dir = base.to_path_buf();
+    let mut i = 0;
+    while i < args.len() {
+        let t = args[i].text.as_str();
+        if t == "-C" {
+            if let Some(next) = args.get(i + 1) {
+                let p = PathBuf::from(expand_home_prefix(next.text.trim()));
+                dir = if p.is_absolute() { p } else { dir.join(p) };
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(inline) = t.strip_prefix("-C").filter(|s| !s.is_empty()) {
+            let p = PathBuf::from(expand_home_prefix(inline.trim()));
+            dir = if p.is_absolute() { p } else { dir.join(p) };
+            i += 1;
+            continue;
+        }
+        if matches!(t, "-c" | "--git-dir" | "--work-tree") {
+            i += 2;
+            continue;
+        }
+        if t.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    dir
+}
+
+fn robocopy_extra_paths(args: &[Tok]) -> Vec<String> {
+    let pos: Vec<&str> = args
+        .iter()
+        .map(|t| t.text.trim())
+        .filter(|t| !t.is_empty() && !t.starts_with('/') && !t.starts_with('-'))
+        .collect();
+    if pos.len() < 3 {
+        return Vec::new();
+    }
+    let dst = PathBuf::from(expand_home_prefix(pos[1]));
+    pos[2..]
+        .iter()
+        .map(|f| dst.join(f).to_string_lossy().into_owned())
+        .collect()
+}
+
+enum DirChange {
+    Cd(String),
+    Pushd(String),
+    Popd,
+}
+
+fn dir_change(seg: &Segment) -> Option<DirChange> {
     let ci = command_index(seg)?;
     let stem = cmd_stem(&seg.tokens[ci].text);
-    if !matches!(
-        stem.as_str(),
-        "cd" | "chdir" | "set-location" | "sl" | "push-location" | "pushd"
-    ) {
+    if matches!(stem.as_str(), "popd" | "pop-location") {
+        return Some(DirChange::Popd);
+    }
+    let is_push = matches!(stem.as_str(), "pushd" | "push-location");
+    if !is_push && !matches!(stem.as_str(), "cd" | "chdir" | "set-location" | "sl") {
         return None;
     }
     for tok in &seg.tokens[ci + 1..] {
@@ -184,7 +239,11 @@ fn cd_target(seg: &Segment) -> Option<String> {
         {
             continue;
         }
-        return Some(t.to_string());
+        return Some(if is_push {
+            DirChange::Pushd(t.to_string())
+        } else {
+            DirChange::Cd(t.to_string())
+        });
     }
     None
 }
@@ -265,16 +324,35 @@ pub fn shell_command_denial_for(
     } else {
         cwd.to_path_buf()
     };
+    let mut dir_stack: Vec<PathBuf> = Vec::new();
     let gate_dir = harness.map(|h| norm_abs(&h.join(crate::verdict::DIR)));
 
     for seg in &segs {
-        if let Some(dir) = cd_target(seg) {
-            let p = PathBuf::from(expand_home_prefix(&dir));
-            effective_cwd = if p.is_absolute() {
-                p
-            } else {
-                effective_cwd.join(p)
-            };
+        if let Some(dc) = dir_change(seg) {
+            match dc {
+                DirChange::Cd(dir) => {
+                    let p = PathBuf::from(expand_home_prefix(&dir));
+                    effective_cwd = if p.is_absolute() {
+                        p
+                    } else {
+                        effective_cwd.join(p)
+                    };
+                }
+                DirChange::Pushd(dir) => {
+                    dir_stack.push(effective_cwd.clone());
+                    let p = PathBuf::from(expand_home_prefix(&dir));
+                    effective_cwd = if p.is_absolute() {
+                        p
+                    } else {
+                        effective_cwd.join(p)
+                    };
+                }
+                DirChange::Popd => {
+                    if let Some(prev) = dir_stack.pop() {
+                        effective_cwd = prev;
+                    }
+                }
+            }
             continue;
         }
         if !segment_is_write(seg) {
@@ -304,15 +382,30 @@ pub fn shell_command_denial_for(
             );
         }
         let ci = command_index(seg).unwrap_or(0);
+        let stem = seg
+            .tokens
+            .get(ci)
+            .map(|t| cmd_stem(&t.text))
+            .unwrap_or_default();
+        let seg_cwd = if stem == "git" {
+            git_effective_cwd(&effective_cwd, &seg.tokens[ci + 1..])
+        } else {
+            effective_cwd.clone()
+        };
+        let mut cands: Vec<String> = Vec::new();
         for (idx, tok) in seg.tokens.iter().enumerate() {
             if idx <= ci && !tok.after_redir {
                 continue;
             }
-            let Some(cand) = token_path_value(tok) else {
-                continue;
-            };
-            let (root, file) =
-                mh_core::project::file_root(Path::new(&cand), &effective_cwd, project);
+            if let Some(cand) = token_path_value(tok) {
+                cands.push(cand);
+            }
+        }
+        if stem == "robocopy" {
+            cands.extend(robocopy_extra_paths(&seg.tokens[ci + 1..]));
+        }
+        for cand in cands {
+            let (root, file) = mh_core::project::file_root(Path::new(&cand), &seg_cwd, project);
             if is_sigillum_config_path(&file) {
                 return Some(
                     "writes under ~/.config/sigillum/ (the user's signers file) are blocked by built-in protection; only the user may edit allowed_signers.".into(),

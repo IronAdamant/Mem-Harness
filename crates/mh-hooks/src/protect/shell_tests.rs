@@ -56,12 +56,17 @@ fn brief_protected_shell_bypasses_are_denied() {
         "Set-Item ci/gate/policy.toml x",
         "si ci/gate/policy.toml x",
         "robocopy src ci/gate/policy.toml",
+        "robocopy . ci/gate policy.toml",
         "xcopy src ci/gate/policy.toml",
         "icacls ci/gate/policy.toml /grant everyone:F",
         "git checkout -- ci/gate/policy.toml",
         "git restore ci/gate/policy.toml",
+        "git -C ci/gate checkout -- policy.toml",
+        "git -C ci/gate restore policy.toml",
         "cd ci/gate && echo x > policy.toml",
         "Set-Location ci/gate; Set-Content policy.toml x",
+        r#"bash -c "echo x > \"ci/gate/policy.toml\"""#,
+        r#"cmd /c"echo x > ci/gate/policy.toml""#,
     ] {
         assert!(
             shell_command_denial_for(&cfg, proj, proj, cmd, None, false).is_some(),
@@ -124,6 +129,8 @@ fn everyday_read_only_commands_are_not_false_positived() {
         r#"rg "rm" ci/gate/policy.toml"#,
         "git status",
         "mem-harness gate status",
+        "pushd ci/gate; popd; echo x > policy.toml",
+        "Push-Location ci/gate; Pop-Location; Set-Content policy.toml x",
     ] {
         let hit = shell_command_denial_for(&cfg, proj, proj, cmd, None, false);
         assert!(

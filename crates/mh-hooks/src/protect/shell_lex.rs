@@ -68,7 +68,9 @@ pub(super) fn parse_segments(cmd: &str) -> Vec<Segment> {
         if in_double {
             if c == '"' {
                 in_double = false;
-            } else if c == '`' && i + 1 < chars.len() {
+            } else if (c == '\\' && chars.get(i + 1) == Some(&'"'))
+                || (c == '`' && i + 1 < chars.len())
+            {
                 i += 1;
                 cur.push(chars[i]);
             } else {
@@ -206,14 +208,23 @@ pub(super) fn expand_segments(cmd: &str, depth: usize) -> Vec<Segment> {
             let stem = cmd_stem(&seg.tokens[ci].text);
             let rest = &seg.tokens[ci + 1..];
             if stem == "cmd" {
-                if let Some(pos) = rest
-                    .iter()
-                    .position(|t| matches!(t.text.to_ascii_lowercase().as_str(), "/c" | "/k"))
-                {
-                    let joined: Vec<&str> =
-                        rest[pos + 1..].iter().map(|t| t.text.as_str()).collect();
-                    if !joined.is_empty() {
-                        inner_cmd = Some(joined.join(" "));
+                if let Some((pos, inline)) = rest.iter().enumerate().find_map(|(idx, t)| {
+                    let low = t.text.to_ascii_lowercase();
+                    if low == "/c" || low == "/k" {
+                        Some((idx, None))
+                    } else if low.starts_with("/c") || low.starts_with("/k") {
+                        Some((idx, Some(&t.text[2..])))
+                    } else {
+                        None
+                    }
+                }) {
+                    let mut parts: Vec<&str> = Vec::new();
+                    if let Some(s) = inline.filter(|s| !s.trim().is_empty()) {
+                        parts.push(s);
+                    }
+                    parts.extend(rest[pos + 1..].iter().map(|t| t.text.as_str()));
+                    if !parts.is_empty() {
+                        inner_cmd = Some(parts.join(" "));
                     }
                 }
             } else if matches!(stem.as_str(), "powershell" | "pwsh" | "sh" | "bash") {
