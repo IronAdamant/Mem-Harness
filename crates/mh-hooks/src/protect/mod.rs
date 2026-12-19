@@ -192,15 +192,19 @@ pub fn sigillum_dirs() -> Vec<PathBuf> {
         .into_iter()
         .flatten()
     {
-        let cand = mh_core::project::canonical(&h)
+        let raw = mh_core::project::canonical(&h)
             .unwrap_or(h)
             .join(".config")
             .join("sigillum");
-        if !dirs
-            .iter()
-            .any(|d: &PathBuf| norm_abs(d) == norm_abs(&cand))
-        {
-            dirs.push(cand);
+        let resolved =
+            crate::memory::canonicalize_existing_ancestor(&raw).unwrap_or_else(|| raw.clone());
+        for cand in [raw, resolved] {
+            if !dirs
+                .iter()
+                .any(|d: &PathBuf| norm_abs(d) == norm_abs(&cand))
+            {
+                dirs.push(cand);
+            }
         }
     }
     dirs
@@ -210,7 +214,8 @@ pub fn sigillum_dirs() -> Vec<PathBuf> {
 /// (or a hard link to a file inside it, such as `allowed_signers`),
 /// whatever the project's config says.
 pub fn is_sigillum_config_path(file: &Path) -> bool {
-    let resolved = mh_core::project::canonical(file).unwrap_or_else(|_| file.to_path_buf());
+    let resolved =
+        crate::memory::canonicalize_existing_ancestor(file).unwrap_or_else(|| file.to_path_buf());
     let f_norm = norm_abs(&resolved);
     let f_id = mh_sys::file_identity(&resolved);
     for dir in sigillum_dirs() {
@@ -329,5 +334,32 @@ mod tests {
             .is_none());
         }
         let _ = std::fs::remove_dir_all(&proj);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sigillum_config_path_matches_missing_file_through_symlinked_home() {
+        let Some(home) = mh_sys::os_home_dir().or_else(mh_core::project::home) else {
+            return;
+        };
+        let base = std::env::temp_dir().join(format!("mh-sig-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let home_link = base.join("home_link");
+        std::os::unix::fs::symlink(&home, &home_link).unwrap();
+
+        let missing = home_link
+            .join(".config")
+            .join("sigillum")
+            .join("mh-nonexistent-allowed-signers");
+        assert!(
+            is_sigillum_config_path(&missing),
+            "missing file under symlinked ~/.config/sigillum must be denied"
+        );
+        assert!(
+            !is_sigillum_config_path(&home_link.join(".config").join("other").join("x")),
+            "unrelated path under symlinked home must not be denied"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -951,19 +951,27 @@ fn strip_prefix_norm(candidate: &Path, base: &Path) -> Option<String> {
 /// Resolve symlinks on the longest existing ancestor of an absolute `path`
 /// (e.g., macOS `/var` -> `/private/var` or `/tmp` -> `/private/tmp`),
 /// re-attaching any non-existent trailing components unchanged.
-fn canonicalize_existing_ancestor(path: &Path) -> Option<std::path::PathBuf> {
+pub(crate) fn canonicalize_existing_ancestor(path: &Path) -> Option<std::path::PathBuf> {
+    use std::path::Component;
     if !path.is_absolute() {
         return None;
     }
-    if let Ok(c) = path.canonicalize() {
+    if let Ok(c) = mh_core::project::canonical(path) {
         return Some(c);
     }
-    let mut cur = path.to_path_buf();
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    while let (Some(parent), Some(name)) = (cur.parent().map(Path::to_path_buf), cur.file_name()) {
-        tail.push(name.to_os_string());
-        cur = parent;
-        if let Ok(mut resolved) = cur.canonicalize() {
+    let mut at = path;
+    while let Some(parent) = at.parent() {
+        match at.components().next_back() {
+            Some(Component::Normal(n)) => tail.push(n.to_os_string()),
+            Some(Component::ParentDir) => tail.push(std::ffi::OsString::from("..")),
+            _ => {}
+        }
+        if parent == at {
+            break;
+        }
+        at = parent;
+        if let Ok(mut resolved) = mh_core::project::canonical(at) {
             for seg in tail.iter().rev() {
                 resolved.push(seg);
             }
