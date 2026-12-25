@@ -213,8 +213,10 @@ pub(crate) fn prune(ctx: &Ctx, store: &Path) {
 /// harness folder.
 pub fn is_record_path(file: &Path, harness: Option<&Path>) -> bool {
     let norm = |p: &Path| -> String {
+        let resolved =
+            crate::memory::canonicalize_existing_ancestor(p).unwrap_or_else(|| p.to_path_buf());
         let mut parts: Vec<String> = Vec::new();
-        let s = p.to_string_lossy().replace('\\', "/");
+        let s = resolved.to_string_lossy().replace('\\', "/");
         let s = s
             .strip_prefix("//?/UNC/")
             .map(|r| format!("//{r}"))
@@ -250,4 +252,41 @@ pub fn is_record_path(file: &Path, harness: Option<&Path>) -> bool {
     harness.is_some_and(|h| inside(h, &format!("/{DIR}/")))
         || mh_core::storage::base(mh_core::storage::Kind::Data)
             .is_some_and(|b| inside(&b, &format!("/_harness/{DIR}/")))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_record_path_matches_across_symlinked_roots_and_missing_files() {
+        let base = std::env::temp_dir().join(format!("mh-gate-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let real_root = base.join("real_data");
+        let link_root = base.join("link_data");
+        std::fs::create_dir_all(&real_root).unwrap();
+        std::os::unix::fs::symlink(&real_root, &link_root).unwrap();
+
+        let canonical_harness = mh_core::project::canonical(&real_root)
+            .unwrap()
+            .join("_harness");
+        let linked_harness = link_root.join("_harness");
+
+        // Canonical file vs symlinked harness root (missing leaf file).
+        assert!(is_record_path(
+            &canonical_harness.join("gate").join("verdict.json"),
+            Some(&linked_harness),
+        ));
+        // Symlinked file vs canonical harness root (missing leaf file).
+        assert!(is_record_path(
+            &linked_harness.join("gate").join("verdict.json"),
+            Some(&canonical_harness),
+        ));
+        // Non-gate path stays allowed.
+        assert!(!is_record_path(
+            &linked_harness.join("other").join("verdict.json"),
+            Some(&canonical_harness),
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

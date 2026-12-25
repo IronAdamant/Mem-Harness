@@ -454,7 +454,68 @@ impl ProcessTable {
     }
 }
 
+/// `(pid, ppid)` for every process visible to this user via macOS `libproc`
+/// (in `libSystem`, already linked by std). Unlike `/bin/ps`, which is setuid
+/// root and fails with EPERM inside macOS Seatbelt sandboxes, `libproc` works
+/// both sandboxed and unsandboxed without spawning a subprocess.
+#[cfg(target_os = "macos")]
+fn process_table() -> Vec<(u32, u32)> {
+    use std::ffi::{c_int, c_void};
+
+    extern "C" {
+        fn proc_listallpids(buffer: *mut c_void, buffersize: c_int) -> c_int;
+        fn proc_pidinfo(
+            pid: c_int,
+            flavor: c_int,
+            arg: u64,
+            buffer: *mut c_void,
+            buffersize: c_int,
+        ) -> c_int;
+    }
+
+    const PROC_PIDTBSDINFO: c_int = 3;
+    const BSDINFO_SIZE: usize = 136;
+
+    // SAFETY: a null buffer asks libproc for the current pid count.
+    let n = unsafe { proc_listallpids(std::ptr::null_mut(), 0) };
+    if n <= 0 {
+        return Vec::new();
+    }
+    let mut pids = vec![0i32; n as usize + 256];
+    let bytes = (pids.len() * std::mem::size_of::<i32>()) as c_int;
+    // SAFETY: `pids` holds `bytes` bytes.
+    let got = unsafe { proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+    if got <= 0 {
+        return Vec::new();
+    }
+    pids.truncate((got as usize).min(pids.len()));
+    let mut out = Vec::with_capacity(pids.len());
+    let mut b = [0u8; BSDINFO_SIZE];
+    for pid in pids {
+        if pid <= 0 {
+            continue;
+        }
+        // SAFETY: `b` holds `BSDINFO_SIZE` bytes matching `struct proc_bsdinfo`.
+        let sz = unsafe {
+            proc_pidinfo(
+                pid,
+                PROC_PIDTBSDINFO,
+                0,
+                b.as_mut_ptr().cast(),
+                BSDINFO_SIZE as c_int,
+            )
+        };
+        if sz as usize == BSDINFO_SIZE {
+            let pbi_pid = u32::from_ne_bytes(b[12..16].try_into().unwrap());
+            let pbi_ppid = u32::from_ne_bytes(b[16..20].try_into().unwrap());
+            out.push((pbi_pid, pbi_ppid));
+        }
+    }
+    out
+}
+
 /// `(pid, ppid)` for every process, from `ps -A -o pid=,ppid=`.
+#[cfg(not(target_os = "macos"))]
 fn process_table() -> Vec<(u32, u32)> {
     if !cfg!(unix) {
         return Vec::new();
