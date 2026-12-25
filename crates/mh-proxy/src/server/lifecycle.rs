@@ -97,15 +97,11 @@ impl Shared {
         let tick = idle_limit.min(Duration::from_secs(30));
         loop {
             {
-                let mut st = lock(&self.state);
+                let st = lock(&self.state);
                 if self.closing.load(Ordering::SeqCst) {
                     return;
                 }
-                st = self
-                    .state_cv
-                    .wait_timeout(st, tick)
-                    .unwrap_or_else(|e| e.into_inner())
-                    .0;
+                drop(self.state_cv.wait_timeout(st, tick));
                 if self.closing.load(Ordering::SeqCst) {
                     return;
                 }

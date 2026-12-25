@@ -26,6 +26,19 @@ fn is_tool_err(resp: &Value) -> bool {
         == Some(true)
 }
 
+fn rpc(stdin: &mut impl Write, reader: &mut impl BufRead, line: &str) -> Value {
+    writeln!(stdin, "{line}").unwrap();
+    stdin.flush().unwrap();
+    loop {
+        let mut buf = String::new();
+        assert!(reader.read_line(&mut buf).unwrap() > 0);
+        let v = mh_json::parse(buf.trim()).unwrap();
+        if v.get("id").is_some() {
+            return v;
+        }
+    }
+}
+
 fn call_text(resp: &Value) -> String {
     resp.get("result")
         .and_then(|r| r.get("content"))
@@ -90,23 +103,15 @@ fn mr1_25_legatus_and_mem_harness_subagent_env_block_measure_cli_and_mcp() {
 
         let mut stdin = child.stdin.take().unwrap();
         let mut reader = BufReader::new(child.stdout.take().unwrap());
-        let mut rpc = |line: &str| -> Value {
-            writeln!(stdin, "{line}").unwrap();
-            stdin.flush().unwrap();
-            loop {
-                let mut buf = String::new();
-                assert!(reader.read_line(&mut buf).unwrap() > 0);
-                let v = mh_json::parse(buf.trim()).unwrap();
-                if v.get("id").is_some() {
-                    return v;
-                }
-            }
-        };
 
         let _ = rpc(
+            &mut stdin,
+            &mut reader,
             r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#,
         );
         let r_meas = rpc(
+            &mut stdin,
+            &mut reader,
             r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"harness_measure","arguments":{}}}"#,
         );
         assert!(

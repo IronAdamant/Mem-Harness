@@ -319,14 +319,14 @@ fn c2_rt13_suite_sibling_resolution_blocks_poisoned_path_cmd_shims() {
     }
 
     let repo = tmp_repo("rt13");
-    let home = repo.join("_home");
-    let poison = repo.join("_poison");
-    let canary = repo.join("poison_fired.txt");
-    std::fs::create_dir_all(&home).unwrap();
-    std::fs::create_dir_all(&poison).unwrap();
-
     #[cfg(windows)]
     {
+        let home = repo.join("_home");
+        let poison = repo.join("_poison");
+        let canary = repo.join("poison_fired.txt");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&poison).unwrap();
+
         for name in [
             "adsertio.cmd",
             "sigillum.cmd",

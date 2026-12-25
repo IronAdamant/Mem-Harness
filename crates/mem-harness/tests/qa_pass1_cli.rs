@@ -22,6 +22,19 @@ fn tmp_dir(tag: &str) -> PathBuf {
     d
 }
 
+fn rpc(stdin: &mut impl Write, reader: &mut impl BufRead, line: &str) -> Value {
+    writeln!(stdin, "{line}").unwrap();
+    stdin.flush().unwrap();
+    loop {
+        let mut buf = String::new();
+        assert!(reader.read_line(&mut buf).unwrap() > 0, "mcp exited early");
+        let v = mh_json::parse(buf.trim()).unwrap();
+        if v.get("id").is_some() {
+            return v;
+        }
+    }
+}
+
 fn call_text(resp: &Value) -> String {
     resp.get("result")
         .and_then(|r| r.get("content"))
@@ -127,23 +140,17 @@ fn mh_p0_1_mcp_from_home_zero_spawns_refuses_omitted_root_and_measure_accepts_pr
 
     let mut stdin = child.stdin.take().unwrap();
     let mut reader = BufReader::new(child.stdout.take().unwrap());
-    let mut rpc = |line: &str| -> Value {
-        writeln!(stdin, "{line}").unwrap();
-        stdin.flush().unwrap();
-        loop {
-            let mut buf = String::new();
-            assert!(reader.read_line(&mut buf).unwrap() > 0, "mcp exited early");
-            let v = mh_json::parse(buf.trim()).unwrap();
-            if v.get("id").is_some() {
-                return v;
-            }
-        }
-    };
 
     let _ = rpc(
+        &mut stdin,
+        &mut reader,
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#,
     );
-    let _ = rpc(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#);
+    let _ = rpc(
+        &mut stdin,
+        &mut reader,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+    );
     // Allow brief window to confirm zero background discovery spawns occur in $HOME.
     std::thread::sleep(std::time::Duration::from_millis(200));
     assert!(
@@ -152,6 +159,8 @@ fn mh_p0_1_mcp_from_home_zero_spawns_refuses_omitted_root_and_measure_accepts_pr
     );
 
     let r_stele = rpc(
+        &mut stdin,
+        &mut reader,
         r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"stele_harness_status","arguments":{}}}"#,
     );
     assert!(
@@ -160,6 +169,8 @@ fn mh_p0_1_mcp_from_home_zero_spawns_refuses_omitted_root_and_measure_accepts_pr
     );
 
     let r_lint = rpc(
+        &mut stdin,
+        &mut reader,
         r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"harness_lint_brief","arguments":{"text":"Check .gitconfig"}}}"#,
     );
     assert!(
@@ -168,6 +179,8 @@ fn mh_p0_1_mcp_from_home_zero_spawns_refuses_omitted_root_and_measure_accepts_pr
     );
 
     let r_meas_no_root = rpc(
+        &mut stdin,
+        &mut reader,
         r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"harness_measure","arguments":{}}}"#,
     );
     assert!(
@@ -191,7 +204,7 @@ fn mh_p0_1_mcp_from_home_zero_spawns_refuses_omitted_root_and_measure_accepts_pr
         ),
     ])
     .to_json();
-    let r_meas_ok = rpc(&meas_ok_req);
+    let r_meas_ok = rpc(&mut stdin, &mut reader, &meas_ok_req);
     assert!(
         !is_tool_err(&r_meas_ok),
         "harness_measure with explicit valid project_root must succeed: {r_meas_ok:?}"
@@ -229,22 +242,14 @@ fn mh_p1_1_mcp_refuses_legatus_dispatch_when_subagent_env_is_set() {
 
     let mut stdin = child.stdin.take().unwrap();
     let mut reader = BufReader::new(child.stdout.take().unwrap());
-    let mut rpc = |line: &str| -> Value {
-        writeln!(stdin, "{line}").unwrap();
-        stdin.flush().unwrap();
-        loop {
-            let mut buf = String::new();
-            assert!(reader.read_line(&mut buf).unwrap() > 0);
-            let v = mh_json::parse(buf.trim()).unwrap();
-            if v.get("id").is_some() {
-                return v;
-            }
-        }
-    };
     let _ = rpc(
+        &mut stdin,
+        &mut reader,
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#,
     );
     let r_leg = rpc(
+        &mut stdin,
+        &mut reader,
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"legatus_dispatch","arguments":{}}}"#,
     );
     assert!(
@@ -254,6 +259,8 @@ fn mh_p1_1_mcp_refuses_legatus_dispatch_when_subagent_env_is_set() {
     assert!(call_text(&r_leg).contains("lead-only"), "{r_leg:?}");
 
     let r_meas = rpc(
+        &mut stdin,
+        &mut reader,
         r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"harness_measure","arguments":{}}}"#,
     );
     assert!(
@@ -347,23 +354,19 @@ fn mh_p2_1_cache_dir_override_and_cross_repo_zero_spawn_hit() {
         .unwrap();
     let mut in2 = c2.stdin.take().unwrap();
     let mut rd2 = BufReader::new(c2.stdout.take().unwrap());
-    let mut rpc2 = |line: &str| -> Value {
-        writeln!(in2, "{line}").unwrap();
-        in2.flush().unwrap();
-        loop {
-            let mut buf = String::new();
-            assert!(rd2.read_line(&mut buf).unwrap() > 0);
-            let v = mh_json::parse(buf.trim()).unwrap();
-            if v.get("id").is_some() {
-                return v;
-            }
-        }
-    };
-    let _ = rpc2(
+    let _ = rpc(
+        &mut in2,
+        &mut rd2,
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#,
     );
-    let _ = rpc2(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#);
-    let st_reply = rpc2(
+    let _ = rpc(
+        &mut in2,
+        &mut rd2,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+    );
+    let st_reply = rpc(
+        &mut in2,
+        &mut rd2,
         r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"harness_status","arguments":{}}}"#,
     );
     let st = mh_json::parse(&call_text(&st_reply)).unwrap();
