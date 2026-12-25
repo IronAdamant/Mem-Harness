@@ -590,7 +590,11 @@ fn news_line(
         .unwrap_or(file)
         .to_string_lossy()
         .replace('\\', "/");
-    let extra: String = extra.iter().map(|e| format!("; {e}")).collect();
+    let extra: String = extra.iter().fold(String::new(), |mut acc, e| {
+        acc.push_str("; ");
+        acc.push_str(e);
+        acc
+    });
     match kind {
         Kind::HandedBack => Some(format!(
             "- {} handed back; its report is saved at `{rel}`{extra}",
@@ -1075,7 +1079,11 @@ pub fn after_task_stop(cfg: &Config, project: &Path, state: &Path, v: &Value, ru
     let Some(who) = Who::of(&agent) else { return };
     let tail = record_tail(&agent, 1 << 20);
     let left = left_behind(cfg, project, session, id, &tail, None, run);
-    let left: String = left.iter().map(|e| format!("; {e}")).collect();
+    let left: String = left.iter().fold(String::new(), |mut acc, e| {
+        acc.push_str("; ");
+        acc.push_str(e);
+        acc
+    });
     tell_lead(
         state,
         session,
