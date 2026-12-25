@@ -1,4 +1,4 @@
-#![allow(dead_code, clippy::unnecessary_map_or)]
+#![allow(unknown_lints, dead_code, clippy::unnecessary_map_or)]
 
 pub mod compact;
 pub mod crypto;

@@ -7,6 +7,7 @@
 //! and linked-worktree `gitdir:` + `commondir` with UTF-8-safe slicing and strict
 //! symlink/reparse-point plus size guards.
 
+#[cfg(windows)]
 use super::find_trusted_git;
 use std::io::Read;
 use std::path::{Path, PathBuf};
