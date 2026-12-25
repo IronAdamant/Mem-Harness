@@ -236,7 +236,7 @@ fn status_emits_five_state_tool_ledger_and_template_shares_cached_contract() {
     let reqs = [
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#,
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
-        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"harness_status","arguments":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"harness_status","arguments":{"verbose":true}}}"#,
         r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"chisel_diff_impact","arguments":{}}}"#,
         r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"harness_template","arguments":{"kind":"builder","domain_packs":["r-5#rust"]}}}"#,
         r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"harness_template","arguments":{"kind":"critic","domain_packs":["r-5#rust"]}}}"#,
@@ -425,7 +425,7 @@ fn proxy_records_per_diff_verdict_for_chisel_diff_impact_and_exposes_gate_in_sta
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#,
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
         r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"chisel_diff_impact","arguments":{}}}"#,
-        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"harness_status","arguments":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"harness_status","arguments":{"verbose":true}}}"#,
     ];
     let mut opts = Options::default();
     opts.retry_timer = false;
@@ -584,7 +584,7 @@ fn proxy_preserves_chisel_diff_impact_args_validates_harness_call_and_coerces_an
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#,
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
         call_diff.as_str(),
-        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"harness_status","arguments":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"harness_status","arguments":{"verbose":true}}}"#,
         r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"harness_call","arguments":{"tool":"relatum_get","arguments":[1,2,3]}}}"#,
         r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"harness_call","arguments":{"tool":"relatum_get","arguments":"{\"ids\":[\"x\"]}"}}}"#,
         r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"harness_call","arguments":{"tool":"relatum_get","arguments":{"ids":"[\"a\",\"b\"]"}}}}"#,

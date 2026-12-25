@@ -79,6 +79,7 @@ pub fn load_ready_aged(harness: &Path, max_age: Duration) -> Option<(Vec<Readine
                 analysed_at: s(x, "analysed_at"),
                 reviewer_tools: Vec::new(),
                 groups_off: Vec::new(),
+                health: s(x, "health").and_then(|h| mh_core::HealthState::parse(&h)),
             })
         })
         .collect::<Option<Vec<_>>>()?;
@@ -477,7 +478,7 @@ mod tests {
     use super::*;
 
     fn r(name: &str, ready: Option<bool>, state: &str, summary: &str) -> Readiness {
-        Readiness {
+        let mut rd = Readiness {
             backend: name.into(),
             cli: name.into(),
             ready,
@@ -489,7 +490,10 @@ mod tests {
             analysed_at: None,
             reviewer_tools: Vec::new(),
             groups_off: Vec::new(),
-        }
+            health: None,
+        };
+        rd.health = Some(rd.effective_health());
+        rd
     }
 
     /// Chisel 0.27, Wikifier 5.9 and stele-context 2.7 call a map behind
@@ -857,6 +861,7 @@ mod tests {
             analysed_at: None,
             reviewer_tools: Vec::new(),
             groups_off: Vec::new(),
+            health: None,
         };
         assert!(stale_with_fix.behind_without_refresh());
         assert!(
@@ -891,6 +896,7 @@ mod tests {
             analysed_at: None,
             reviewer_tools: Vec::new(),
             groups_off: Vec::new(),
+            health: None,
         };
         assert!(behind_no_count.behind_without_refresh());
         let live2 = ready_lines(&cfg, &[behind_no_count]).join("\n");

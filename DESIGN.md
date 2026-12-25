@@ -1,7 +1,7 @@
 # Mem-Harness design
 
-A harness around Claude Code and Antigravity (AGY) that fronts fourteen std-only Rust tools as one MCP
-server and one set of hooks. Goal: less drift and hallucination, and
+A harness around Claude Code and Antigravity (AGY) that fronts nineteen std-only Rust tools (14 core + 5 optional Phase 5) as one MCP
+server and one set of hooks. Goal: less drift and hallucination, lazy-spawn speed, and
 memories that survive compaction.
 
 ## Rules for all code here
@@ -50,6 +50,7 @@ session): the proxy writes both, the hooks read them.
 - cross-project semantic memory: Mnema (global `~/.mnema` store)
 - macro architecture knowledge graph: Atlas (rebuildable cache via `ATLAS_DIR`)
 - autonomous External-RSI lesson lifecycle & reusable oracles: Praxis (durable data via `PRAXIS_DIR`)
+- optional Phase 5: formal verification (`certum`), trust-boundary TCB axiom ledger (`limes`), benchmark regression gate (`bilanx`), build/cache oracle (`fabrica`), and strictly lead-only local-LLM delegation (`legatus`)
 
 ## Naming
 

@@ -198,3 +198,47 @@ fn hook_help_exits_immediately_without_reading_stdin() {
         .unwrap();
     assert!(out.contains("Usage: mem-harness hook"), "{out}");
 }
+
+#[test]
+fn brief_repo_markdown_exports_under_1000_tokens_and_refuses_home() {
+    let dir = scratch("brief-md");
+    std::fs::create_dir_all(dir.join(".git")).unwrap();
+    std::fs::create_dir_all(dir.join(".swarmnotes")).unwrap();
+    std::fs::write(
+        dir.join(".swarmnotes/r-1.md"),
+        "---\nkind: constraint\nsummary: Keep zero external deps.\nstatus: active\n---\nBody\n",
+    )
+    .unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_mem-harness"))
+        .args(["brief", "--repo", &dir.to_string_lossy(), "--markdown"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "brief --repo --markdown failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let md = String::from_utf8(out.stdout).unwrap();
+    assert!(md.contains("# Portable Engineering Brief"), "{md}");
+    assert!(md.contains("Keep zero external deps."), "{md}");
+    assert!(
+        md.len() <= mh_hooks::portable_brief::PORTABLE_MARKDOWN_MAX_CHARS,
+        "portable markdown brief exceeded <1,000-token cap: {} bytes",
+        md.len()
+    );
+
+    // Refuses $HOME unless --allow-home-root is passed.
+    let home_refused = Command::new(env!("CARGO_BIN_EXE_mem-harness"))
+        .args(["brief", "--repo", r"C:\Users\alice", "--markdown"])
+        .output()
+        .unwrap();
+    assert!(
+        !home_refused.status.success(),
+        "brief --repo $HOME must fail closed"
+    );
+    let stderr = String::from_utf8_lossy(&home_refused.stderr);
+    assert!(stderr.to_ascii_lowercase().contains("home"), "{stderr}");
+
+    std::fs::remove_dir_all(&dir).ok();
+}

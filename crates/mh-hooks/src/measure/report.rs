@@ -280,6 +280,7 @@ mod tests {
                     turns: m.turns,
                     tokens: m.tokens,
                     backend_calls: m.backend_calls,
+                    ..Default::default()
                 },
             );
         }

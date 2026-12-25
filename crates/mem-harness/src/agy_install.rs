@@ -6,33 +6,40 @@ use std::path::Path;
 const AGY_RULES_MD: &str = "\
 # Mem-Harness (AGY Integration)
 
-You have the `mem-harness` MCP server connected, fronting 14 std-only Rust agent tools (sharing the `Velum` core) with single-owner deduplication and externalized per-project stores.
+You have the `mem-harness` MCP server connected (`--host agy`), fronting nineteen std-only Rust agent tools (14 core + 5 optional Phase 5, sharing embedded `Velum v0.3.6`) with single-owner deduplication, lazy-spawn + disk schema caching, dynamic per-call `project_root` routing, and externalized per-project stores.
 
-## Core Harness Commands
-- **Readiness & active tools**: `harness_status` (includes the 5-state `tool_ledger` and `harness_brief` after `/compact`).
-- **Find the right tool**: `harness_ask` in plain words (honors `do_not_use_for` / `route_to` negative triggers); use `harness_call` when a project's `listed_tools` hides a tool.
-- **Role Kernels & templates**: `harness_template` supports all 8 Role Kernels (`coordinator`, `scout`, `analyst`, `debugger`, `builder`, `runner`, `critic`, `steward`), `scout_brief`, and templates (`reviewer`, `finisher`, `checker`, `handback`, `review`, `lead`), composable with Relatum `<id>#<slug>` DomainPacks and Chisel `verification_contract`.
+## Core Harness & Composite Facade Commands
+- **Readiness & active tools**: `harness_status` returns a compact `<2 KB` 5-state health summary (`UNINDEXED | INDEXING | READY_EMPTY | READY | ERROR` + `NOT_INSTALLED`); pass `verbose: true` for full backend diagnostics, allow-lists, and `tool_ledger`.
+- **5 Composite Facades** (always in your top-level menu, `<2 KB` compact default, gracefully skip uninstalled backends):
+  - `harness_code_impact` (`stele` + `wikifier` + `atlas` + `limes`)
+  - `harness_verify_diff` (`chisel` + `probatio` + `adsertio` + `certum` + `bilanx`, chaining chisel-impacted tests into `probatio`)
+  - `harness_remember` (`relatum` + `libellus` + `mnema` + `praxis` routed by `(scope, kind)`)
+  - `harness_recall` (`relatum` + `libellus` + `mnema` + `praxis` + `adsertio` hybrid deduplicated recall)
+  - `harness_brief` (`<800`-token compact repo brief, or `markdown: true` for `<1,000`-token portable Markdown)
+- **Find & lint**: `harness_ask` routes questions to exact schemas (honoring `do_not_use_for` / `route_to`); `harness_lint_brief` runs static anti-smuggling checks and H2 `#L<start>-L<end>` handoff index verification; `harness_call` invokes any unlisted enabled tool.
+- **Role Kernels & Verification Council**: `harness_template` supports all 8 Role Kernels (`coordinator`, `scout`, `analyst`, `debugger`, `builder`, `runner`, `critic`, `steward`), 3-Lens Verification Council templates (`verify_tracer`, `verify_breaker`, `verify_simplifier`), `scout_brief`, and additional cards (`reviewer`, `finisher`, `checker`, `handback`, `review`, `lead`).
 - **Bootstrap missing memory stores**: `harness_init` (most tools also auto-create their store on first write).
 
 ## Single-Owner Tool Map
 - **Code search, definitions, references, impact**: `stele_*`
 - **Import graph, wiki health, file change journal**: `wikifier_*`
-- **Test impact, risk triage, failure issues**: `chisel_*`
+- **Test impact, runner-gate, risk triage, failure issues**: `chisel_*`
 - **Multi-file plans & clean-checkout verification**: `trammel_*`
 - **Mutation testing & seeded faults**: `probatio_*` (`estimate: true` first)
 - **Evidence-checked claims**: `adsertio_*`
 - **Private notes, task board & cost ledger**: `libellus_*` (pass `agent=\"main\"` unless assigned another name)
 - **Shared rules, conventions & swarm notes**: `relatum_*`
-- **Live locks, messages, hand-backs, plan gates & seals**: `hub_*` (pass `agent_id=\"main\"` unless assigned another name)
-- **Canonical content hashes & manifests**: `sigillum_*`
+- **Live locks, messages, hand-backs, plan gates & seals**: `hub_*` (muted for native overlap under AGY unless `shared_worktree_locks: true`)
+- **Canonical content hashes, spec-lock & manifests**: `sigillum_*`
 - **Stuck background process watchman**: `vigil_*`
 - **Cross-project bitemporal semantic memory, rooms, docs & personal skills**: `mnema_*`
 - **Macro architecture knowledge graph, Leiden communities, Brandes God Nodes & cross-modal SQL/Terraform/COBOL impact**: `atlas_*`
 - **External-RSI lesson lifecycle, reusable verification oracles & survivor-driven minimal test-plan**: `praxis_*`
+- **Optional Phase 5 backends**: `certum_*` (formal verification), `limes_*` (trust-boundary & TCB axiom ledger), `bilanx_*` (performance benchmark gate), `fabrica_*` (build/cache oracle), and `legatus_*` (**strictly lead-only** local-LLM worker delegation; blocked for sub-agents).
 
 ## AGY Notes
-- Full lifecycle parity (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `SubagentStart`, `SubagentStop`, `PreCompact`, `PostCompact`, `Stop`) runs the native `mem-harness hook --host agy` binary directly (no Node.js bridge).
-- After `/compact`, call `harness_brief` to reload current rules, task board, claims, plan state, and open issues.
+- Supported AGY lifecycle hooks (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop`) run native `mem-harness hook --host agy` directly, skipping `$HOME` across `workspacePaths[]`, pre-warming installed indexers non-blockingly, and delivering queued hints/news at `PreInvocation` (`mem-harness hook --host agy pre-compact|post-compact|subagent-start|subagent-stop` remain available via CLI for compatibility).
+- `.sigillum/spec-lock.manifest` paths, ancestor directory renames/deletes, and human-only CLI unlock/defer commands are blocked in `PreToolUse`, alongside the Zero-Reuse Failed-Agent Ratchet across all three resume surfaces.
 - Never place stale workspace-local hook/rule shadow copies in `.gemini/` or `.claude/` that duplicate the installed global bundle (`mem-harness doctor` flags shadow copies).
 ";
 
@@ -64,6 +71,12 @@ fn handler(exe: &str, event: &str, timeout: i64) -> Value {
 }
 
 /// Build the AGY `hooks.json` object pointing straight at the native binary.
+///
+/// Emits ONLY the AGY-supported hook events (`SessionStart`, `PreInvocation`,
+/// `PreToolUse`, `PostToolUse`, `Stop`) and valid AGY tool matchers (no
+/// Claude-only `Task`) so `agy plugin validate <dir> --strict` exits `0` with
+/// `0` warnings (`C1-E2E-7`). CLI `mem-harness hook --host agy pre-compact |
+/// post-compact | subagent-start | subagent-stop` remain supported directly.
 pub fn agy_hooks_json(exe: &str) -> Value {
     let edit_matcher = mh_hooks::agy::AGY_GATE_MATCHER;
     let dispatch_matcher = mh_hooks::agy::AGY_DISPATCH_MATCHER;
@@ -99,22 +112,6 @@ pub fn agy_hooks_json(exe: &str) -> Value {
                     ("hooks", Value::Array(vec![handler(exe, "post-tool", 10)])),
                 ])]),
             ),
-            (
-                "SubagentStart",
-                Value::Array(vec![handler(exe, "subagent-start", 15)]),
-            ),
-            (
-                "SubagentStop",
-                Value::Array(vec![handler(exe, "subagent-stop", 15)]),
-            ),
-            (
-                "PreCompact",
-                Value::Array(vec![handler(exe, "pre-compact", 10)]),
-            ),
-            (
-                "PostCompact",
-                Value::Array(vec![handler(exe, "post-compact", 30)]),
-            ),
             ("Stop", Value::Array(vec![handler(exe, "stop", 15)])),
         ]),
     )])
@@ -135,7 +132,7 @@ pub fn write_plugin(dir: &Path, exe: &str) -> Result<(), String> {
         (
             "description",
             Value::str(
-                "Native lifecycle hooks and rules fronting fourteen std-only Rust agent tools.",
+                "Native lifecycle hooks and rules fronting nineteen std-only Rust agent tools.",
             ),
         ),
         (
@@ -187,13 +184,16 @@ mod tests {
             "PreInvocation",
             "PreToolUse",
             "PostToolUse",
-            "SubagentStart",
-            "SubagentStop",
-            "PreCompact",
-            "PostCompact",
             "Stop",
         ] {
             assert!(mh.get(ev).is_some(), "missing AGY lifecycle event {ev}");
+        }
+        // C1-E2E-7: unsupported AGY events must not be emitted in hooks.json.
+        for bad_ev in ["SubagentStart", "SubagentStop", "PreCompact", "PostCompact"] {
+            assert!(
+                mh.get(bad_ev).is_none(),
+                "AGY hooks.json must not emit unsupported event {bad_ev}"
+            );
         }
         assert_eq!(
             plugin.get("version").and_then(Value::as_str),
@@ -223,9 +223,17 @@ mod tests {
             );
         }
         let dispatch_matcher = pre[1].get("matcher").and_then(Value::as_str).unwrap();
-        for tool in mh_hooks::gates::DISPATCH_TOOLS {
+        assert!(
+            !dispatch_matcher.split('|').any(|t| t == "Task"),
+            "AGY PreToolUse dispatch matcher must omit Claude-only `Task`: {dispatch_matcher}"
+        );
+        for tool in mh_hooks::gates::DISPATCH_TOOLS
+            .iter()
+            .copied()
+            .filter(|t| *t != "Task")
+        {
             assert!(
-                dispatch_matcher.split('|').any(|t| t == *tool),
+                dispatch_matcher.split('|').any(|t| t == tool),
                 "AGY PreToolUse dispatch matcher missing {tool}: {dispatch_matcher}"
             );
         }

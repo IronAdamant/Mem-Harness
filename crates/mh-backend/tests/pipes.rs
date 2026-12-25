@@ -324,7 +324,11 @@ fn one_large_call_to_a_busy_server_is_not_a_backlog() {
         BackendSpec::stdio("pl", FAKE, &["script", "serial"])
     };
     let sink: EventSink = Arc::new(|_, _| {});
-    let b = Arc::new(StdioBackend::new(&spec, vec![], &dir, sink).with_limits(limits(20_000)));
+    let b = Arc::new(
+        StdioBackend::new(&spec, vec![], &dir, sink)
+            .with_limits(limits(20_000))
+            .with_max_outbound_line(usize::MAX),
+    );
     b.start().unwrap();
     let b1 = b.clone();
     let slow =

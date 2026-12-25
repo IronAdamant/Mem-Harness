@@ -4,17 +4,26 @@
 use mh_core::Config;
 use mh_json::Value;
 
-/// The most `instructions` may hold; Claude Code shows it in every session.
-pub const INSTRUCTIONS_MAX: usize = 2600;
+/// The most `instructions` may hold; Claude Code and AGY show it in every session.
+pub const INSTRUCTIONS_MAX: usize = 3600;
 
 /// The `instructions` of the `initialize` reply: who owns each feature,
 /// which tool answers which question, and the rule to re-read claims and
 /// rules after compaction. Never longer than [`INSTRUCTIONS_MAX`] bytes:
 /// route lines that do not fit are dropped and the last line says so.
 pub fn instructions(cfg: &Config) -> String {
-    // With a short list (`listed_tools`) the tools that are not listed
-    // are said in the same sentence, so few route lines make way for it.
-    let ask = if cfg.listed_tools.is_some() {
+    instructions_for_host(
+        cfg,
+        &mh_core::HostProfile::for_host(mh_core::HostKind::Claude, false),
+    )
+}
+
+/// Host-aware [`instructions`]: on AGY (`HostKind::Agy`), `harness_call` is
+/// always registered so muted tools remain reachable even without `listed_tools`.
+pub fn instructions_for_host(cfg: &Config, host: &mh_core::HostProfile) -> String {
+    // With a short list (`listed_tools`) or AGY host muting, mention `harness_call`.
+    let has_call = cfg.listed_tools.is_some() || host.kind == mh_core::HostKind::Agy;
+    let ask = if has_call {
         "Unsure which tool, or it is not listed? harness_ask(question) names it, schema included; \
          harness_call {tool, arguments} runs one not listed."
     } else {
@@ -112,23 +121,45 @@ pub fn status_def() -> Value {
         (
             "description",
             Value::str(
-                "Can each backend answer for this project? Per backend: `ready` (true, false, or null when unknown), \
-                 its `state`, a one-line `summary` and the `fix` call; whether its server is up, its last error, \
-                 version and tool count, what is hidden there. Also `tools` listed of those on, \
-                 `read_only_tools` and `allow_list`: the line \
-                 to paste into an agent definition for a reviewer; `jobs` the harness is waiting on; calls this \
-                 session. Call it at session start and when a tool is missing, fails or answers empty.",
+                "Compact (<2 KB) project health summary across backends (5-state UNINDEXED|INDEXING|READY_EMPTY|READY|ERROR \
+                 + NOT_INSTALLED), gate blockers, active jobs, spec-lock status, and failure count. \
+                 Params: verbose? (bool, default false; true returns full backends, allow_list, ownership, failures, tool_ledger), \
+                 project_root? (string), host? (agy|claude|generic).",
             ),
         ),
-        ("inputSchema", empty_schema()),
+        (
+            "inputSchema",
+            Value::obj(vec![
+                ("type", Value::str("object")),
+                (
+                    "properties",
+                    Value::obj(vec![
+                        (
+                            "verbose",
+                            Value::obj(vec![
+                                ("type", Value::str("boolean")),
+                                ("description", Value::str("Return full diagnostic payload (default false, <2 KB compact).")),
+                            ]),
+                        ),
+                        (
+                            "project_root",
+                            Value::obj(vec![
+                                ("type", Value::str("string")),
+                                ("description", Value::str("Target git repository/worktree root (refuses $HOME, system dirs, and external non-git dirs).")),
+                            ]),
+                        ),
+                        (
+                            "host",
+                            Value::obj(vec![
+                                ("type", Value::str("string")),
+                                ("description", Value::str("Optional host profile override: agy | claude | generic.")),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ]),
+        ),
         ("annotations", read_only()),
-    ])
-}
-
-fn empty_schema() -> Value {
-    Value::obj(vec![
-        ("type", Value::str("object")),
-        ("properties", Value::obj(vec![])),
     ])
 }
 
@@ -175,15 +206,15 @@ pub fn ask_def() -> Value {
     ])
 }
 
-/// `harness_call`, listed only with a short list (`listed_tools`). Not
-/// read-only: it reaches every tool that is on.
+/// `harness_call`, listed with a short list (`listed_tools`) or under `--host agy`.
+/// Not read-only: it reaches every tool that is on.
 pub fn call_def() -> Value {
     Value::obj(vec![
         ("name", Value::str(CALL_TOOL)),
         (
             "description",
             Value::str(
-                "Run a tool that is on but not listed here (this project lists a short list). Same arguments, \
+                "Run a tool that is on but not listed here (short list or host profile muting). Same arguments, \
                  reply and errors as calling the tool itself. harness_ask gives a tool's input schema.",
             ),
         ),
@@ -229,9 +260,10 @@ pub fn template_def(kinds: &[&str]) -> Value {
             "description",
             Value::str(format!(
                 "Ready text with this session's tool names: role cards (coordinator, scout, analyst, \
-                 debugger, builder, runner, critic, steward), scout_brief, and additional cards (reviewer, finisher, \
-                 checker, handback, review, lead), optionally composed with Relatum domain_packs and Chisel \
-                 verification_contract. Kinds: {}.",
+                 debugger, builder, runner, critic, steward), 3-Lens Verification Council templates \
+                 (verify_tracer, verify_breaker, verify_simplifier), scout_brief, and additional cards \
+                 (reviewer, finisher, checker, handback, review, lead), optionally composed with Relatum \
+                 domain_packs and Chisel verification_contract. Kinds: {}.",
                 kinds.join(", ")
             )),
         ),
@@ -264,6 +296,13 @@ pub fn template_def(kinds: &[&str]) -> Value {
                                 ("description", Value::str("Optional Chisel verification_contract (R0/R1/R2) injected identically into builder, runner, and critic/reviewer cards.")),
                             ]),
                         ),
+                        (
+                            "project_root",
+                            Value::obj(vec![
+                                ("type", Value::str("string")),
+                                ("description", Value::str("Optional repository root to load specs, verification_contract, and Praxis context from.")),
+                            ]),
+                        ),
                     ]),
                 ),
                 ("required", Value::Array(vec![Value::str("kind")])),
@@ -280,12 +319,39 @@ pub fn lint_def() -> Value {
         (
             "description",
             Value::str(
-                "How much will this brief make an agent read before it starts? Pass the brief you are about to \
-                 send; get the files it names (line ranges count only those lines), about how many tokens they \
-                 are (bytes / 4) and the largest ones.",
+                "Lint a coordinator brief before dispatch: token/file reading estimate, static anti-smuggling \
+                 checks (localhost mocks, dummy fallbacks, synthetic fixtures, --skip/--no-strict waivers, \
+                 liveness-only > 0 checks), and H2 #L<start>-L<end> seam handoff index verification. \
+                 Params: text (string, required), project_root? (string).",
             ),
         ),
-        ("inputSchema", one_string("text", "The brief, as you would send it.")),
+        (
+            "inputSchema",
+            Value::obj(vec![
+                ("type", Value::str("object")),
+                (
+                    "properties",
+                    Value::obj(vec![
+                        (
+                            "text",
+                            Value::obj(vec![
+                                ("type", Value::str("string")),
+                                ("description", Value::str("The brief, as you would send it.")),
+                            ]),
+                        ),
+                        (
+                            "project_root",
+                            Value::obj(vec![
+                                ("type", Value::str("string")),
+                                ("description", Value::str("Optional repository root to resolve brief file paths against.")),
+                            ]),
+                        ),
+                    ]),
+                ),
+                ("required", Value::Array(vec![Value::str("text")])),
+                ("additionalProperties", Value::Bool(false)),
+            ]),
+        ),
         ("annotations", read_only()),
     ])
 }

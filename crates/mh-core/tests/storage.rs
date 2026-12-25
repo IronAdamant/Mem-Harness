@@ -135,7 +135,13 @@ fn launch_adds_the_store_by_variable_or_flag() {
             "CHISEL_STORAGE_DIR",
             "TRAMMEL_DB_PATH",
             "ATLAS_DIR",
-            "PRAXIS_DIR"
+            "PRAXIS_DIR",
+            "CERTUM_CACHE_DIR",
+            "LIMES_CACHE_DIR",
+            "BILANX_STORE_DIR",
+            "LEGATUS_DIR",
+            "LEGATUS_RUNS_FILE",
+            "VIGIL_GROUPS_FILE"
         ]
     );
 }

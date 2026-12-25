@@ -16,6 +16,14 @@ pub enum Target {
     Template,
     /// The built-in `harness_lint_brief`.
     LintBrief,
+    /// The built-in `harness_code_impact` composite facade.
+    CodeImpact,
+    /// The built-in `harness_verify_diff` composite facade.
+    VerifyDiff,
+    /// The built-in `harness_remember` composite facade.
+    Remember,
+    /// The built-in `harness_recall` composite facade.
+    Recall,
     /// The built-in `harness_call` (only with a short list).
     Call,
     /// `natives[i]`.
@@ -71,28 +79,40 @@ pub struct ReadOnly {
 }
 
 impl ReadOnly {
-    /// The line to paste into an agent definition: the host's own
-    /// read-only tools, then every read-only harness tool by full name
-    /// (single names work in an allow-list; the server wildcard is refused).
-    pub fn allow_line(&self) -> String {
-        let mut parts: Vec<String> = vec!["Read".into(), "Glob".into(), "Grep".into()];
-        for (_, names) in &self.by_backend {
-            for n in names {
-                parts.push(format!("mcp__{}__{n}", self.server));
-            }
+    /// Host-aware allow-list line (`Read, Glob, Grep` for Claude; `read_file,
+    /// run_command, call_mcp_tool` for AGY) plus every listed read-only harness tool.
+    pub fn allow_line_for(&self, profile: &mh_core::HostProfile) -> String {
+        let mut names = Vec::new();
+        for (_, list) in &self.by_backend {
+            names.extend(list.iter().cloned());
         }
-        format!("tools: {}", parts.join(", "))
+        profile.allow_line(&self.server, &names)
     }
 
-    /// The line for a reviewer that seeds faults: [`ReadOnly::allow_line`]
-    /// plus the seeded-fault tools, which are not read-only (each writes
-    /// only Probatio's cache and its own out folder in the worktree).
-    pub fn reviewer_line(&self) -> String {
-        let mut line = self.allow_line();
-        for (n, _) in &self.seeded {
-            line.push_str(&format!(", mcp__{}__{n}", self.server));
+    /// Host-aware reviewer allow-list line including Probatio seeded-fault tools.
+    pub fn reviewer_line_for(&self, profile: &mh_core::HostProfile) -> String {
+        let mut names = Vec::new();
+        for (_, list) in &self.by_backend {
+            names.extend(list.iter().cloned());
         }
-        line
+        profile.reviewer_line(&self.server, &names, &self.seeded)
+    }
+
+    /// The line to paste into an agent definition (Claude Code defaults):
+    /// the host's own read-only tools, then every read-only harness tool by full name.
+    pub fn allow_line(&self) -> String {
+        self.allow_line_for(&mh_core::HostProfile::for_host(
+            mh_core::HostKind::Claude,
+            false,
+        ))
+    }
+
+    /// The line for a reviewer that seeds faults (Claude Code defaults).
+    pub fn reviewer_line(&self) -> String {
+        self.reviewer_line_for(&mh_core::HostProfile::for_host(
+            mh_core::HostKind::Claude,
+            false,
+        ))
     }
 
     /// `{<exposed name>: <what it writes>}` of the seeded-fault tools.
@@ -154,6 +174,9 @@ pub struct Catalog {
     pub listed: Vec<Value>,
     /// The names in `listed`.
     pub listed_names: HashSet<String>,
+    /// Exposed names muted from `listed` by host native-overlap suppression
+    /// (e.g. `vigil_*`, `hub_*`, `libellus_board` under `--host agy`).
+    pub muted_names: HashSet<String>,
     pub targets: HashMap<String, Target>,
     /// Exposed tool count per backend.
     pub counts: Vec<usize>,
@@ -170,10 +193,14 @@ pub struct Catalog {
 
 impl Catalog {
     /// Build from the native definitions, each with where it leads, and
-    /// each backend's name and raw tools. Returns the catalog and one
+    /// each backend's name and raw tools, applying `host_profile`
+    /// native-overlap suppression (muting overlapping `hub` messaging, `vigil`
+    /// watchman, and `libellus` board tools from default AGY `listed` menu
+    /// unless `shared_worktree_locks: true`). Returns the catalog and one
     /// message per name collision.
-    pub fn build(
+    pub fn build_for_host(
         cfg: &Config,
+        host_profile: &mh_core::HostProfile,
         native_defs: &[(Value, Target)],
         backends: &[(&str, &[Value])],
     ) -> (Catalog, Vec<String>) {
@@ -185,6 +212,10 @@ impl Catalog {
         };
         let mut notes = Vec::new();
         let mut owner_of: HashMap<String, String> = HashMap::new();
+        // C1-RT-10: hide lead-only tools (`harness_measure`, `legatus_*`) from
+        // `tools/list` whenever a sub-agent env (`MEM_HARNESS_SUBAGENT=1` or
+        // `LEGATUS_SUBAGENT=1`) is active.
+        let hide_lead_only = mh_core::is_subagent_env();
         for (i, (def, target)) in native_defs.iter().enumerate() {
             let Some(name) = def.get("name").and_then(Value::as_str) else {
                 notes.push(format!("native tool #{i} has no name; skipped"));
@@ -199,8 +230,10 @@ impl Catalog {
             owner_of.insert(name.to_string(), "a native tool".to_string());
             cat.targets.insert(name.to_string(), target.clone());
             cat.tools.push(def.clone());
-            cat.listed.push(def.clone());
-            cat.listed_names.insert(name.to_string());
+            if !(hide_lead_only && mh_core::is_lead_only_tool(name)) {
+                cat.listed.push(def.clone());
+                cat.listed_names.insert(name.to_string());
+            }
         }
         for (bi, (bname, tools)) in backends.iter().enumerate() {
             let disabled = cfg.disabled_in(bname);
@@ -231,8 +264,13 @@ impl Catalog {
                 let mut def = tool.clone();
                 def.set("name", Value::str(exposed.clone()));
                 owner_of.insert(exposed.clone(), format!("{bname}'s {orig:?}"));
-                // The short list only narrows what is already exposed.
-                if cfg.short_listed(&exposed) {
+                // The short list, AGY native-overlap suppression, and sub-agent
+                // lead-only filtering narrow what is listed in `tools/list`.
+                if (hide_lead_only && mh_core::is_lead_only_tool(&exposed))
+                    || host_profile.is_native_overlap_muted(&exposed)
+                {
+                    cat.muted_names.insert(exposed.clone());
+                } else if cfg.short_listed(&exposed) {
                     cat.listed.push(def.clone());
                     cat.listed_names.insert(exposed.clone());
                 }
@@ -293,18 +331,29 @@ impl Catalog {
                     seeded.push((name.to_string(), w.to_string()));
                 }
             }
+            if let Some(Target::VerifyDiff) = self.targets.get(name) {
+                if self.listed_names.contains(name)
+                    && (self.targets.contains_key("probatio_mutate_diff")
+                        || self.targets.contains_key("bilanx_replay"))
+                {
+                    seeded.push((
+                        name.to_string(),
+                        "chains probatio_mutate_diff (writes .probatio/diff/ & mutant cache) and optional bilanx_replay".to_string(),
+                    ));
+                }
+            }
             let hint = def.get("annotations").and_then(|a| a.get("readOnlyHint"));
             if slot > 0 && hint.is_some() {
                 annotated[slot - 1] = true;
             }
             if hint.and_then(Value::as_bool) == Some(true) {
-                // `harness_measure` is lead-only (never offered to sub-agents).
-                if name == "harness_measure" {
+                // Lead-only tools (`harness_measure`, `legatus_*`) are never offered to sub-agents.
+                if mh_core::is_lead_only_tool(name) {
                     continue;
                 }
                 if self.listed_names.contains(name) {
                     by[slot].1.push(name.to_string());
-                } else {
+                } else if !self.muted_names.contains(name) {
                     not_listed.push(name.to_string());
                 }
             }

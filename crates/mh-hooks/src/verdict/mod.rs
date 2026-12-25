@@ -9,6 +9,7 @@
 pub mod chisel;
 pub mod git;
 pub mod render;
+pub mod runner_gate;
 pub mod store;
 
 pub use chisel::{from_old_map, reported, Reported};

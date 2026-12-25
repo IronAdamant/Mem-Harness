@@ -284,9 +284,30 @@ fn run_inner(
     env: &[(String, String)],
     input: Option<&str>,
 ) -> Result<CmdOut, String> {
-    let path = mh_core::project::find_command(program, cwd)
-        .ok_or_else(|| format!("{program} not found on PATH or in ~/.cargo/bin; install it"))?;
+    let is_git = mh_core::git_exec::is_git_program(program);
+    let path = if is_git {
+        mh_core::git_exec::find_trusted_git()
+            .ok_or_else(|| "git not found at trusted OS locations".to_string())?
+    } else {
+        let found = mh_core::project::find_command(program, cwd).ok_or_else(|| {
+            format!("{program} not found in current_exe dir, ~/.cargo/bin, or PATH; install it")
+        })?;
+        // Defense-in-depth (`C2-RT-13`): never launch an untrusted `.cmd`/`.bat`/symlink
+        // shim for an IronAdamant suite sibling binary.
+        if mh_core::project::is_suite_sibling_command(program)
+            && !mh_core::project::is_trusted_suite_binary(&found)
+        {
+            return Err(format!(
+                "refusing untrusted suite sibling binary {}",
+                found.display()
+            ));
+        }
+        found
+    };
     let mut cmd = Command::new(path);
+    // C1-RT-4 & C1-RT-5: scrub all caller GIT_* env vars case-insensitively and
+    // isolate global/system git config for git and every spawned child CLI.
+    mh_core::git_exec::scrub_git_env(&mut cmd);
     if let Some(common) = CHILD_ENV.get() {
         cmd.envs(common.iter().map(|(k, v)| (k, v)));
     }
@@ -297,8 +318,13 @@ fn run_inner(
         }
     }
     cmd.envs(env.iter().map(|(k, v)| (k, v)));
-    cmd.args(args)
-        .current_dir(cwd)
+    if is_git {
+        let hardened = mh_core::git_exec::hardened_git_args_for(cwd, args);
+        cmd.args(hardened);
+    } else {
+        cmd.args(args);
+    }
+    cmd.current_dir(cwd)
         .stdin(if input.is_some() {
             Stdio::piped()
         } else {

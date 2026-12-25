@@ -8,12 +8,33 @@ use mh_json::Value;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-/// The JSON a tool result carries: `structuredContent` when it is an
-/// object, else the first text item that parses as a JSON object.
+/// Strip an outer `<stored-data>...</stored-data>` fence emitted by backends
+/// using `velum::mcp::ToolResult::ok_fenced` (e.g. `stele`, `atlas`, `praxis`,
+/// `mnema`, `limes`) so facade and job parsers can read their structured JSON body.
+fn unwrap_stored_data(raw: &str) -> &str {
+    let t = raw.trim();
+    if let Some(inner) = t
+        .strip_prefix("<stored-data>")
+        .and_then(|rest| rest.strip_suffix("</stored-data>"))
+    {
+        return inner.trim();
+    }
+    if let Some(open) = t.find("<stored-data>") {
+        let after = &t[open + "<stored-data>".len()..];
+        if let Some(close) = after.rfind("</stored-data>") {
+            return after[..close].trim();
+        }
+    }
+    t
+}
+
+/// The JSON a tool result carries: `structuredContent` when it is an object or
+/// array, else the first text item (plain or `<stored-data>` fenced) that
+/// parses as a JSON object or JSON array (`C1-E2E-8`, e.g. `stele_search`).
 pub fn payload(result: &Value) -> Option<Value> {
     if let Some(sc) = result
         .get("structuredContent")
-        .filter(|v| v.as_object().is_some())
+        .filter(|v| v.as_object().is_some() || v.as_array().is_some())
     {
         return Some(sc.clone());
     }
@@ -23,8 +44,8 @@ pub fn payload(result: &Value) -> Option<Value> {
         .iter()
         .filter(|c| c.get("type").and_then(Value::as_str) == Some("text"))
         .find_map(|c| {
-            let v = mh_json::parse(c.get("text")?.as_str()?.trim()).ok()?;
-            v.as_object().is_some().then_some(v)
+            let v = mh_json::parse(unwrap_stored_data(c.get("text")?.as_str()?)).ok()?;
+            (v.as_object().is_some() || v.as_array().is_some()).then_some(v)
         })
 }
 
@@ -67,6 +88,27 @@ pub fn running(status: Option<&str>) -> bool {
         status,
         None | Some("queued" | "running" | "pending" | "started")
     )
+}
+
+/// Returns `true` when a backend payload reports a structured non-error
+/// cold-start `"indexing"` / `"building"` state (never logged into `failures.by_backend`).
+pub fn is_indexing_payload(p: &Value) -> bool {
+    let status = p
+        .get("status")
+        .or_else(|| p.get("state"))
+        .and_then(Value::as_str)
+        .map(str::to_ascii_lowercase);
+    if matches!(status.as_deref(), Some("indexing" | "building")) {
+        return true;
+    }
+    p.get("health")
+        .and_then(Value::as_str)
+        .is_some_and(|h| h.eq_ignore_ascii_case("INDEXING"))
+}
+
+/// Returns `true` when a tool reply carries a structured `status: "indexing"` payload.
+pub fn is_indexing_reply(result: &Value) -> bool {
+    payload(result).is_some_and(|p| is_indexing_payload(&p))
 }
 
 /// Longest job summary kept for the inbox record.
@@ -244,6 +286,25 @@ mod tests {
         assert_eq!(ended("done"), Some("completed"));
         assert_eq!(ended("running"), None);
         assert!(running(None) && running(Some("queued")) && !running(Some("failed")));
+    }
+
+    #[test]
+    fn payload_unwraps_stored_data_fenced_json() {
+        let fenced = mh_json::parse(
+            r#"{"content":[{"type":"text","text":"<stored-data>\n{\"lessons\":[{\"id\":\"p1\",\"summary\":\"rule\"}],\"status\":\"indexing\"}\n</stored-data>"}]}"#,
+        )
+        .unwrap();
+        let p = payload(&fenced).expect("should parse fenced JSON");
+        assert!(p.get("lessons").and_then(Value::as_array).is_some());
+        assert!(is_indexing_reply(&fenced));
+
+        // C1-E2E-8: fenced JSON arrays (like stele_search) parse cleanly too.
+        let fenced_arr = mh_json::parse(
+            r#"{"content":[{"type":"text","text":"<stored-data>\n[{\"path\":\"src/lib.rs\",\"score\":0.9}]\n</stored-data>"}]}"#,
+        )
+        .unwrap();
+        let arr = payload(&fenced_arr).expect("should parse fenced JSON array");
+        assert_eq!(arr.as_array().unwrap().len(), 1);
     }
 
     #[test]

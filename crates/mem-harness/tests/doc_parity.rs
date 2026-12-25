@@ -3,7 +3,7 @@
 //! Catches stale docs ("nine"/"ten" backend counts, missing role kernels,
 //! version drift across manifests, or dropped single-owner deduplication entries).
 
-use mh_core::config::ROLE_KERNELS;
+use mh_core::config::{COUNCIL_TEMPLATES, ROLE_KERNELS};
 use mh_core::Config;
 use mh_json::Value;
 use std::path::PathBuf;
@@ -66,51 +66,70 @@ fn versions_match_across_cargo_server_and_npm_manifests() {
 }
 
 #[test]
-fn docs_and_config_agree_on_fourteen_backends_thirteen_ownerships_and_eight_role_kernels() {
+fn docs_and_config_agree_on_nineteen_backends_eighteen_ownerships_and_templates() {
     let cfg = Config::builtin();
-    assert_eq!(cfg.backends.len(), 14, "must front all 14 backends");
+    assert_eq!(cfg.backends.len(), 19, "must front all 19 backends");
     assert_eq!(
         cfg.ownership.len(),
-        13,
-        "must preserve all 13 single-owner deduplication entries"
+        18,
+        "must preserve all 18 single-owner deduplication entries"
     );
 
     let readme = read("README.md");
     assert!(
-        readme.contains("fourteen std-only"),
-        "README must state fourteen tools"
+        readme.contains("nineteen std-only"),
+        "README must state nineteen std-only tools"
     );
     assert!(
-        !readme.contains("eleven std-only") && !readme.contains("ten std-only"),
+        !readme.contains("fourteen std-only")
+            && !readme.contains("eleven std-only")
+            && !readme.contains("ten std-only"),
         "README must not contain stale backend counts"
     );
-    for tool in ["Mnema", "Atlas", "Praxis", "Velum"] {
+    for tool in [
+        "Mnema", "Atlas", "Praxis", "Velum", "Certum", "Limes", "Bilanx", "Fabrica", "Legatus",
+    ] {
         assert!(readme.contains(tool), "README.md missing `{tool}`");
+    }
+    for facade in [
+        "harness_code_impact",
+        "harness_verify_diff",
+        "harness_remember",
+        "harness_recall",
+        "harness_brief",
+    ] {
+        assert!(
+            readme.contains(&format!("`{facade}`")),
+            "README.md missing composite facade `{facade}`"
+        );
     }
 
     let backend_lib = read("crates/mh-backend/src/lib.rs");
     assert!(
-        !backend_lib.contains("eleven suite tools") && !backend_lib.contains("nine suite tools"),
+        !backend_lib.contains("fourteen suite tools")
+            && !backend_lib.contains("eleven suite tools")
+            && !backend_lib.contains("nine suite tools"),
         "mh-backend lib.rs still has stale suite tool count"
     );
 
     let server_raw = read("server.json");
     assert!(
-        server_raw.contains("fourteen")
+        server_raw.contains("nineteen")
+            && !server_raw.contains("fourteen")
             && !server_raw.contains("eleven")
             && !server_raw.contains("ten std-only"),
-        "server.json must describe fourteen suite tools"
+        "server.json must describe nineteen suite tools"
     );
 
-    // Every Role Kernel + scout_brief + legacy cards must exist in builtin config and README.
-    for role in ROLE_KERNELS {
+    // Every Role Kernel + 3-Lens Verification Council + scout_brief + extra cards must exist in builtin config and README.
+    for role in ROLE_KERNELS.iter().chain(COUNCIL_TEMPLATES.iter()) {
         assert!(
             cfg.templates.texts.contains_key(*role),
-            "default-harness.json missing Role Kernel `{role}`"
+            "default-harness.json missing template `{role}`"
         );
         assert!(
             readme.contains(&format!("`{role}`")),
-            "README.md missing Role Kernel `{role}`"
+            "README.md missing template `{role}`"
         );
     }
     for extra in [

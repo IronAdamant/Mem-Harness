@@ -36,46 +36,23 @@ fn build_filter(
     })
 }
 
-const SUBAGENT_ENV_KEYS: &[&str] = &[
-    "MEM_HARNESS_AGENT_ID",
-    "CLAUDE_CODE_SUBAGENT",
-    "CLAUDE_SUBAGENT",
-    "AGY_SUBAGENT_ID",
-    "SUBAGENT_ID",
-];
-
 /// Returns `Some(reason)` when environment variables indicate a sub-agent
 /// rather than the lead or a user at a terminal (case-insensitive for Windows).
+#[cfg(test)]
 pub fn subagent_env_refusal_in<'a, I>(vars: I) -> Option<String>
 where
     I: IntoIterator<Item = (&'a str, &'a str)>,
 {
-    for (k, v) in vars {
-        let val = v.trim();
-        if val.is_empty() {
-            continue;
-        }
-        let upper = k.to_ascii_uppercase();
-        if SUBAGENT_ENV_KEYS.contains(&upper.as_str()) {
-            let low = val.to_ascii_lowercase();
-            if upper == "MEM_HARNESS_AGENT_ID"
-                && matches!(low.as_str(), "main" | "lead" | "coordinator")
-            {
-                continue;
-            }
-            return Some(
-                "mem-harness measure is for the lead only and does not show a sub-agent figures about itself.".into(),
-            );
-        }
-    }
-    None
+    mh_core::is_subagent_env_in(vars).then(|| {
+        "mem-harness measure is for the lead only and does not show a sub-agent figures about itself.".into()
+    })
 }
 
 fn check_not_subagent_env() -> Result<(), String> {
-    let vars: Vec<(String, String)> = std::env::vars().collect();
-    let pairs: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    if let Some(why) = subagent_env_refusal_in(pairs) {
-        return Err(why);
+    if mh_core::is_subagent_env() {
+        return Err(
+            "mem-harness measure is for the lead only and does not show a sub-agent figures about itself.".into(),
+        );
     }
     Ok(())
 }
@@ -121,7 +98,7 @@ pub fn cmd_measure(rest: &[String]) -> Result<(), String> {
     let root = project::root()?;
     let harness = inbox::harness_dir(&root)
         .ok_or("no home folder to read measurement store from; set HOME or MEM_HARNESS_DATA_DIR")?;
-    let runs = measure::load_runs(&harness);
+    let runs = measure::load_all_runs(&harness, &root);
     let report = measure::summarize(&runs, &filter);
     if json {
         println!("{}", report.to_value().to_json());
@@ -132,9 +109,11 @@ pub fn cmd_measure(rest: &[String]) -> Result<(), String> {
 }
 
 /// Build the `harness_measure` native MCP tool (lead-only: never shows a
-/// sub-agent token figures about itself).
-pub fn native_tool(root: &Path) -> mh_proxy::NativeTool {
-    let root_buf = root.to_path_buf();
+/// sub-agent token figures about itself). Accepts per-call `project_root` and
+/// refuses `$HOME`, system dirs, external non-git dirs, and omitted
+/// `project_root` when launched outside a repository (`root == None`).
+pub fn native_tool(root: Option<&Path>) -> mh_proxy::NativeTool {
+    let root_buf = root.map(Path::to_path_buf);
     let str_prop = |desc: &str| {
         Value::obj(vec![
             ("type", Value::str("string")),
@@ -164,6 +143,10 @@ pub fn native_tool(root: &Path) -> mh_proxy::NativeTool {
                     "format",
                     str_prop("Output format: \"json\" (default) or \"text\" (compact table)."),
                 ),
+                (
+                    "project_root",
+                    str_prop("Target git repository/worktree root (refuses $HOME, system dirs, and external non-git dirs)."),
+                ),
             ]),
         ),
         ("required", Value::Array(vec![])),
@@ -175,7 +158,7 @@ pub fn native_tool(root: &Path) -> mh_proxy::NativeTool {
             (
                 "description",
                 Value::str(
-                    "Lead-only measurement of sub-agent runs (never call from a sub-agent about itself): tokens, turns, wall time, backend calls, end states, and a median table comparing runs with vs without each backend.",
+                    "Lead-only measurement of sub-agent runs (never call from a sub-agent about itself): tokens, turns, wall time, backend calls, end states, and a median table comparing runs with vs without each backend. Params: since?, lane?, agent_type?, format?, project_root?.",
                 ),
             ),
             ("inputSchema", schema),
@@ -186,18 +169,27 @@ pub fn native_tool(root: &Path) -> mh_proxy::NativeTool {
         ]),
         run: Arc::new(move |args: Value| {
             // Never return token figures to a sub-agent about itself.
-            if check_not_subagent_env().is_err() {
+            if check_not_subagent_env().is_err() || args_mark_subagent(&args) {
                 return Err(
                     "harness_measure is for the lead only and does not show a sub-agent figures about itself.".into(),
                 );
             }
+            let route = mh_proxy::resolve_required_route(
+                &args,
+                root_buf.as_deref(),
+                project::allow_home_root_env(),
+                true,
+            )?;
+            let target_root = route.project_root.ok_or_else(|| {
+                "harness_measure requires a non-$HOME `project_root` (proxy started outside a repository)".to_string()
+            })?;
             let filter = build_filter(
                 opt_str(&args, "since"),
                 opt_str(&args, "lane"),
                 opt_str(&args, "agent_type"),
             )?;
-            let runs = inbox::harness_dir(&root_buf)
-                .map(|h| measure::load_runs(&h))
+            let runs = inbox::harness_dir(&target_root)
+                .map(|h| measure::load_all_runs(&h, &target_root))
                 .unwrap_or_default();
             let report = measure::summarize(&runs, &filter);
             let text = if opt_str(&args, "format") == Some("text") {
@@ -214,6 +206,35 @@ pub fn native_tool(root: &Path) -> mh_proxy::NativeTool {
             )]))
         }),
     }
+}
+
+fn args_mark_subagent(args: &Value) -> bool {
+    if args.get("is_subagent").and_then(Value::as_bool) == Some(true)
+        || args.get("isSubagent").and_then(Value::as_bool) == Some(true)
+    {
+        return true;
+    }
+    for key in [
+        "caller_role",
+        "agent_role",
+        "callerRole",
+        "agentRole",
+        "subagent_id",
+        "subagentId",
+    ] {
+        if let Some(s) = args.get(key).and_then(Value::as_str) {
+            let low = s.trim().to_ascii_lowercase();
+            if !low.is_empty()
+                && !matches!(
+                    low.as_str(),
+                    "main" | "lead" | "coordinator" | "operator" | "human"
+                )
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]

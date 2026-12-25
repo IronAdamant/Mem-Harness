@@ -86,6 +86,108 @@ pub fn js_len(s: &str) -> usize {
     s.encode_utf16().count()
 }
 
+/// Count unclosed `<stored-data>` fence lines remaining open after scanning `lines`.
+fn unclosed_stored_data_depth(lines: &[&str]) -> usize {
+    let mut depth = 0usize;
+    for line in lines {
+        match line.trim() {
+            "<stored-data>" => depth += 1,
+            "</stored-data>" => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    depth
+}
+
+/// Drop trailing blank lines and dangling empty `<stored-data>` openers from the
+/// end of `lines[..keep]` so a truncation never leaves an empty or unclosed fence.
+fn trim_trailing_blanks_and_empty_fences(lines: &[&str], mut keep: usize) -> usize {
+    loop {
+        let before = keep;
+        while keep > 0 && lines[keep - 1].trim().is_empty() {
+            keep -= 1;
+        }
+        while keep > 0 && lines[keep - 1].trim() == "<stored-data>" {
+            keep -= 1;
+        }
+        if keep == before {
+            return keep;
+        }
+    }
+}
+
+/// Like [`whole_lines`], but guarantees every `<stored-data>` prompt-injection
+/// fence opened in the kept prefix is closed with `</stored-data>` BEFORE the
+/// `more` footer (and drops any empty trailing `<stored-data>` opener), while
+/// staying strictly within `max` UTF-16 units ([`js_len`]).
+pub fn whole_lines_fenced(text: &str, max: usize, more: &dyn Fn(usize) -> String) -> String {
+    if js_len(text) <= max {
+        return text.to_string();
+    }
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut keep = lines.len();
+    loop {
+        keep = keep.saturating_sub(1);
+        keep = trim_trailing_blanks_and_empty_fences(&lines, keep);
+        let open = unclosed_stored_data_depth(&lines[..keep]);
+        let omitted = lines.len().saturating_sub(keep);
+        let tail = more(omitted);
+        let mut out = lines[..keep].join("\n");
+        for _ in 0..open {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str("</stored-data>");
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&tail);
+        if js_len(&out) <= max || keep == 0 {
+            return out;
+        }
+    }
+}
+
+/// Truncate `input` to at most `max_bytes` UTF-8 bytes with a compact footer
+/// while guaranteeing every `<stored-data>` fence opened before the cut is
+/// closed with `</stored-data>` BEFORE the footer (never slicing off a closing
+/// tag or leaving an empty `<stored-data>` tag).
+pub fn shape_text_fenced(input: &str, max_bytes: usize, hint: &str) -> String {
+    let original_bytes = input.len();
+    if original_bytes <= max_bytes {
+        return input.to_string();
+    }
+    let lines: Vec<&str> = input.split('\n').collect();
+    let mut keep = lines.len();
+    loop {
+        keep = keep.saturating_sub(1);
+        keep = trim_trailing_blanks_and_empty_fences(&lines, keep);
+        let open = unclosed_stored_data_depth(&lines[..keep]);
+        let mut prefix = lines[..keep].join("\n");
+        let kept_bytes = prefix.len();
+        for _ in 0..open {
+            if !prefix.is_empty() {
+                prefix.push('\n');
+            }
+            prefix.push_str("</stored-data>");
+        }
+        let omitted = original_bytes.saturating_sub(kept_bytes);
+        let footer = format!("\n... [truncated {omitted} bytes; {hint}]");
+        if keep == 0 {
+            let trimmed_footer = footer.trim_start_matches('\n');
+            if trimmed_footer.len() <= max_bytes {
+                return trimmed_footer.to_string();
+            }
+            return crate::velum::compact::truncate_utf8(trimmed_footer, max_bytes).to_string();
+        }
+        if prefix.len() + footer.len() <= max_bytes {
+            prefix.push_str(&footer);
+            return prefix;
+        }
+    }
+}
+
 /// The lines of `text`, as many whole ones from the start as keep the
 /// result within `max` characters ([`js_len`]), and when some were left
 /// out a last line from `more` (given how many) saying where the rest is.
@@ -112,6 +214,110 @@ pub fn whole_lines(text: &str, max: usize, more: &dyn Fn(usize) -> String) -> St
             return out;
         }
     }
+}
+
+const PROMPT_SENTINEL_TAGS: &[&[u8]] = &[
+    b"untrusted_source",
+    b"system",
+    b"instructions",
+    b"tool_output",
+];
+
+fn is_prompt_sentinel_at(content: &str, lt_pos: usize) -> bool {
+    use crate::velum::unicode::is_invisible;
+    let mut chars = content[lt_pos + 1..].chars();
+    let mut next_ch = loop {
+        match chars.next() {
+            Some('<') => return false,
+            Some(c) if is_invisible(c) || c.is_ascii_whitespace() => continue,
+            other => break other,
+        }
+    };
+    if next_ch == Some('/') {
+        next_ch = loop {
+            match chars.next() {
+                Some('<') => return false,
+                Some(c) if is_invisible(c) || c.is_ascii_whitespace() => continue,
+                other => break other,
+            }
+        };
+    }
+    let mut buf = [0u8; 24];
+    let mut len = 0usize;
+    let mut cur = next_ch;
+    while let Some(c) = cur {
+        if c == '<' {
+            return false;
+        }
+        if is_invisible(c) {
+            cur = chars.next();
+            continue;
+        }
+        if c.is_ascii_alphanumeric() || c == '_' {
+            if len >= buf.len() {
+                return false;
+            }
+            buf[len] = (c as u8).to_ascii_lowercase();
+            len += 1;
+            cur = chars.next();
+        } else {
+            break;
+        }
+    }
+    let tag = &buf[..len];
+    if !PROMPT_SENTINEL_TAGS.contains(&tag) {
+        return false;
+    }
+    match cur {
+        None => true,
+        Some(c) => c == '>' || c == '/' || c.is_ascii_whitespace() || tag == b"untrusted_source",
+    }
+}
+
+/// Defang embedded `<system>`, `</system>`, `<instructions>`, `</instructions>`,
+/// `<untrusted_source`, and `</untrusted_source` sentinels (case-insensitive,
+/// resilient to invisible-char splitting) by inserting U+200B after `<`.
+pub fn defang_prompt_sentinels(content: &str) -> String {
+    if !content.contains('<') {
+        return content.to_string();
+    }
+    let bytes = content.as_bytes();
+    let mut out = String::with_capacity(bytes.len() + 16);
+    let mut last = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'<' && is_prompt_sentinel_at(content, i) {
+            out.push_str(&content[last..=i]);
+            if !content[i + 1..].starts_with('\u{200B}') {
+                out.push('\u{200B}');
+            }
+            last = i + 1;
+        }
+    }
+    if last == 0 {
+        return content.to_string();
+    }
+    out.push_str(&content[last..]);
+    out
+}
+
+/// Neutralize inline `stored-data` tag breakouts and defang outer prompt
+/// sentinels (`<system>`, `<instructions>`, `<untrusted_source>`) without adding
+/// outer `<stored-data>` wrapper lines (for single-line error/relay text).
+pub fn neutralize_untrusted_inline(content: &str) -> String {
+    let defanged = defang_prompt_sentinels(content);
+    let fenced = crate::velum::fence::fence_stored_data(&defanged);
+    fenced
+        .strip_prefix("<stored-data>\n")
+        .and_then(|s| s.strip_suffix("\n</stored-data>"))
+        .unwrap_or(&fenced)
+        .to_string()
+}
+
+/// Wrap `content` in Velum `<stored-data>` fences after defanging outer prompt
+/// sentinels (`<system>`, `<instructions>`, `<untrusted_source>`).
+pub fn fence_stored_data_defanged(content: &str) -> String {
+    let defanged = defang_prompt_sentinels(content);
+    crate::velum::fence::fence_stored_data(&defanged)
 }
 
 #[cfg(test)]

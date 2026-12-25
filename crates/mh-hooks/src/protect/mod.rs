@@ -8,8 +8,28 @@
 //! - Built-in gate record, `gate waive`, sub-agent `measure`, and `brief.protected` shell guards.
 
 pub mod shell;
+mod shell_bulk;
+mod shell_classify;
+mod shell_deobf;
+mod shell_expand;
+mod shell_git;
+mod shell_guards;
+mod shell_lex;
+mod shell_obf;
+mod shell_ps;
+mod shell_ps_vars;
+mod shell_script;
+mod shell_script_cues;
+mod shell_script_deobf;
+mod shell_vars;
+mod shell_vars_resolve;
+pub mod spec_lock;
 pub use shell::{
     is_shell_gate_waive, shell_command_denial, shell_command_denial_for, strip_shell_escapes,
+};
+pub use spec_lock::{
+    ancestor_of_locked, effective_patterns, load_spec_lock_paths, summary as spec_lock_summary,
+    SpecLockSummary,
 };
 
 use mh_core::Config;
@@ -121,6 +141,104 @@ fn existing_protected_targets(project: &Path, pat: &str) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// Check `file` against all effective protection rules for `project`:
+/// `cfg.brief.protected`, built-in `.sigillum/{spec-lock.manifest*,allowlist.json*}`,
+/// and every locked path inside `<project>/.sigillum/spec-lock.manifest` — using
+/// normalized path, canonicalized path (Windows 8.3 short names & symlinks), and
+/// OS file identity (hard links).
+///
+/// Returns `Some((pattern, matched_rel_path, source_label))`.
+pub fn matched_protection(
+    cfg: &Config,
+    project: &Path,
+    file: &Path,
+) -> Option<(String, String, &'static str)> {
+    let raw = file.to_string_lossy();
+    let rel = mh_core::config::normalize_match_path(&crate::memory::relative_path(project, &raw));
+    // C2-CB-3: when `.sigillum/spec-lock.manifest` exists and is damaged,
+    // fail closed on ALL protected checks instead of falling open to `[]`.
+    if spec_lock::damaged_denial(project).is_some() {
+        let shown = if rel.is_empty() {
+            raw.into_owned()
+        } else {
+            rel
+        };
+        return Some((
+            spec_lock::SPEC_LOCK_MANIFEST.to_string(),
+            shown,
+            "spec-lock.manifest (damaged; fail-closed)",
+        ));
+    }
+    let patterns = spec_lock::effective_patterns(cfg, project);
+    if patterns.is_empty() {
+        return None;
+    }
+    if !rel.is_empty() && !rel.starts_with('/') && rel.as_bytes().get(1) != Some(&b':') {
+        if let Some((pat, src)) = patterns
+            .iter()
+            .find(|(pat, _)| mh_core::config::path_matches(pat, &rel))
+        {
+            return Some((pat.clone(), rel, *src));
+        }
+        // Shell wildcard candidate (e.g. `.sigillum/spec-lock.manifes*`, `ci/gate/*`):
+        // fail closed if the wildcard overlaps any protected pattern or existing target.
+        if spec_lock::has_shell_wildcard(&rel) {
+            for (pat, src) in &patterns {
+                if !spec_lock::has_shell_wildcard(pat) {
+                    if spec_lock::shell_glob_matches(&rel, pat) {
+                        return Some((pat.clone(), rel, *src));
+                    }
+                    continue;
+                }
+                let sample = pat.replace(['*', '?'], "x");
+                if spec_lock::shell_glob_matches(&rel, &sample) {
+                    return Some((pat.clone(), rel, *src));
+                }
+                for candidate in existing_protected_targets(project, pat) {
+                    let cand_rel = mh_core::config::normalize_match_path(
+                        &crate::memory::relative_path(project, &candidate.to_string_lossy()),
+                    );
+                    if !cand_rel.is_empty() && spec_lock::shell_glob_matches(&rel, &cand_rel) {
+                        return Some((pat.clone(), cand_rel, *src));
+                    }
+                }
+            }
+        }
+    }
+    let resolved = resolve_file(project, file);
+    let res_rel = mh_core::config::normalize_match_path(&crate::memory::relative_path(
+        project,
+        &resolved.to_string_lossy(),
+    ));
+    if !res_rel.is_empty() && !res_rel.starts_with('/') && res_rel.as_bytes().get(1) != Some(&b':')
+    {
+        if let Some((pat, src)) = patterns
+            .iter()
+            .find(|(pat, _)| mh_core::config::path_matches(pat, &res_rel))
+        {
+            return Some((pat.clone(), res_rel, *src));
+        }
+    }
+    if let Some(target_id) = mh_sys::file_identity(&resolved) {
+        for (pat, src) in &patterns {
+            for candidate in existing_protected_targets(project, pat) {
+                if mh_sys::file_identity(&candidate) == Some(target_id) {
+                    let cand_rel = mh_core::config::normalize_match_path(
+                        &crate::memory::relative_path(project, &candidate.to_string_lossy()),
+                    );
+                    let shown = if cand_rel.is_empty() {
+                        candidate.to_string_lossy().into_owned()
+                    } else {
+                        cand_rel
+                    };
+                    return Some((pat.clone(), shown, *src));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// If `file` matches a `brief.protected` pattern relative to `project`

@@ -7,6 +7,7 @@
 //! backend, with an explicit disclaimer that this is observational data.
 //! Never surfaced to a sub-agent about itself.
 
+pub mod legatus;
 pub mod report;
 pub use report::{summarize, BackendRow, Filter, Report};
 
@@ -24,13 +25,21 @@ pub const RUNS_FILE: &str = "runs.jsonl";
 pub const DISCLAIMER: &str = "Observation only, not a controlled experiment: runs differ in their tasks and sizes; check the counts before drawing conclusions.";
 
 /// One recorded sub-agent run.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunRecord {
     pub session_id: String,
     pub agent_id: String,
+    pub conversation_id: String,
     pub agent_name: String,
     pub agent_type: String,
     pub lane: String,
+    pub wave_id: String,
+    pub generation: u32,
+    pub surgical_round: u32,
+    pub outcome: String,
+    pub resumable: bool,
+    pub resume_block_reason: String,
+    pub allowlist_role: String,
     pub started_at: u64,
     pub ended_at: u64,
     pub wall_secs: u64,
@@ -40,6 +49,33 @@ pub struct RunRecord {
     pub backend_calls: BTreeMap<String, u64>,
 }
 
+impl Default for RunRecord {
+    fn default() -> Self {
+        Self {
+            session_id: String::new(),
+            agent_id: String::new(),
+            conversation_id: String::new(),
+            agent_name: String::new(),
+            agent_type: String::new(),
+            lane: String::new(),
+            wave_id: String::new(),
+            generation: 0,
+            surgical_round: 0,
+            outcome: String::new(),
+            resumable: true,
+            resume_block_reason: String::new(),
+            allowlist_role: String::new(),
+            started_at: 0,
+            ended_at: 0,
+            wall_secs: 0,
+            end_state: String::new(),
+            turns: 0,
+            tokens: 0,
+            backend_calls: BTreeMap::new(),
+        }
+    }
+}
+
 impl RunRecord {
     pub fn to_value(&self) -> Value {
         let calls: Vec<(&str, Value)> = self
@@ -47,7 +83,7 @@ impl RunRecord {
             .iter()
             .map(|(k, v)| (k.as_str(), Value::int(*v as i64)))
             .collect();
-        Value::obj(vec![
+        let mut fields = vec![
             ("session_id", Value::str(self.session_id.clone())),
             ("agent_id", Value::str(self.agent_id.clone())),
             ("agent_name", Value::str(self.agent_name.clone())),
@@ -57,10 +93,36 @@ impl RunRecord {
             ("ended_at", Value::int(self.ended_at as i64)),
             ("wall_secs", Value::int(self.wall_secs as i64)),
             ("end_state", Value::str(self.end_state.clone())),
+            ("resumable", Value::Bool(self.resumable)),
             ("turns", Value::int(self.turns as i64)),
             ("tokens", Value::int(self.tokens as i64)),
             ("backend_calls", Value::obj(calls)),
-        ])
+        ];
+        if !self.conversation_id.is_empty() {
+            fields.push(("conversation_id", Value::str(self.conversation_id.clone())));
+        }
+        if !self.wave_id.is_empty() {
+            fields.push(("wave_id", Value::str(self.wave_id.clone())));
+        }
+        if self.generation > 0 {
+            fields.push(("generation", Value::int(i64::from(self.generation))));
+        }
+        if self.surgical_round > 0 {
+            fields.push(("surgical_round", Value::int(i64::from(self.surgical_round))));
+        }
+        if !self.outcome.is_empty() {
+            fields.push(("outcome", Value::str(self.outcome.clone())));
+        }
+        if !self.resume_block_reason.is_empty() {
+            fields.push((
+                "resume_block_reason",
+                Value::str(self.resume_block_reason.clone()),
+            ));
+        }
+        if !self.allowlist_role.is_empty() {
+            fields.push(("allowlist_role", Value::str(self.allowlist_role.clone())));
+        }
+        Value::obj(fields)
     }
 
     pub fn from_value(v: &Value) -> Option<RunRecord> {
@@ -84,12 +146,25 @@ impl RunRecord {
                 }
             }
         }
+        let outcome = s("outcome");
+        let resumable = v
+            .get("resumable")
+            .and_then(Value::as_bool)
+            .unwrap_or(!outcome.starts_with("failed"));
         Some(RunRecord {
             session_id: s("session_id"),
             agent_id,
+            conversation_id: s("conversation_id"),
             agent_name: s("agent_name"),
             agent_type: s("agent_type"),
             lane: s("lane"),
+            wave_id: s("wave_id"),
+            generation: n("generation") as u32,
+            surgical_round: n("surgical_round") as u32,
+            outcome,
+            resumable,
+            resume_block_reason: s("resume_block_reason"),
+            allowlist_role: s("allowlist_role"),
             started_at: n("started_at"),
             ended_at: n("ended_at"),
             wall_secs: n("wall_secs"),
@@ -208,6 +283,17 @@ pub fn record_run(harness: &Path, rec: &RunRecord) {
     }
 }
 
+/// Optional outcome metadata stamped on a sub-agent run record for the
+/// Zero-Reuse Failed-Agent Ratchet (Idea 1.10).
+#[derive(Clone, Debug)]
+pub struct RunOutcome<'a> {
+    pub end_state: &'a str,
+    pub outcome: &'a str,
+    pub resumable: bool,
+    pub resume_block_reason: &'a str,
+    pub allowlist_role: &'a str,
+}
+
 /// Record a sub-agent's completed, paused, or stopped run from hook payload & transcript.
 pub fn record_from_hook(
     cfg: &Config,
@@ -217,6 +303,29 @@ pub fn record_from_hook(
     started: Option<u64>,
     now: u64,
     end_state: &str,
+) {
+    let failed_why = crate::gates::failed_stop_reason(v);
+    let abnormal = end_state == "stopped" || failed_why.is_some();
+    let outcome = RunOutcome {
+        end_state,
+        outcome: if abnormal { "failed" } else { "succeeded" },
+        resumable: !abnormal,
+        resume_block_reason: failed_why.as_deref().unwrap_or(""),
+        allowlist_role: "",
+    };
+    record_from_hook_with_outcome(cfg, project, harness, v, started, now, &outcome);
+}
+
+/// [`record_from_hook`] with explicit [`RunOutcome`] metadata (`resumable`,
+/// `outcome`, `resume_block_reason`, `allowlist_role`) plus wave/generation fields.
+pub fn record_from_hook_with_outcome(
+    cfg: &Config,
+    project: &Path,
+    harness: Option<&Path>,
+    v: &Value,
+    started: Option<u64>,
+    now: u64,
+    out: &RunOutcome<'_>,
 ) {
     let Some(h) = harness else { return };
     let field = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").trim();
@@ -254,16 +363,54 @@ pub fn record_from_hook(
         .unwrap_or_default();
     let started_at = started.unwrap_or(now);
     let wall_secs = now.saturating_sub(started_at);
+    let conv_id = ["conversation_id", "conversationId"]
+        .iter()
+        .map(|k| field(k))
+        .find(|s| !s.is_empty())
+        .unwrap_or("");
+    let wave_id = ["wave_id", "waveId"]
+        .iter()
+        .map(|k| field(k))
+        .find(|s| !s.is_empty())
+        .unwrap_or("");
+    let num = |keys: &[&str]| -> u32 {
+        for k in keys {
+            if let Some(val) = v.get(k) {
+                if let Some(n) = val.as_i64() {
+                    return if n <= 0 {
+                        0
+                    } else {
+                        u32::try_from(n).unwrap_or(u32::MAX)
+                    };
+                }
+                if let Value::Num(s) = val {
+                    let s = s.trim();
+                    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+                        return s.parse::<u32>().unwrap_or(u32::MAX);
+                    }
+                }
+            }
+        }
+        0
+    };
     let rec = RunRecord {
         session_id: session.to_string(),
         agent_id: id.to_string(),
+        conversation_id: conv_id.to_string(),
         agent_name,
         agent_type: kind.to_string(),
         lane,
+        wave_id: wave_id.to_string(),
+        generation: num(&["generation"]),
+        surgical_round: num(&["surgical_round", "surgicalRound"]),
+        outcome: out.outcome.to_string(),
+        resumable: out.resumable,
+        resume_block_reason: out.resume_block_reason.to_string(),
+        allowlist_role: out.allowlist_role.to_string(),
         started_at,
         ended_at: now,
         wall_secs,
-        end_state: end_state.to_string(),
+        end_state: out.end_state.to_string(),
         turns: metrics.turns,
         tokens: metrics.tokens,
         backend_calls: metrics.backend_calls,
@@ -274,16 +421,31 @@ pub fn record_from_hook(
 /// Load deduplicated run records from `<harness>/runs.jsonl` (latest entry per
 /// `(session_id, agent_id)` wins so SubagentHandback + SubagentStop count once).
 pub fn load_runs(harness: &Path) -> Vec<RunRecord> {
-    let Ok(text) = std::fs::read_to_string(runs_path(harness)) else {
-        return Vec::new();
-    };
     let mut by_key: BTreeMap<(String, String), RunRecord> = BTreeMap::new();
-    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        if let Ok(v) = mh_json::parse(line) {
-            if let Some(rec) = RunRecord::from_value(&v) {
-                by_key.insert((rec.session_id.clone(), rec.agent_id.clone()), rec);
+    if let Ok(text) = std::fs::read_to_string(runs_path(harness)) {
+        for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            if let Ok(v) = mh_json::parse(line) {
+                if let Some(rec) = RunRecord::from_value(&v) {
+                    by_key.insert((rec.session_id.clone(), rec.agent_id.clone()), rec);
+                }
             }
         }
+    }
+    let mut out: Vec<RunRecord> = by_key.into_values().collect();
+    out.sort_by_key(|r| (r.ended_at, r.agent_id.clone()));
+    out
+}
+
+/// Load deduplicated run records from `<harness>/runs.jsonl` PLUS `Legatus`'s
+/// `runs.jsonl` (`LEGATUS_RUNS_FILE`, `LEGATUS_DIR/runs.jsonl`,
+/// `<data_dir>/<proj>/legatus/runs.jsonl`, `<repo>/.legatus/runs.jsonl`, `C1-E2E-6`).
+pub fn load_all_runs(harness: &Path, project: &Path) -> Vec<RunRecord> {
+    let mut by_key: BTreeMap<(String, String), RunRecord> = BTreeMap::new();
+    for rec in load_runs(harness) {
+        by_key.insert((rec.session_id.clone(), rec.agent_id.clone()), rec);
+    }
+    for rec in legatus::load_legatus_runs(project) {
+        by_key.insert((rec.session_id.clone(), rec.agent_id.clone()), rec);
     }
     let mut out: Vec<RunRecord> = by_key.into_values().collect();
     out.sort_by_key(|r| (r.ended_at, r.agent_id.clone()));
@@ -329,7 +491,11 @@ fn parse_iso_utc(s: &str) -> Option<u64> {
     let y: i64 = dp.next()?.parse().ok()?;
     let m: u32 = dp.next()?.parse().ok()?;
     let d: u32 = dp.next()?.parse().ok()?;
-    if dp.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    if dp.next().is_some()
+        || !(1970..=9999).contains(&y)
+        || !(1..=12).contains(&m)
+        || !(1..=31).contains(&d)
+    {
         return None;
     }
     let mut tp = time.split(':');
@@ -346,15 +512,18 @@ fn parse_iso_utc(s: &str) -> Option<u64> {
     if hh > 23 || mm > 59 || ss > 59 {
         return None;
     }
-    let y_adj = if m <= 2 { y - 1 } else { y };
+    let y_adj = if m <= 2 { y.checked_sub(1)? } else { y };
     let era = y_adj.div_euclid(400);
-    let yoe = (y_adj - era * 400) as u64;
+    let yoe = u64::try_from(y_adj.checked_sub(era.checked_mul(400)?)?).ok()?;
     let m_adj = if m > 2 { m - 3 } else { m + 9 } as u64;
     let doy = (153 * m_adj + 2) / 5 + u64::from(d) - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe as i64 - 719_468;
-    if days < 0 {
-        return None;
-    }
-    Some((days as u64) * 86_400 + hh * 3600 + mm * 60 + ss)
+    let days = era
+        .checked_mul(146_097)?
+        .checked_add(i64::try_from(doe).ok()?)?
+        .checked_sub(719_468)?;
+    let days_u = u64::try_from(days).ok()?;
+    days_u
+        .checked_mul(86_400)?
+        .checked_add(hh * 3600 + mm * 60 + ss)
 }

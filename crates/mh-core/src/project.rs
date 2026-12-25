@@ -1,20 +1,176 @@
 //! Project root discovery and command lookup.
 
+use crate::velum::root::{self as vroot, RootError};
 use std::path::{Path, PathBuf};
+
+/// Explicit opt-in override allowing `$HOME` or a filesystem root as a project root.
+pub fn allow_home_root_env() -> bool {
+    std::env::var("MEM_HARNESS_ALLOW_HOME_ROOT")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+/// Returns `true` when `path` is a user home directory (`$HOME` / `USERPROFILE` /
+/// `C:\Users\*` / `/Users/*` / `/home/*` / `/root`), a filesystem root (`/`, `C:\`),
+/// or an OS system directory (`%SystemRoot%`/`C:\Windows`, `/etc`, `/usr`, `/System`).
+pub fn is_refused_root(path: &Path) -> bool {
+    vroot::is_filesystem_root(path)
+        || vroot::is_home_dir(path)
+        || crate::root_guard::is_os_system_dir(path)
+}
+
+/// Returns `true` when `dir` directly holds a `.git` folder or worktree gitfile.
+pub fn has_git_marker(dir: &Path) -> bool {
+    vroot::has_git_marker(dir)
+}
+
+/// Dynamically resolve and validate a candidate project root.
+///
+/// - Unconditionally rejects Windows drive-relative paths (`C:foo`), device paths,
+///   NTFS ADS, nonexistent directories (`Z:\nope`), and OS system directories
+///   (`%SystemRoot%`/`C:\Windows`, `/etc`, `/usr`, `/System`, both lexically and
+///   after canonicalizing NTFS junctions and relative traversals).
+/// - Hard-refuses `$HOME` and filesystem roots unless `allow_home_root == true`.
+/// - Resolves the nearest enclosing `.git` directory or worktree `gitdir:` file
+///   when inside a repository; falls back to the validated existing non-git
+///   directory when outside git (still refusing `$HOME`, filesystem roots, and
+///   OS system directories).
+pub fn validate_project_root(path: &Path, allow_home_root: bool) -> Result<PathBuf, String> {
+    let raw = path.to_string_lossy();
+    if crate::root_guard::is_windows_drive_relative(&raw) {
+        return Err(format!(
+            "refusing Windows drive-relative path '{raw}'; supply an absolute path with drive root"
+        ));
+    }
+    if crate::root_guard::is_os_system_dir(path) {
+        return Err(format!(
+            "refusing OS system directory '{}' as project_root",
+            path.display()
+        ));
+    }
+    let sanitized = vroot::validate_root_path(path, allow_home_root).map_err(|e| e.to_string())?;
+    let canon = canonical(&sanitized).map_err(|e| {
+        format!(
+            "project_root '{}' does not exist or is inaccessible: {e}",
+            sanitized.display()
+        )
+    })?;
+    if !canon.is_dir() {
+        return Err(format!(
+            "project_root '{}' is not a directory",
+            canon.display()
+        ));
+    }
+    if crate::root_guard::is_os_system_dir(&canon) {
+        return Err(format!(
+            "refusing OS system directory '{}' as project_root",
+            canon.display()
+        ));
+    }
+    if !allow_home_root && is_refused_root(&canon) {
+        return Err(RootError::HomeDirRefused(canon).to_string());
+    }
+    match vroot::discover_git_root(&canon, allow_home_root) {
+        Ok(root) => {
+            let resolved = canonical(&root).unwrap_or(root);
+            if crate::root_guard::is_os_system_dir(&resolved) {
+                return Err(format!(
+                    "refusing OS system directory '{}' as project_root",
+                    resolved.display()
+                ));
+            }
+            if !allow_home_root && is_refused_root(&resolved) {
+                return Err(RootError::HomeDirRefused(resolved).to_string());
+            }
+            Ok(resolved)
+        }
+        Err(RootError::NotGitRepo(resolved)) => {
+            let clean = canonical(&resolved).unwrap_or(resolved);
+            if crate::root_guard::is_os_system_dir(&clean) {
+                return Err(format!(
+                    "refusing OS system directory '{}' as project_root",
+                    clean.display()
+                ));
+            }
+            if !allow_home_root && is_refused_root(&clean) {
+                return Err(RootError::HomeDirRefused(clean).to_string());
+            }
+            Ok(clean)
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Multi-workspace root selector for AGY and multi-root sessions.
+///
+/// Picks the deepest valid git repository root across `cwd` and
+/// `workspace_paths[]`, automatically skipping `$HOME` and filesystem roots
+/// unless `allow_home_root == true`. Falls back to the first validated non-git
+/// directory if none of the candidates is a git repository.
+pub fn select_project_root<P: AsRef<Path>>(
+    cwd: Option<&Path>,
+    workspace_paths: &[P],
+    allow_home_root: bool,
+) -> Result<PathBuf, String> {
+    if let Ok(root) = vroot::select_workspace_root(cwd, workspace_paths, allow_home_root) {
+        return Ok(canonical(&root).unwrap_or(root));
+    }
+    let mut last_err: Option<String> = None;
+    for cand in cwd
+        .into_iter()
+        .chain(workspace_paths.iter().map(AsRef::as_ref))
+    {
+        match validate_project_root(cand, allow_home_root) {
+            Ok(p) => return Ok(p),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| "no valid project root supplied".to_string()))
+}
 
 /// The project root: `$MEM_HARNESS_PROJECT` (made absolute against
 /// `start`; it must be a folder), else the nearest directory at or above
 /// `start` holding `.git`, else `start`. Symlinks are resolved, so one
-/// project has one root however it was reached. On Windows the root is in
-/// its usual form (`C:\repo`), not the `\\?\C:\repo` form `canonicalize`
-/// returns, which other tools and the model mishandle (see [`plain`]).
+/// project has one root however it was reached. Hard-refuses `$HOME` and
+/// filesystem roots unless `MEM_HARNESS_ALLOW_HOME_ROOT=1` is set.
 pub fn root_from(start: &Path) -> Result<PathBuf, String> {
-    let start = canonical(start).unwrap_or_else(|_| start.to_path_buf());
+    root_from_with_override(start, allow_home_root_env())
+}
+
+/// [`root_from`] with an explicit `allow_home_root` override.
+pub fn root_from_with_override(start: &Path, allow_home_root: bool) -> Result<PathBuf, String> {
+    let start_canon = canonical(start).unwrap_or_else(|_| start.to_path_buf());
     if let Ok(p) = std::env::var("MEM_HARNESS_PROJECT") {
-        if !p.trim().is_empty() {
-            let given = start.join(p.trim());
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            if crate::root_guard::is_windows_drive_relative(trimmed) {
+                return Err(format!(
+                    "MEM_HARNESS_PROJECT refuses Windows drive-relative path '{trimmed}'"
+                ));
+            }
+            let given = start_canon.join(trimmed);
+            if crate::root_guard::is_os_system_dir(&given) {
+                return Err(format!(
+                    "MEM_HARNESS_PROJECT refuses OS system directory {}",
+                    given.display()
+                ));
+            }
             return match canonical(&given) {
-                Ok(c) if c.is_dir() => Ok(c),
+                Ok(c) if c.is_dir() => {
+                    if crate::root_guard::is_os_system_dir(&c) {
+                        return Err(format!(
+                            "MEM_HARNESS_PROJECT refuses OS system directory {}",
+                            c.display()
+                        ));
+                    }
+                    if !allow_home_root && is_refused_root(&c) {
+                        return Err(format!(
+                            "MEM_HARNESS_PROJECT refuses home/filesystem root {}",
+                            c.display()
+                        ));
+                    }
+                    Ok(c)
+                }
                 Ok(c) => Err(format!(
                     "MEM_HARNESS_PROJECT {} is not a folder",
                     c.display()
@@ -23,7 +179,7 @@ pub fn root_from(start: &Path) -> Result<PathBuf, String> {
             };
         }
     }
-    Ok(git_root(&start).unwrap_or(start))
+    validate_project_root(&start_canon, allow_home_root)
 }
 
 /// The nearest directory at or above `start` holding `.git` (a folder, or
@@ -31,7 +187,7 @@ pub fn root_from(start: &Path) -> Result<PathBuf, String> {
 pub fn git_root(start: &Path) -> Option<PathBuf> {
     start
         .ancestors()
-        .find(|d| d.join(".git").exists())
+        .find(|d| vroot::has_git_marker(d))
         .map(Path::to_path_buf)
 }
 
@@ -206,15 +362,24 @@ pub fn root() -> Result<PathBuf, String> {
     root_from(&cwd)
 }
 
+pub use crate::suite_bin::{is_suite_sibling_command, is_trusted_suite_binary};
+
 /// Find a program. A path with a folder in it (`bin/tool`, `/usr/bin/x`)
 /// is taken relative to `base` (the project root), so it names the same
-/// file the child is started with. A bare name is looked up in each `PATH`
-/// entry, then `~/.cargo/bin` (where the suite installs), so the harness
-/// works even when a host starts it with a short `PATH`. On Windows each
-/// `PATHEXT` extension is tried first, so `.exe` and `.cmd` shims are found.
-/// The result is absolute when `base` is.
+/// file the child is started with. `git` resolves strictly from trusted OS
+/// locations, and all IronAdamant suite sibling binaries resolve FIRST from
+/// `current_exe().parent()` and canonical `~/.cargo/bin` (strictly `.exe` on
+/// Windows, rejecting symlinks/reparse points and never `.cmd`/`.bat` shims,
+/// `C2-RT-13`). Other bare names check `PATH`, then `~/.mem-harness/bin` and
+/// `~/.cargo/bin`. The result is absolute when `base` is.
 pub fn find_command(cmd: &str, base: &Path) -> Option<PathBuf> {
     let p = Path::new(cmd);
+    if p.components().count() == 1 && crate::git_exec::is_git_program(cmd) {
+        return crate::git_exec::find_trusted_git();
+    }
+    if p.components().count() == 1 && is_suite_sibling_command(cmd) {
+        return crate::suite_bin::find_suite_sibling(cmd);
+    }
     if p.components().count() > 1 {
         let full = base.join(p);
         return candidates(&full).into_iter().find(|c| runnable(c));
@@ -223,6 +388,7 @@ pub fn find_command(cmd: &str, base: &Path) -> Option<PathBuf> {
         .map(|path| std::env::split_paths(&path).collect())
         .unwrap_or_default();
     if let Some(home) = home() {
+        dirs.push(home.join(".mem-harness").join("bin"));
         dirs.push(home.join(".cargo").join("bin"));
     }
     dirs.iter()
@@ -270,187 +436,5 @@ fn candidates(path: &Path) -> Vec<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn relative_commands_resolve_against_the_base() {
-        let dir = std::env::temp_dir().join(format!("mh-core-find-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("bin")).unwrap();
-        // On Windows only a name with a PATHEXT extension is a command.
-        let file = if cfg!(windows) { "tool.exe" } else { "tool" };
-        std::fs::write(dir.join("bin").join(file), "x").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let t = dir.join("bin").join("tool");
-            std::fs::set_permissions(&t, std::fs::Permissions::from_mode(0o755)).unwrap();
-            std::fs::write(dir.join("bin").join("plain"), "x").unwrap();
-            assert_eq!(find_command("bin/plain", &dir), None, "not executable");
-        }
-        assert_eq!(
-            find_command("bin/tool", &dir),
-            Some(dir.join("bin").join(file))
-        );
-        assert_eq!(find_command("bin/none", &dir), None);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn root_is_canonical_and_git_bounded() {
-        let dir = std::env::temp_dir().join(format!("mh-core-root-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join(".git")).unwrap();
-        std::fs::create_dir_all(dir.join("a").join("b")).unwrap();
-        let got = root_from(&dir.join("a").join("b")).unwrap();
-        assert_eq!(got, plain(dir.canonicalize().unwrap()));
-        assert!(
-            !got.to_string_lossy().starts_with(r"\\?\"),
-            "{}",
-            got.display()
-        );
-        assert!(same(&got, &dir));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// `<tmp>/a` (a repository, the session's), `<tmp>/b` (another one),
-    /// `<tmp>/loose` (no repository), `<tmp>/wt` (a linked worktree of a).
-    fn repos(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("mh-core-file-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        for p in [
-            "a/.git",
-            "a/src",
-            "b/.git",
-            "b/src/old",
-            "loose/x",
-            "wt/src",
-        ] {
-            std::fs::create_dir_all(d.join(p)).unwrap();
-        }
-        std::fs::write(d.join("wt/.git"), "gitdir: ../a/.git/worktrees/wt\n").unwrap();
-        canonical(&d).unwrap()
-    }
-
-    #[test]
-    fn a_file_belongs_to_its_own_repository() {
-        let d = repos("own");
-        let (a, b) = (d.join("a"), d.join("b"));
-        // A file in another repository: that repository, not the session's.
-        let (root, path) = file_root_with(&b.join("src/old/new.rs"), &a, &a, false);
-        assert_eq!(root, b);
-        assert_eq!(path, b.join("src/old/new.rs"));
-        // One whose folders do not exist yet still finds its repository.
-        let (root, path) = file_root_with(&b.join("src/old/x/y/z.rs"), &a, &a, false);
-        assert_eq!((root, path), (b.clone(), b.join("src/old/x/y/z.rs")));
-        // In the session's own repository.
-        assert_eq!(file_root_with(&a.join("src/m.rs"), &a, &a, false).0, a);
-        // A relative path is taken against the hook's cwd.
-        let (root, path) =
-            file_root_with(Path::new("../../b/src/old/r.rs"), &a.join("src"), &a, false);
-        assert_eq!((root, path), (b.clone(), b.join("src/old/r.rs")));
-        let (root, path) = file_root_with(Path::new("src/old/r.rs"), &b, &a, false);
-        assert_eq!((root, path), (b.clone(), b.join("src/old/r.rs")));
-        // No cwd: the session's root.
-        let (root, _) = file_root_with(Path::new("src/q.rs"), Path::new(""), &a, false);
-        assert_eq!(root, a);
-        // In no repository: the session's project (when the temp folder
-        // itself is outside git).
-        if git_root(&d).is_none() {
-            let (root, path) = file_root_with(&d.join("loose/x/f.txt"), &a, &a, false);
-            assert_eq!((root, path), (a.clone(), d.join("loose/x/f.txt")));
-        }
-        // A linked worktree is its own project.
-        let wt = d.join("wt");
-        assert_eq!(file_root_with(&wt.join("src/w.rs"), &a, &a, false).0, wt);
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[test]
-    fn a_pinned_project_holds_only_its_own_files() {
-        let d = repos("pinned");
-        let (a, b) = (d.join("a"), d.join("b"));
-        // Pinned to `a/src`: its files are its own, though git says `a`.
-        let pin = a.join("src");
-        assert_eq!(file_root_with(&pin.join("x.rs"), &pin, &pin, true).0, pin);
-        // Files outside it go by git.
-        assert_eq!(file_root_with(&a.join("README"), &pin, &pin, true).0, a);
-        assert_eq!(
-            file_root_with(&b.join("src/old/y.rs"), &pin, &pin, true).0,
-            b
-        );
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    fn same(a: &Path, b: &Path) -> bool {
-        a.canonicalize().unwrap() == b.canonicalize().unwrap()
-    }
-
-    #[test]
-    #[cfg(windows)]
-    fn plain_drops_the_verbatim_prefix_only_when_safe() {
-        let p = |s: &str| plain(PathBuf::from(s)).display().to_string();
-        assert_eq!(p(r"\\?\C:\Users\x"), r"C:\Users\x");
-        assert_eq!(p(r"\\?\UNC\srv\share\x"), r"\\srv\share\x");
-        assert_eq!(p(r"C:\already"), r"C:\already");
-        // Only the verbatim form can name these; keep it.
-        assert_eq!(p(r"\\?\C:\a\b."), r"\\?\C:\a\b.");
-        assert_eq!(p(r"\\?\C:\a\..\b"), r"\\?\C:\a\..\b");
-        assert_eq!(p(r"\\?\Volume{1234}\x"), r"\\?\Volume{1234}\x");
-        let long = format!(r"\\?\C:\{}", "a".repeat(300));
-        assert_eq!(p(&long), long);
-    }
-
-    #[test]
-    #[cfg(windows)]
-    fn a_file_with_no_extension_is_not_a_windows_command() {
-        let dir = std::env::temp_dir().join(format!("mh-core-noext-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("bin")).unwrap();
-        std::fs::write(dir.join("bin").join("shim"), "#!/bin/sh\n").unwrap();
-        assert_eq!(find_command("bin/shim", &dir), None);
-        std::fs::write(dir.join("bin").join("shim.cmd"), "@echo off\r\n").unwrap();
-        assert_eq!(
-            find_command("bin/shim", &dir),
-            Some(dir.join("bin").join("shim.cmd"))
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    #[cfg(windows)]
-    fn file_root_strips_windows_ntfs_trailing_dots_spaces_and_ads() {
-        let d = repos("ntfs");
-        let a = d.join("a");
-        std::fs::create_dir_all(a.join("ci").join("gate")).unwrap();
-        let expected = a.join("ci").join("gate").join("policy.toml");
-        for variant in [
-            "ci/gate/policy.toml.",
-            "ci/gate/policy.toml ",
-            "ci/gate/policy.toml. ",
-            "ci/gate./policy.toml",
-            "ci/gate/policy.toml::$DATA",
-            "ci/gate/policy.toml:ads",
-            "ci/gate/policy.toml.::$DATA",
-            "ci/nonexistent./policy.toml.::$DATA",
-        ] {
-            let (root, path) = file_root_with(Path::new(variant), &a, &a, false);
-            assert_eq!(root, a, "root mismatch for {variant}");
-            let want = if variant.contains("nonexistent") {
-                a.join("ci").join("nonexistent").join("policy.toml")
-            } else {
-                expected.clone()
-            };
-            assert_eq!(path, want, "path mismatch for {variant}");
-        }
-        let abs_ads = format!(
-            "{}\\CI\\GATE\\POLICY.TOML.::$DATA",
-            a.to_string_lossy().to_uppercase()
-        );
-        let (root, path) = file_root_with(Path::new(&abs_ads), &a, &a, false);
-        assert_eq!(root, a);
-        assert_eq!(
-            path.to_string_lossy().to_lowercase(),
-            expected.to_string_lossy().to_lowercase()
-        );
-        let _ = std::fs::remove_dir_all(&d);
-    }
-}
+#[path = "project_tests.rs"]
+mod tests;

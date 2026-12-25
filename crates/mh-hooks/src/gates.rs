@@ -8,11 +8,15 @@
 
 use crate::brief::Runner;
 use crate::verdict::{self, Ctx, Outcome};
-use mh_core::contract::VerificationContract;
 use mh_core::Config;
 use mh_json::Value;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+
+pub(crate) use crate::gates_chisel::unquote_json_str;
+pub use crate::gates_chisel::{
+    load_verification_contract, observe_post_tool, observe_proxy_result,
+    save_verification_contract, unwrap_tool_call, unwrap_tool_call_checked,
+};
 
 /// Tool names used by hosts to dispatch or message subagents.
 pub const DISPATCH_TOOLS: &[&str] = &[
@@ -22,6 +26,7 @@ pub const DISPATCH_TOOLS: &[&str] = &[
     "dispatch_subagent",
     "swarm",
     "SendMessage",
+    "send_message",
 ];
 
 /// Shell tool names whose `command` / `cmd` input PreToolUse checks for
@@ -36,8 +41,57 @@ pub const SHELL_TOOLS: &[&str] = &[
     "bash",
 ];
 
-const PROJECT_CONTRACT_FILE: &str = ".swarmwork/verification_contract.json";
-const HARNESS_CONTRACT_FILE: &str = "verification_contract.json";
+/// Convert camelCase / PascalCase / kebab-case tool and parameter names to
+/// canonical lowercase snake_case (`ApplyPatch` -> `apply_patch`,
+/// `write-file` -> `write_file`, `HarnessCall` -> `harness_call`,
+/// `legatus-dispatch` -> `legatus_dispatch`, `file-path` -> `file_path`,
+/// `C2-RT-7`, `MR2-L-2`, `MR2-L-3`).
+pub fn normalize_tool_name(name: &str) -> String {
+    mh_core::host_profile::normalize_tool_key(name)
+}
+
+/// Strictly parse `args` / `tool_input` into a JSON object (`C2-CB-4`):
+/// - absent (`None`) -> empty object `{}`
+/// - `Value::Object` -> cloned as-is
+/// - `Value::Str` -> parsed as JSON (up to 2 stringified layers) requiring a JSON object
+/// - anything else (`Array`, `Null`, `Bool`, `Num`, malformed/non-object string) -> `Err`
+pub fn parse_tool_args_object(raw: Option<&Value>) -> Result<Value, &'static str> {
+    match raw {
+        None => Ok(Value::obj(vec![])),
+        Some(v @ Value::Object(_)) => Ok(v.clone()),
+        Some(Value::Str(s)) => {
+            let first = mh_json::parse(s.trim())
+                .map_err(|_| "stringified tool arguments is not valid JSON")?;
+            match first {
+                v @ Value::Object(_) => Ok(v),
+                Value::Str(inner) => match mh_json::parse(inner.trim()) {
+                    Ok(v @ Value::Object(_)) => Ok(v),
+                    _ => Err("stringified tool arguments must decode to a JSON object"),
+                },
+                _ => Err("stringified tool arguments must decode to a JSON object"),
+            }
+        }
+        Some(_) => Err("tool arguments must be a JSON object (or stringified JSON object)"),
+    }
+}
+
+/// Case-insensitive + camelCase/snake_case check for subagent dispatch/message tools (`MH2-3`, `C2-RT-7`).
+pub fn is_dispatch_tool(name: &str) -> bool {
+    let n = name.trim();
+    let norm = normalize_tool_name(n);
+    DISPATCH_TOOLS
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case(n) || normalize_tool_name(t) == norm)
+}
+
+/// Case-insensitive + camelCase/snake_case check for shell execution tools (`MH2-3`, `C2-RT-7`).
+pub fn is_shell_tool(name: &str) -> bool {
+    let n = name.trim();
+    let norm = normalize_tool_name(n);
+    SHELL_TOOLS
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case(n) || normalize_tool_name(t) == norm)
+}
 
 fn clean(s: &str) -> String {
     s.chars()
@@ -115,14 +169,28 @@ pub fn failed_stop_reason(v: &Value) -> Option<String> {
                 "failed"
                     | "fail"
                     | "error"
+                    | "internal_error"
                     | "timeout"
                     | "timed_out"
                     | "timedout"
                     | "crashed"
                     | "aborted"
+                    | "cancelled"
+                    | "canceled"
                     | "max_turns"
+                    | "max_invocations"
+                    | "max_steps"
+                    | "max_tokens"
+                    | "context_limit"
+                    | "rate_limited"
+                    | "quota_exceeded"
+                    | "interrupted"
+                    | "terminated"
                     | "tool_error"
                     | "killed"
+                    | "fatal"
+                    | "exception"
+                    | "panic"
             ) {
                 return Some(format!("{key}={raw}"));
             }
@@ -131,190 +199,18 @@ pub fn failed_stop_reason(v: &Value) -> Option<String> {
     None
 }
 
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
-fn unquote_json_str(s: &str) -> String {
-    let t = s.trim();
-    if t.starts_with('"') && t.ends_with('"') && t.len() >= 2 {
-        if let Ok(Value::Str(inner)) = mh_json::parse(t) {
-            return inner;
-        }
-    }
-    t.to_string()
-}
-
-fn bare_tool_name(name: &str) -> &str {
-    let n = name.trim();
-    let n = n.rsplit("__").next().unwrap_or(n);
-    let n = n.rsplit(':').next().unwrap_or(n);
-    n.strip_prefix("mcp_mem-harness_")
-        .or_else(|| n.strip_prefix("mcp_mem_harness_"))
-        .unwrap_or(n)
-}
-
-fn parse_maybe_json(v: &Value) -> Value {
-    if let Some(s) = v.as_str() {
-        if let Ok(parsed) = mh_json::parse(s.trim()) {
-            if let Some(s2) = parsed.as_str() {
-                if let Ok(parsed2) = mh_json::parse(s2.trim()) {
-                    return parsed2;
-                }
-            }
-            return parsed;
-        }
-    }
-    v.clone()
-}
-
-/// Unwrap wrapper tool calls (`harness_call`, `call_mcp_tool`) to `(bare_name, inner_args)`.
-pub fn unwrap_tool_call(v: &Value) -> (String, Option<Value>) {
-    let mut name = v
-        .get("tool_name")
-        .or_else(|| v.get("toolCall").and_then(|tc| tc.get("name")))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let mut input = v
-        .get("tool_input")
-        .or_else(|| v.get("toolCall").and_then(|tc| tc.get("args")))
-        .map(parse_maybe_json);
-
-    for _ in 0..3 {
-        let bare = bare_tool_name(&name).to_string();
-        let keys: &[&str] = match bare.as_str() {
-            "harness_call" => &["tool", "ToolName", "tool_name", "name"],
-            "call_mcp_tool" => &["ToolName", "tool_name", "tool", "name"],
-            _ => return (bare, input),
-        };
-        let Some(obj) = input.as_ref().filter(|i| i.as_object().is_some()) else {
-            return (bare, input);
-        };
-        let inner_name = keys
-            .iter()
-            .find_map(|k| obj.get(k).and_then(Value::as_str))
-            .map(unquote_json_str)
-            .filter(|s| !s.is_empty());
-        let Some(next_name) = inner_name else {
-            return (bare, input);
-        };
-        let next_input = ["arguments", "Arguments", "args"]
-            .iter()
-            .find_map(|k| obj.get(k))
-            .filter(|val| !val.is_null())
-            .map(parse_maybe_json);
-        name = next_name;
-        input = next_input;
-    }
-    (bare_tool_name(&name).to_string(), input)
-}
-
-fn extract_vc(p: &Value) -> Option<VerificationContract> {
-    let body = p
-        .get("result")
-        .filter(|r| r.as_object().is_some())
-        .unwrap_or(p);
-    p.get("verification_contract")
-        .or_else(|| body.get("verification_contract"))
-        .and_then(VerificationContract::from_value)
-}
-
-/// Observe a proxied MCP reply in `mh-proxy`: caches any Chisel verification
-/// contract and records a per-diff verdict for `chisel_diff_impact`.
-pub fn observe_proxy_result(
-    project: Option<&Path>,
-    harness: Option<&Path>,
-    tool: &str,
-    args: Option<&Value>,
-    is_err: bool,
-    payload: Option<&Value>,
-) {
-    let bare = bare_tool_name(tool);
-    if is_err || bare != "chisel_diff_impact" {
-        return;
-    }
-    let Some(p) = payload else { return };
-    if let Some(h) = harness {
-        if let Some(vc) = extract_vc(p) {
-            save_verification_contract(h, &vc);
-        }
-    }
-    if let Some(proj) = project {
-        let ctx = Ctx {
-            project: proj,
-            harness,
-            run: &crate::run_command,
-            now: now_secs(),
-        };
-        let _ = verdict::record_answer(&ctx, args, p);
-    }
-}
-
-/// Observe a `PostToolUse` payload for `chisel_diff_impact` (direct or wrapped).
-pub fn observe_post_tool(
-    project: &Path,
-    harness: Option<&Path>,
-    v: &Value,
-    now: u64,
-    run: &Runner,
-) {
-    let (bare, inner_input) = unwrap_tool_call(v);
-    if bare != "chisel_diff_impact" {
-        return;
-    }
-    let resp = v.get("tool_response").or_else(|| v.get("tool_result"));
-    let is_err = v.get("is_error").and_then(Value::as_bool) == Some(true)
-        || v.get("isError").and_then(Value::as_bool) == Some(true)
-        || resp
-            .and_then(|r| r.get("isError").or_else(|| r.get("is_error")))
-            .and_then(Value::as_bool)
-            == Some(true);
-    if is_err {
-        return;
-    }
-    let payload = resp.and_then(|r| {
-        if let Some(sc) = r
-            .get("structuredContent")
-            .filter(|v| v.as_object().is_some())
-        {
-            Some(sc.clone())
-        } else if r.as_object().is_some() && r.get("content").is_none() {
-            Some(r.clone())
-        } else if let Some(s) = r.as_str() {
-            mh_json::parse(s.trim()).ok()
-        } else {
-            r.get("content")
-                .and_then(Value::as_array)
-                .and_then(|a| a.first())
-                .and_then(|c| c.get("text"))
-                .and_then(Value::as_str)
-                .and_then(|s| mh_json::parse(s.trim()).ok())
-        }
-    });
-    let Some(p) = payload else { return };
-    if let Some(h) = harness {
-        if let Some(vc) = extract_vc(&p) {
-            save_verification_contract(h, &vc);
-        }
-    }
-    let ctx = Ctx {
-        project,
-        harness,
-        run,
-        now,
-    };
-    let _ = verdict::record_answer(&ctx, inner_input.as_ref(), &p);
-}
-
-/// Whether `agent_type` is a critic/reviewer role subject to the per-diff reviewer gate.
+/// Whether `agent_type` is a critic/reviewer/council role subject to the per-diff reviewer gate.
 pub fn is_critic_role(cfg: &Config, agent_type: &str) -> bool {
     matches!(
         cfg.templates.role_for(agent_type),
-        Some("critic" | "reviewer" | "review")
+        Some(
+            "critic"
+                | "reviewer"
+                | "review"
+                | "verify_tracer"
+                | "verify_breaker"
+                | "verify_simplifier"
+        )
     )
 }
 
@@ -382,11 +278,15 @@ pub fn check_dispatch_gate_in(
     run: &Runner,
 ) -> Option<String> {
     let tool = v.get("tool_name").and_then(Value::as_str).unwrap_or("");
-    if !DISPATCH_TOOLS.contains(&tool) {
+    if !is_dispatch_tool(tool) {
         return None;
     }
+    // Zero-Reuse Failed-Agent Ratchet (Surfaces 1 & 2) + Gen 3 / surgical round caps.
+    if let Some(reason) = crate::reuse::check_dispatch_resume(cfg, harness, v) {
+        return Some(reason);
+    }
     let input = v.get("tool_input")?;
-    let swarm_action = (tool == "swarm").then(|| {
+    let swarm_action = tool.trim().eq_ignore_ascii_case("swarm").then(|| {
         input
             .get("action")
             .and_then(Value::as_str)
@@ -475,76 +375,4 @@ pub fn check_protected_scope(cfg: &Config, mutated: &[String]) -> Vec<String> {
         }
     }
     hits
-}
-
-/// Load a shared Chisel `verification_contract` from inline payload, project, or harness dir.
-pub fn load_verification_contract(
-    project: &Path,
-    harness: Option<&Path>,
-    inline: Option<&Value>,
-) -> Option<VerificationContract> {
-    if let Some(v) = inline {
-        if let Some(vc) = v
-            .get("verification_contract")
-            .or_else(|| v.get("verificationContract"))
-            .and_then(VerificationContract::from_value)
-        {
-            return Some(vc);
-        }
-    }
-    let mut candidates = vec![project.join(PROJECT_CONTRACT_FILE)];
-    if let Some(h) = harness {
-        candidates.push(h.join(HARNESS_CONTRACT_FILE));
-    }
-    for path in candidates {
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            if let Ok(v) = mh_json::parse(text.trim()) {
-                if let Some(vc) = VerificationContract::from_value(&v) {
-                    return Some(vc);
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Save a shared `verification_contract` to `<harness>/verification_contract.json`.
-pub fn save_verification_contract(harness: &Path, vc: &VerificationContract) {
-    if std::fs::create_dir_all(harness).is_ok() {
-        let _ = std::fs::write(
-            harness.join(HARNESS_CONTRACT_FILE),
-            vc.to_value().to_json() + "\n",
-        );
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shell_gate_waive_is_detected() {
-        assert!(is_shell_gate_waive(
-            "mem-harness gate waive --worktree /a --base a --head b --reason ok"
-        ));
-        assert!(is_shell_gate_waive(
-            r#""C:\Users\me\.cargo\bin\mem-harness.exe" 'gate' "waive" --reason x"#
-        ));
-        assert!(is_shell_gate_waive("echo hi && mem-harness gate waive"));
-        assert!(!is_shell_gate_waive("mem-harness gate status"));
-        assert!(!is_shell_gate_waive("cargo test"));
-    }
-
-    #[test]
-    fn protected_scope_check_flags_only_protected_files() {
-        let mut cfg = Config::builtin();
-        cfg.brief.protected = vec!["ci/gate/*.toml".into()];
-        let mutated = vec![
-            "src/parser/frame.rs".to_string(),
-            "ci/gate/policy.toml".to_string(),
-        ];
-        let prot = check_protected_scope(&cfg, &mutated);
-        assert_eq!(prot.len(), 1);
-        assert!(prot[0].contains("ci/gate/policy.toml"));
-    }
 }

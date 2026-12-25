@@ -9,6 +9,8 @@
 
 use mh_json::Value;
 
+pub use crate::velum::health::HealthState;
+
 /// Maximum single-line length for `tool_ledger[*].tool`.
 pub const LEDGER_TOOL_MAX: usize = 120;
 /// Maximum single-line length for `tool_ledger[*].evidence`.
@@ -101,6 +103,51 @@ pub fn ledger_to_value(entries: &[ToolLedgerEntry]) -> Value {
     Value::Array(entries.iter().map(ToolLedgerEntry::to_value).collect())
 }
 
+/// Classify a backend error message as `UNSUPPORTED_ENV` vs `FAIL` (`C1-CB-3`).
+///
+/// Corrupt stores/ledgers, JSON parse errors, I/O errors, or crashes MUST map
+/// to `FAIL` even when the summary mentions an optional component status such
+/// as `local-model=UNSUPPORTED_ENV`.
+pub fn is_unsupported_env_error(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    const HARD_ERROR_TOKENS: &[&str] = &[
+        "ledger error",
+        "corrupt",
+        "malformed",
+        "damaged",
+        "invalid json",
+        "parse error",
+        "failed to parse",
+        "failed to read",
+        "failed to open",
+        "failed to load",
+        "cannot read",
+        "cannot open",
+        "cannot parse",
+        "i/o error",
+        "io error",
+        "permission denied",
+        "panicked",
+        "database disk image",
+        "sqlite",
+        "journal",
+        "broken",
+    ];
+    if HARD_ERROR_TOKENS.iter().any(|tok| low.contains(tok)) {
+        return false;
+    }
+    if low.contains("not a git")
+        || low.contains("no git repository")
+        || low.contains("unsupported platform")
+        || low.contains("unsupported os")
+        || low.contains("unsupported environment")
+    {
+        return true;
+    }
+    let stripped = low.replace("local-model=unsupported_env", "");
+    stripped.contains("unsupported")
+}
+
 /// Contract 5 critic blocking scope attached to a `VerificationContract`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CriticBlockingScope {
@@ -111,9 +158,15 @@ pub struct CriticBlockingScope {
 }
 
 impl CriticBlockingScope {
-    /// Exact Contract 5 tier defaults (`R0`, `R1`, `R2`).
+    /// Exact Contract 5 tier defaults (`R0`, `R1`, `R2`, `R3`).
     pub fn for_tier(tier: &str) -> CriticBlockingScope {
         match tier {
+            "R3" => CriticBlockingScope {
+                enforce_full_sanitizer_matrix: true,
+                enforce_adversarial_gate_redteam: true,
+                enforce_zero_silent_p2: true,
+                max_remediation_cycles: 3,
+            },
             "R2" => CriticBlockingScope {
                 enforce_full_sanitizer_matrix: true,
                 enforce_adversarial_gate_redteam: true,
@@ -170,15 +223,29 @@ pub struct VerificationContract {
 impl VerificationContract {
     /// Parse either a raw `verification_contract` object or an enclosing
     /// Chisel `diff_impact` object carrying `"verification_contract": {...}`.
+    ///
+    /// Supports `R0`..`R3`, fails closed by clamping unknown non-empty tiers
+    /// upward to `R3` instead of silently dropping the contract (`C2-E2E-4`),
+    /// and accepts BOTH Mem-Harness's and Chisel's `critic_blocking_scope`
+    /// field names.
     pub fn from_value(v: &Value) -> Option<VerificationContract> {
         let vc = v.get("verification_contract").unwrap_or(v);
-        let tier = vc
+        let raw_tier = vc
             .get("risk_tier")
             .or_else(|| v.get("risk_tier"))
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|t| matches!(*t, "R0" | "R1" | "R2"))?
-            .to_string();
+            .filter(|t| !t.is_empty())?;
+        let upper = raw_tier.to_ascii_uppercase();
+        let (tier, clamp_note) = match upper.as_str() {
+            "R0" | "R1" | "R2" | "R3" => (upper, None),
+            _ => (
+                "R3".to_string(),
+                Some(format!(
+                    "unrecognized risk_tier '{raw_tier}' clamped upward fail-closed to R3"
+                )),
+            ),
+        };
         let str_vec = |obj: &Value, key: &str| -> Vec<String> {
             obj.get(key)
                 .and_then(Value::as_array)
@@ -196,24 +263,33 @@ impl VerificationContract {
         if reasons.is_empty() {
             reasons = str_vec(v, "elevation_reasons");
         }
+        if let Some(note) = clamp_note {
+            if !reasons.iter().any(|r| r == &note) {
+                reasons.push(note);
+            }
+        }
         let oracles = str_vec(vc, "required_oracles");
         let defaults = CriticBlockingScope::for_tier(&tier);
         let scope = match vc.get("critic_blocking_scope") {
             Some(s) if s.as_object().is_some() => CriticBlockingScope {
                 enforce_full_sanitizer_matrix: s
                     .get("enforce_full_sanitizer_matrix")
+                    .or_else(|| s.get("sanitizers_required"))
                     .and_then(Value::as_bool)
                     .unwrap_or(defaults.enforce_full_sanitizer_matrix),
                 enforce_adversarial_gate_redteam: s
                     .get("enforce_adversarial_gate_redteam")
+                    .or_else(|| s.get("gate_redteam_required"))
                     .and_then(Value::as_bool)
                     .unwrap_or(defaults.enforce_adversarial_gate_redteam),
                 enforce_zero_silent_p2: s
                     .get("enforce_zero_silent_p2")
+                    .or_else(|| s.get("block_on_medium_findings"))
                     .and_then(Value::as_bool)
                     .unwrap_or(defaults.enforce_zero_silent_p2),
                 max_remediation_cycles: s
                     .get("max_remediation_cycles")
+                    .or_else(|| s.get("max_fix_rounds"))
                     .and_then(Value::as_i64)
                     .and_then(|n| u64::try_from(n).ok())
                     .unwrap_or(defaults.max_remediation_cycles),
@@ -291,8 +367,33 @@ impl VerificationContract {
 pub fn role_gets_verification_contract(kind: &str) -> bool {
     matches!(
         kind,
-        "builder" | "runner" | "finisher" | "critic" | "reviewer" | "review"
+        "builder"
+            | "runner"
+            | "finisher"
+            | "critic"
+            | "reviewer"
+            | "review"
+            | "verify_tracer"
+            | "verify_breaker"
+            | "verify_simplifier"
     )
+}
+
+/// Idea 1.13: Roll up 3-Lens Verification Council outcomes (`verify_tracer`,
+/// `verify_breaker`, `verify_simplifier`) into one canonical verdict token.
+pub fn council_rollup(
+    p0_findings: usize,
+    p1_findings: usize,
+    unverified_blocking: usize,
+    p2_findings: usize,
+) -> &'static str {
+    if p0_findings > 0 || p1_findings > 0 || unverified_blocking > 0 {
+        "FAULTS_FOUND"
+    } else if p2_findings > 0 {
+        "VERIFIED_WITH_RISKS"
+    } else {
+        "VERIFIED_SOUND"
+    }
 }
 
 #[cfg(test)]
@@ -319,6 +420,15 @@ mod tests {
         assert!(e.evidence.ends_with("..."));
         let v = e.to_value();
         assert_eq!(v.get("status").and_then(Value::as_str), Some("PASS"));
+        // C1-CB-3: corrupt legatus ledger with local-model=UNSUPPORTED_ENV is FAIL, not UNSUPPORTED_ENV.
+        assert!(!is_unsupported_env_error(
+            "Ledger error: invalid json at line 1; local-model=UNSUPPORTED_ENV"
+        ));
+        assert!(!is_unsupported_env_error(
+            "corrupt sqlite store; local-model=UNSUPPORTED_ENV"
+        ));
+        assert!(is_unsupported_env_error("not a git repository"));
+        assert!(is_unsupported_env_error("unsupported platform on plan9"));
     }
 
     #[test]
@@ -350,8 +460,23 @@ mod tests {
         assert!(block.contains("risk_tier: R2"));
         assert!(block.contains("probatio_mutate_diff"));
         assert!(block.contains("max_remediation_cycles=2"));
-        // Reject invalid tier fail-closed.
-        let bad = mh_json::parse(r#"{"risk_tier":"R9"}"#).unwrap();
-        assert!(VerificationContract::from_value(&bad).is_none());
+        // C2-E2E-4: unknown higher tier clamps upward fail-closed to R3 (never silently drops).
+        let clamped = mh_json::parse(r#"{"risk_tier":"R9"}"#).unwrap();
+        let vc_clamped = VerificationContract::from_value(&clamped).expect("clamped upward");
+        assert_eq!(vc_clamped.risk_tier, "R3");
+        assert!(
+            vc_clamped
+                .critic_blocking_scope
+                .enforce_full_sanitizer_matrix
+        );
+        assert!(
+            vc_clamped
+                .critic_blocking_scope
+                .enforce_adversarial_gate_redteam
+        );
+        assert!(vc_clamped.critic_blocking_scope.enforce_zero_silent_p2);
+        // Empty / unrelated object without risk_tier still returns None.
+        let empty = mh_json::parse(r#"{}"#).unwrap();
+        assert!(VerificationContract::from_value(&empty).is_none());
     }
 }

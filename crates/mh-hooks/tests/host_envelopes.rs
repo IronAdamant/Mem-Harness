@@ -291,11 +291,15 @@ fn agy_camel_case_protojson_envelopes_all_nine_lifecycle_events() {
     );
 
     // 8. PostCompact (compactSummary) -> saves unrecorded decision via libellus note
+    //    AND injects a fresh compact (<800-token) repo-scoped brief via injectSteps.
     let post_c = r###"{"conversationId":"agy-conv-7","hookEventName":"PostCompact","compactSummary":"## Not yet recorded\n- decision: Keep zero external deps in Cargo.toml\n"}"###;
     assert!(is_agy_payload(post_c));
-    assert_eq!(
-        run_agy_hook_with(&cfg, &dir, "post-compact", post_c, &deps).unwrap(),
-        "{}"
+    let post_c_out = run_agy_hook_with(&cfg, &dir, "post-compact", post_c, &deps).unwrap();
+    let post_c_msg = agy_system_msg(&post_c_out);
+    assert!(
+        post_c_msg.contains("# Mem-Harness brief for main")
+            && post_c_msg.len() <= mh_hooks::portable_brief::POST_COMPACT_MAX_CHARS,
+        "{post_c_out}"
     );
     assert!(
         recorded_notes

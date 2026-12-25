@@ -380,10 +380,16 @@ pub fn lint_brief(cfg: &Config, root: &Path, text: &str) -> Value {
         if !looks_like_path(p) {
             continue;
         }
-        let path = if Path::new(p).is_absolute() {
-            PathBuf::from(p)
-        } else {
-            root.join(p)
+        // Confine all brief file lookups strictly under `root` so `harness_lint_brief`
+        // never stats or reads arbitrary paths outside `project_root`.
+        if !crate::brief_lint::is_lexically_within(root, p) {
+            continue;
+        }
+        let Some(path) = crate::brief_lint::resolve_confined_path(root, p) else {
+            if (p.contains('/') || p.contains('\\')) && !missing.iter().any(|m| m == p) {
+                missing.push(p.to_string());
+            }
+            continue;
         };
         if path.is_dir() {
             if !folders.iter().any(|f| f == p) {
@@ -397,7 +403,7 @@ pub fn lint_brief(cfg: &Config, root: &Path, text: &str) -> Value {
             }
             continue;
         }
-        let key = mh_core::project::canonical(&path).unwrap_or(path.clone());
+        let key = path;
         let full = named.len() >= LINT_MAX_FILES;
         match named.iter_mut().find(|n| n.path == key) {
             Some(n) => match range {
@@ -482,6 +488,8 @@ pub fn lint_brief(cfg: &Config, root: &Path, text: &str) -> Value {
             Value::Array(folders.into_iter().take(20).map(Value::str).collect()),
         );
     }
+    let aug = crate::brief_lint::check_brief(root, text);
+    crate::brief_lint::apply_to_value(&mut v, &aug);
     v
 }
 

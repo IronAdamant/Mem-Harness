@@ -11,18 +11,19 @@
 //! `harness_status`, `mem-harness doctor` and the brief all call [`check`].
 
 use crate::run::{run_command_env, CmdOut, Env};
-use mh_core::{BackendSpec, Config};
+use mh_core::{BackendSpec, Config, HealthState};
 use mh_json::Value;
 use std::path::Path;
 use std::time::Duration;
 
-/// The states of contract C1, plus `constitution_tampered` and the harness's own `unknown`.
+/// The states of contract C1, plus `indexing`, `constitution_tampered`, and `unknown`.
 pub const STATES: &[&str] = &[
     "ready",
     "empty",
     "missing",
     "stale",
     "building",
+    "indexing",
     "failed",
     "damaged",
     "constitution_tampered",
@@ -57,6 +58,8 @@ pub struct Readiness {
     /// Hub 1.8+: disabled tool groups reported by `coordinationhub ready --json`
     /// under `tools.groups_off` as `(group_name, enable_hint)`.
     pub groups_off: Vec<(String, String)>,
+    /// Honest 5-state operational health (`UNINDEXED | INDEXING | READY_EMPTY | READY | ERROR`).
+    pub health: Option<HealthState>,
 }
 
 impl Readiness {
@@ -73,6 +76,65 @@ impl Readiness {
             analysed_at: None,
             reviewer_tools: Vec::new(),
             groups_off: Vec::new(),
+            health: None,
+        }
+    }
+
+    /// Returns `true` when this readiness entry indicates the backend CLI is not installed.
+    pub fn is_not_installed(&self) -> bool {
+        let low = self.summary.to_ascii_lowercase();
+        self.ready.is_none() && (low.contains("not installed") || low.contains("not found"))
+    }
+
+    /// Honest 5-state health derived from the backend's explicit `health` field
+    /// when reported, or mapped cleanly from legacy `(ready, state, summary)`.
+    pub fn effective_health(&self) -> HealthState {
+        if let Some(h) = self.health {
+            return h;
+        }
+        match self.state.as_str() {
+            "building" | "indexing" => HealthState::Indexing,
+            "failed" | "damaged" | "constitution_tampered" => HealthState::Error,
+            "missing" | "empty" => {
+                if self.ready == Some(true) {
+                    HealthState::ReadyEmpty
+                } else {
+                    HealthState::Unindexed
+                }
+            }
+            "stale" => {
+                if self.ready == Some(false) {
+                    HealthState::Unindexed
+                } else {
+                    HealthState::Ready
+                }
+            }
+            "ready" => {
+                let low = self.summary.to_ascii_lowercase();
+                if low.contains("0 documents")
+                    || low.contains("0 files")
+                    || low.contains("no store yet")
+                {
+                    HealthState::ReadyEmpty
+                } else {
+                    HealthState::Ready
+                }
+            }
+            _ => match self.ready {
+                Some(true) => HealthState::Ready,
+                Some(false) => HealthState::Unindexed,
+                None => {
+                    let low = self.summary.to_ascii_lowercase();
+                    if low.contains("timed out")
+                        || low.contains("panicked")
+                        || low.contains("exited")
+                    {
+                        HealthState::Error
+                    } else {
+                        HealthState::Unindexed
+                    }
+                }
+            },
         }
     }
 
@@ -81,6 +143,7 @@ impl Readiness {
         let mut v = Value::obj(vec![
             ("ready", self.ready.map(Value::Bool).unwrap_or(Value::Null)),
             ("state", Value::str(self.state.clone())),
+            ("health", Value::str(self.effective_health().as_str())),
             ("summary", Value::str(self.summary.clone())),
             ("fix", opt(&self.fix)),
             ("version", opt(&self.version)),
@@ -360,6 +423,10 @@ pub fn parse(backend: &str, cli: &str, since: &str, res: Result<CmdOut, String>)
                 .collect()
         })
         .unwrap_or_default();
+    let health = v
+        .get("health")
+        .and_then(Value::as_str)
+        .and_then(HealthState::parse);
     Readiness {
         backend: backend.to_string(),
         cli: cli.to_string(),
@@ -372,6 +439,7 @@ pub fn parse(backend: &str, cli: &str, since: &str, res: Result<CmdOut, String>)
         analysed_at,
         reviewer_tools,
         groups_off,
+        health,
     }
 }
 
@@ -613,7 +681,7 @@ mod tests {
             "{:?}",
             t.elapsed()
         );
-        assert_eq!(list.len(), 14);
+        assert_eq!(list.len(), 19);
         assert!(list.iter().all(|r| r.ready == Some(true)));
         let seen = seen.lock().unwrap();
         let hub = seen

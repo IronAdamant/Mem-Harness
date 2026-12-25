@@ -1,42 +1,59 @@
 //! Quote-aware shell command guards (`gate waive`, sub-agent `measure`,
 //! `~/.config/sigillum/`, `_harness/gate/`, and `brief.protected`).
 
-#[path = "shell_lex.rs"]
-mod lex;
 #[cfg(test)]
 #[path = "shell_tests.rs"]
 mod tests;
 
-pub use lex::strip_shell_escapes;
+pub use super::shell_lex::strip_shell_escapes;
 
-use super::{is_sigillum_config_path, matched_pattern, norm_abs};
-use lex::{cmd_stem, command_index, expand_segments, Segment, Tok};
+#[cfg(test)]
+use super::is_sigillum_config_path;
+use super::shell_bulk::{
+    archive_or_patch_targets, find_delete_targets, git_bulk_command_label,
+    is_archive_or_patch_write,
+};
+use super::shell_classify::{dotnet_receiver_candidate, segment_is_dir_mutation, segment_is_write};
+use super::shell_expand::{command_index, expand_segments};
+use super::shell_guards::{
+    self as guards, check_bulk_protection, check_candidate_path, dir_change, git_effective_cwd,
+    repo_is_legatus, robocopy_extra_paths, token_path_value, DirChange,
+};
+use super::shell_lex::{cmd_stem, expand_home_prefix, unescape_subcmd_token, Segment, Tok};
+use super::shell_ps::{extract_ps_encoded, PsEncoded};
+use super::shell_script::{extract_script_paths, is_script_interpreter, script_inline_code_for};
+use super::shell_vars::{
+    pipe_producer_stage, script_forbidden_cli_reason, script_obfuscation_reason,
+    shell_obfuscation_reason, PipeStage, VarTable,
+};
+use super::{norm_abs, spec_lock};
 use mh_core::Config;
 use std::path::{Path, PathBuf};
 
 /// Detect a shell command invoking `mem-harness gate waive` (person-only in a
-/// terminal), without false-positiving on search/commit arguments like
-/// `rg "gate waive"` or `git commit -m "harden gate waive guard"`.
+/// terminal), skipping leading global flags and without false-positiving on
+/// search/commit arguments like `rg "gate waive"`.
 pub fn is_shell_gate_waive(cmd: &str) -> bool {
-    for seg in expand_segments(cmd, 0) {
+    let (segs, _) = expand_segments(cmd, 0);
+    for seg in segs {
         let Some(ci) = command_index(&seg) else {
             continue;
         };
         let stem = cmd_stem(&seg.tokens[ci].text);
         let rest: Vec<String> = seg.tokens[ci + 1..]
             .iter()
-            .map(|t| t.text.to_ascii_lowercase())
+            .map(|t| unescape_subcmd_token(&t.text))
             .collect();
-        if stem == "mem-harness"
-            && rest.first().map(String::as_str) == Some("gate")
-            && rest.get(1).map(String::as_str) == Some("waive")
-        {
+        if stem == "mem-harness" && guards::is_mh_gate_waive_args(&rest) {
             return true;
         }
-        if stem == "cargo" {
-            if let Some(dd) = rest.iter().position(|t| t == "--") {
-                if rest.get(dd + 1).map(String::as_str) == Some("gate")
-                    && rest.get(dd + 2).map(String::as_str) == Some("waive")
+        if stem == "cargo" && guards::is_cargo_run_gate_waive(&rest) {
+            return true;
+        }
+        if is_script_interpreter(&stem) {
+            if let Some(code) = script_inline_code_for(&stem, &seg.tokens[ci + 1..]) {
+                if script_forbidden_cli_reason(&code, false)
+                    .is_some_and(|r| r.contains("gate waive"))
                 {
                     return true;
                 }
@@ -51,255 +68,25 @@ fn segment_is_measure(seg: &Segment) -> bool {
         return false;
     };
     let stem = cmd_stem(&seg.tokens[ci].text);
-    stem == "mem-harness"
-        && seg
-            .tokens
-            .get(ci + 1)
-            .is_some_and(|t| t.text.eq_ignore_ascii_case("measure"))
-}
-
-fn segment_is_write(seg: &Segment) -> bool {
-    if seg.has_file_redir {
+    let rest_lower: Vec<String> = seg.tokens[ci + 1..]
+        .iter()
+        .map(|t| unescape_subcmd_token(&t.text))
+        .collect();
+    if stem == "mem-harness" && guards::is_mh_measure_args(&rest_lower) {
         return true;
     }
-    let Some(ci) = command_index(seg) else {
-        return false;
-    };
-    let raw_low = seg.tokens[ci].text.to_ascii_lowercase();
-    if [
-        "::writealltext",
-        "::writeallbytes",
-        "::writealllines",
-        "::appendalltext",
-        "::appendalllines",
-        "::delete",
-        "::replace",
-        "::move",
-        "::copy",
-        "::create",
-    ]
-    .iter()
-    .any(|m| raw_low.contains(m))
-    {
-        return true;
-    }
-    let stem = cmd_stem(&seg.tokens[ci].text);
-    const WRITE_CMDS: &[&str] = &[
-        "tee",
-        "cp",
-        "copy",
-        "cpi",
-        "copy-item",
-        "mv",
-        "move",
-        "mi",
-        "move-item",
-        "ren",
-        "rename",
-        "rni",
-        "rename-item",
-        "rm",
-        "del",
-        "erase",
-        "ri",
-        "remove-item",
-        "clc",
-        "clear-content",
-        "sc",
-        "set-content",
-        "ac",
-        "add-content",
-        "out-file",
-        "ni",
-        "new-item",
-        "si",
-        "set-item",
-        "chmod",
-        "chown",
-        "icacls",
-        "takeown",
-        "attrib",
-        "robocopy",
-        "xcopy",
-        "ln",
-        "mklink",
-        "fsutil",
-        "truncate",
-        "dd",
-        "install",
-        "touch",
-    ];
-    if WRITE_CMDS.contains(&stem.as_str()) {
-        return true;
-    }
-    if matches!(stem.as_str(), "sed" | "perl") {
-        return seg.tokens[ci + 1..]
-            .iter()
-            .any(|t| t.text == "-i" || t.text.starts_with("-i"));
-    }
-    if stem == "git" {
-        return git_subcommand(&seg.tokens[ci + 1..]).is_some_and(|sub| {
-            matches!(
-                sub.as_str(),
-                "checkout" | "restore" | "mv" | "rm" | "apply" | "reset" | "clean" | "stash"
-            )
-        });
+    if stem == "cargo" {
+        return spec_lock::is_cargo_run_measure(&rest_lower);
     }
     false
 }
 
-fn git_subcommand(args: &[Tok]) -> Option<String> {
-    let mut i = 0;
-    while i < args.len() {
-        let t = args[i].text.as_str();
-        if matches!(t, "-C" | "-c" | "--git-dir" | "--work-tree") {
-            i += 2;
-            continue;
-        }
-        if t.starts_with('-') {
-            i += 1;
-            continue;
-        }
-        return Some(t.to_ascii_lowercase());
-    }
-    None
-}
-
-fn git_effective_cwd(base: &Path, args: &[Tok]) -> PathBuf {
-    let mut dir = base.to_path_buf();
-    let mut i = 0;
-    while i < args.len() {
-        let t = args[i].text.as_str();
-        if t == "-C" {
-            if let Some(next) = args.get(i + 1) {
-                let p = PathBuf::from(expand_home_prefix(next.text.trim()));
-                dir = if p.is_absolute() { p } else { dir.join(p) };
-            }
-            i += 2;
-            continue;
-        }
-        if let Some(inline) = t.strip_prefix("-C").filter(|s| !s.is_empty()) {
-            let p = PathBuf::from(expand_home_prefix(inline.trim()));
-            dir = if p.is_absolute() { p } else { dir.join(p) };
-            i += 1;
-            continue;
-        }
-        if matches!(t, "-c" | "--git-dir" | "--work-tree") {
-            i += 2;
-            continue;
-        }
-        if t.starts_with('-') {
-            i += 1;
-            continue;
-        }
-        break;
-    }
-    dir
-}
-
-fn robocopy_extra_paths(args: &[Tok]) -> Vec<String> {
-    let pos: Vec<&str> = args
-        .iter()
-        .map(|t| t.text.trim())
-        .filter(|t| !t.is_empty() && !t.starts_with('/') && !t.starts_with('-'))
-        .collect();
-    if pos.len() < 3 {
-        return Vec::new();
-    }
-    let dst = PathBuf::from(expand_home_prefix(pos[1]));
-    pos[2..]
-        .iter()
-        .map(|f| dst.join(f).to_string_lossy().into_owned())
-        .collect()
-}
-
-enum DirChange {
-    Cd(String),
-    Pushd(String),
-    Popd,
-}
-
-fn dir_change(seg: &Segment) -> Option<DirChange> {
-    let ci = command_index(seg)?;
-    let stem = cmd_stem(&seg.tokens[ci].text);
-    if matches!(stem.as_str(), "popd" | "pop-location") {
-        return Some(DirChange::Popd);
-    }
-    let is_push = matches!(stem.as_str(), "pushd" | "push-location");
-    if !is_push && !matches!(stem.as_str(), "cd" | "chdir" | "set-location" | "sl") {
-        return None;
-    }
-    for tok in &seg.tokens[ci + 1..] {
-        let t = tok.text.trim();
-        if t.is_empty()
-            || t.eq_ignore_ascii_case("/d")
-            || t.eq_ignore_ascii_case("-path")
-            || t.eq_ignore_ascii_case("-literalpath")
-            || t.starts_with('-')
-        {
-            continue;
-        }
-        return Some(if is_push {
-            DirChange::Pushd(t.to_string())
-        } else {
-            DirChange::Cd(t.to_string())
-        });
-    }
-    None
-}
-
-fn expand_home_prefix(raw: &str) -> String {
-    let home = mh_sys::os_home_dir().or_else(mh_core::project::home);
-    let Some(h) = home else {
-        return raw.to_string();
-    };
-    let h_str = h.to_string_lossy();
-    let low = raw.to_ascii_lowercase();
-    for prefix in [
-        "~/",
-        "~\\",
-        "$home/",
-        "$home\\",
-        "$env:userprofile/",
-        "$env:userprofile\\",
-        "%userprofile%\\",
-        "%userprofile%/",
-    ] {
-        if low.starts_with(prefix) {
-            return format!("{h_str}/{}", &raw[prefix.len()..]);
-        }
-    }
-    raw.to_string()
-}
-
-fn token_path_value(tok: &Tok) -> Option<String> {
-    let raw = tok.text.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    if tok.after_redir {
-        return Some(expand_home_prefix(raw));
-    }
-    if let Some((_, rhs)) = raw.split_once('=') {
-        let v = rhs.trim();
-        return (!v.is_empty()).then(|| expand_home_prefix(v));
-    }
-    if raw.starts_with('-') {
-        if let Some((_, rhs)) = raw.split_once(':') {
-            let v = rhs.trim();
-            return (!v.is_empty()).then(|| expand_home_prefix(v));
-        }
-        return None;
-    }
-    Some(expand_home_prefix(raw))
-}
-
 /// Check a shell command for prohibited operations:
 /// 1. Invoking `mem-harness gate waive` (person-only in a terminal).
-/// 2. A sub-agent invoking `mem-harness measure` (lead-only).
-/// 3. Writing to `<home>/.config/sigillum/` (the user's signers file).
-/// 4. Writing to `_harness/gate/` (verdicts or waivers).
-/// 5. Writing to any path matching `brief.protected` (session or target repo).
+/// 2. Deeply nested wrapper expansion (> 3 levels) failing closed.
+/// 3. A sub-agent invoking `mem-harness measure` (lead-only).
+/// 4. Writing to `<home>/.config/sigillum/` or `_harness/gate/`.
+/// 5. Writing/mutating any path matching `brief.protected` or `spec-lock.manifest`.
 pub fn shell_command_denial_for(
     cfg: &Config,
     project: &Path,
@@ -313,8 +100,14 @@ pub fn shell_command_denial_for(
             "mem-harness gate waive is person-only and cannot be run by an agent; ask the user to run it in a terminal.".into(),
         );
     }
-    let segs = expand_segments(cmd, 0);
-    if is_subagent && segs.iter().any(segment_is_measure) {
+    let effective_subagent = is_subagent || mh_core::is_subagent_env();
+    let (segs, depth_exceeded) = expand_segments(cmd, 0);
+    if depth_exceeded {
+        return Some(
+            "deeply nested shell wrapper expansion (depth > 3) is blocked by built-in protection; run commands directly without nested wrappers.".into(),
+        );
+    }
+    if effective_subagent && segs.iter().any(segment_is_measure) {
         return Some(
             "mem-harness measure is for the lead only and does not show a sub-agent figures about itself.".into(),
         );
@@ -325,13 +118,116 @@ pub fn shell_command_denial_for(
         cwd.to_path_buf()
     };
     let mut dir_stack: Vec<PathBuf> = Vec::new();
+    let mut vars = VarTable::default();
+    let mut pipe_cands: Vec<String> = Vec::new();
+    let mut pipe_is_dir_listing = false;
+    let mut saw_dangerous_git_env: Option<String> = None;
     let gate_dir = harness.map(|h| norm_abs(&h.join(crate::verdict::DIR)));
 
-    for seg in &segs {
+    for raw_seg in &segs {
+        if !raw_seg.piped_from_prev {
+            pipe_cands.clear();
+            pipe_is_dir_listing = false;
+        }
+        if let Some(reason) = shell_obfuscation_reason(raw_seg) {
+            return Some(reason);
+        }
+        let _ = vars.record_assignments(raw_seg, cfg, project);
+        let eff_seg = vars.resolve_segment(raw_seg);
+        let seg = &eff_seg;
+        let seg_ci = command_index(seg);
+        let seg_git_env = guards::segment_dangerous_git_env_assign(raw_seg, command_index(raw_seg))
+            .or_else(|| guards::segment_dangerous_git_env_assign(seg, seg_ci));
+        if let Some(ref var) = seg_git_env {
+            saw_dangerous_git_env = Some(var.clone());
+        }
+        if let Some(ci) = seg_ci {
+            let stem = cmd_stem(&seg.tokens[ci].text);
+            if stem == "git" {
+                if let Some(var) = seg_git_env.as_deref().or(saw_dangerous_git_env.as_deref()) {
+                    return Some(format!(
+                        "git invocation with dangerous environment variable `{var}` is blocked by built-in protection (code-execution/config injection)."
+                    ));
+                }
+                if let Some(reason) = guards::git_dangerous_config_reason(&seg.tokens[ci + 1..]) {
+                    return Some(reason);
+                }
+            }
+            let raw_args: Vec<String> = seg.tokens[ci + 1..]
+                .iter()
+                .map(|t| t.text.clone())
+                .collect();
+            let rest_lower: Vec<String> =
+                raw_args.iter().map(|s| unescape_subcmd_token(s)).collect();
+            if stem == "mem-harness" && guards::is_mh_gate_waive_args(&rest_lower) {
+                return Some(
+                    "mem-harness gate waive is person-only and cannot be run by an agent; ask the user to run it in a terminal.".into(),
+                );
+            }
+            if effective_subagent
+                && stem == "mem-harness"
+                && guards::is_mh_measure_args(&rest_lower)
+            {
+                return Some(
+                    "mem-harness measure is for the lead only and does not show a sub-agent figures about itself.".into(),
+                );
+            }
+            if let Some(reason) =
+                spec_lock::forbidden_cli_reason(&stem, &rest_lower, effective_subagent)
+            {
+                return Some(reason);
+            }
+            if effective_subagent
+                && stem == "cargo"
+                && guards::is_cargo_run_cmd(&rest_lower)
+                && !guards::cargo_targets_other_crate(
+                    rest_lower
+                        .iter()
+                        .position(|t| t == "--")
+                        .map_or(&rest_lower, |dd| &rest_lower[..dd]),
+                    "legatus",
+                )
+                && repo_is_legatus(&effective_cwd, project)
+            {
+                return Some(
+                    "legatus is strictly lead-only and cannot be invoked by a sub-agent.".into(),
+                );
+            }
+            if is_script_interpreter(&stem) {
+                if let Some(code) = script_inline_code_for(&stem, &seg.tokens[ci + 1..]) {
+                    if let Some(reason) = script_forbidden_cli_reason(&code, effective_subagent) {
+                        return Some(reason);
+                    }
+                    if let Some(reason) = script_obfuscation_reason(&code) {
+                        return Some(reason);
+                    }
+                }
+            }
+            if let Some(reason) = crate::reuse::check_shell_resume(cfg, harness, &stem, &raw_args) {
+                return Some(reason);
+            }
+            if matches!(stem.as_str(), "powershell" | "pwsh") {
+                match extract_ps_encoded(&seg.tokens[ci + 1..]) {
+                    PsEncoded::Undecodable => {
+                        return Some(
+                            "PowerShell -EncodedCommand with an undecodable or missing payload is blocked by built-in protection; pass plain readable commands.".into(),
+                        );
+                    }
+                    PsEncoded::Decoded {
+                        obfuscated: true, ..
+                    } => {
+                        return Some(
+                            "PowerShell -EncodedCommand containing obfuscated or dynamic execution is blocked by built-in protection; pass plain readable commands.".into(),
+                        );
+                    }
+                    PsEncoded::Decoded { .. } | PsEncoded::None => {}
+                }
+            }
+        }
         if let Some(dc) = dir_change(seg) {
             match dc {
                 DirChange::Cd(dir) => {
-                    let p = PathBuf::from(expand_home_prefix(&dir));
+                    let p = PathBuf::from(expand_home_prefix(&vars.expand(&dir)));
                     effective_cwd = if p.is_absolute() {
                         p
                     } else {
@@ -340,7 +236,7 @@ pub fn shell_command_denial_for(
                 }
                 DirChange::Pushd(dir) => {
                     dir_stack.push(effective_cwd.clone());
-                    let p = PathBuf::from(expand_home_prefix(&dir));
+                    let p = PathBuf::from(expand_home_prefix(&vars.expand(&dir)));
                     effective_cwd = if p.is_absolute() {
                         p
                     } else {
@@ -355,13 +251,42 @@ pub fn shell_command_denial_for(
             }
             continue;
         }
-        if !segment_is_write(seg) {
+        let dynamic_ps_call = seg.ps_call_op
+            && command_index(seg).is_some_and(|ci| {
+                let t = seg.tokens[ci].text.as_str();
+                t.contains('$') || t.contains('+')
+            });
+        if !segment_is_write(seg) && !dynamic_ps_call {
+            match pipe_producer_stage(seg) {
+                PipeStage::Preserve => {}
+                PipeStage::Clear => {
+                    pipe_cands.clear();
+                    pipe_is_dir_listing = false;
+                }
+                PipeStage::Produced {
+                    cands,
+                    is_dir_listing,
+                } => {
+                    pipe_cands = cands.into_iter().map(|c| vars.expand(&c)).collect();
+                    pipe_is_dir_listing = is_dir_listing;
+                }
+            }
             continue;
+        }
+        // C2-CB-3: when `.sigillum/spec-lock.manifest` exists and is damaged,
+        // fail closed on ALL mutating shell commands.
+        if let Some(reason) = spec_lock::damaged_denial(project) {
+            return Some(reason);
+        }
+        let (cwd_repo_root, _) =
+            mh_core::project::file_root(Path::new("."), &effective_cwd, project);
+        if let Some(reason) = spec_lock::damaged_denial(&cwd_repo_root) {
+            return Some(reason);
         }
         let seg_low = seg
             .tokens
             .iter()
-            .map(|t| t.text.to_ascii_lowercase().replace('\\', "/"))
+            .map(|t| vars.expand(&t.text).to_ascii_lowercase().replace('\\', "/"))
             .collect::<Vec<_>>()
             .join(" ");
         if seg_low.contains(".config/sigillum") || seg_low.contains("allowed_signers") {
@@ -387,51 +312,106 @@ pub fn shell_command_denial_for(
             .get(ci)
             .map(|t| cmd_stem(&t.text))
             .unwrap_or_default();
+        let args = seg.tokens.get(ci + 1..).unwrap_or(&[]);
         let seg_cwd = if stem == "git" {
-            git_effective_cwd(&effective_cwd, &seg.tokens[ci + 1..])
+            git_effective_cwd(&effective_cwd, args)
         } else {
             effective_cwd.clone()
         };
         let mut cands: Vec<String> = Vec::new();
-        for (idx, tok) in seg.tokens.iter().enumerate() {
-            if idx <= ci && !tok.after_redir {
-                continue;
-            }
-            if let Some(cand) = token_path_value(tok) {
-                cands.push(cand);
-            }
+        if seg.piped_from_prev && !pipe_cands.is_empty() {
+            cands.extend(pipe_cands.iter().cloned());
         }
-        if stem == "robocopy" {
-            cands.extend(robocopy_extra_paths(&seg.tokens[ci + 1..]));
-        }
-        for cand in cands {
-            let (root, file) = mh_core::project::file_root(Path::new(&cand), &seg_cwd, project);
-            if is_sigillum_config_path(&file) {
-                return Some(
-                    "writes under ~/.config/sigillum/ (the user's signers file) are blocked by built-in protection; only the user may edit allowed_signers.".into(),
-                );
+        if stem == "git" {
+            if let Some((sub, tail)) = guards::git_subcommand_and_tail(args) {
+                let (repo_root, _) = mh_core::project::file_root(Path::new("."), &seg_cwd, project);
+                if let Some(what) = git_bulk_command_label(&sub, tail) {
+                    if let Some(reason) = check_bulk_protection(cfg, &repo_root, project, what) {
+                        return Some(reason);
+                    }
+                }
+                let git_paths = guards::git_pathspec_cands(&sub, tail);
+                if sub == "clean"
+                    && !guards::git_clean_is_dry_run_only(tail)
+                    && git_paths.is_empty()
+                {
+                    cands.push(".".to_string());
+                } else {
+                    cands.extend(git_paths);
+                }
             }
-            if crate::verdict::is_record_path(&file, harness) {
-                return Some(
-                    "writes to mem-harness gate records/waivers are blocked; waivers may only be created by a person running `mem-harness gate waive` in a terminal.".into(),
-                );
+            for tok in seg.tokens.iter().filter(|t| t.after_redir) {
+                if let Some(cand) = token_path_value(tok) {
+                    cands.push(cand);
+                }
             }
-            if let Some((pat, rel)) =
-                matched_pattern(cfg, &root, &file).or_else(|| matched_pattern(cfg, project, &file))
-            {
-                return Some(format!(
-                    "shell write to `{rel}` is blocked by brief.protected (`{pat}`); take changes to protected files to the owner."
-                ));
+        } else if is_archive_or_patch_write(&stem, args) {
+            cands.extend(archive_or_patch_targets(&stem, args));
+            for tok in seg.tokens.iter().filter(|t| t.after_redir) {
+                if let Some(cand) = token_path_value(tok) {
+                    cands.push(cand);
+                }
             }
-            if root != project {
-                if let Ok(repo_cfg) = Config::load(&root) {
-                    if let Some((pat, rel)) = matched_pattern(&repo_cfg, &root, &file) {
-                        return Some(format!(
-                            "shell write to `{rel}` is blocked by brief.protected (`{pat}`); take changes to protected files to the owner."
-                        ));
+        } else if stem == "find" {
+            if let Some(roots) = find_delete_targets(args) {
+                cands.extend(roots);
+            }
+            for tok in seg.tokens.iter().filter(|t| t.after_redir) {
+                if let Some(cand) = token_path_value(tok) {
+                    cands.push(cand);
+                }
+            }
+        } else {
+            for (idx, tok) in seg.tokens.iter().enumerate() {
+                if idx <= ci && !tok.after_redir {
+                    continue;
+                }
+                if let Some(cand) = token_path_value(tok) {
+                    cands.push(cand);
+                }
+                let exp = vars.expand(&tok.text);
+                if exp != tok.text {
+                    let exp_tok = Tok {
+                        text: exp,
+                        after_redir: tok.after_redir,
+                    };
+                    if let Some(cand) = token_path_value(&exp_tok) {
+                        cands.push(cand);
                     }
                 }
             }
+        }
+        if stem == "robocopy" {
+            cands.extend(robocopy_extra_paths(args));
+        }
+        if is_script_interpreter(&stem) {
+            if let Some(code) = script_inline_code_for(&stem, args) {
+                cands.extend(extract_script_paths(&code));
+            }
+        }
+        cands.extend(vars.concat_candidates(seg, ci));
+        cands.extend(vars.splat_and_multi_candidates(raw_seg, command_index(raw_seg).unwrap_or(0)));
+        cands.extend(vars.splat_and_multi_candidates(seg, ci));
+        let raw_cmd = seg.tokens.get(ci).map(|t| t.text.as_str()).unwrap_or("");
+        if let Some(recv) = dotnet_receiver_candidate(raw_cmd, args) {
+            cands.push(expand_home_prefix(&recv));
+        }
+        let dir_mut = segment_is_dir_mutation(raw_cmd, &stem, args)
+            || (seg.piped_from_prev && pipe_is_dir_listing);
+        for raw_cand in cands {
+            let expanded = vars.expand(&raw_cand);
+            for cand in [raw_cand, expanded] {
+                if let Some(reason) =
+                    check_candidate_path(cfg, project, &seg_cwd, harness, dir_mut, &cand)
+                {
+                    return Some(reason);
+                }
+            }
+        }
+        if vars.has_protected_indirection(raw_seg) || vars.has_protected_indirection(seg) {
+            return Some(
+                "shell write using variable/concatenation indirection after referencing a protected path is blocked (fail-closed).".into(),
+            );
         }
     }
     None

@@ -674,13 +674,18 @@ fn tools_list_merges_and_prefixes() {
         .iter()
         .map(|t| t.get("name").unwrap().as_str().unwrap())
         .collect();
-    // Built-ins first (no templates in this config, so no harness_template).
+    // Built-ins first (no templates in this config, so no harness_template):
+    // status, ask, lint_brief, 4 composite facades, then custom natives.
     assert_eq!(
-        &names[..5],
+        &names[..9],
         &[
             "harness_status",
             "harness_ask",
             "harness_lint_brief",
+            "harness_code_impact",
+            "harness_verify_diff",
+            "harness_remember",
+            "harness_recall",
             "harness_hello",
             "alpha_echo"
         ]
@@ -688,7 +693,7 @@ fn tools_list_merges_and_prefixes() {
     // The native alpha_echo won; alpha's echo is not listed twice.
     assert_eq!(names.iter().filter(|n| **n == "alpha_echo").count(), 1);
     assert_eq!(
-        tools[4].get("description").unwrap().as_str(),
+        tools[8].get("description").unwrap().as_str(),
         Some("native")
     );
     assert!(names.contains(&"alpha_take_lock"));
@@ -854,7 +859,11 @@ fn tools_changed_sends_list_changed_once_per_real_change() {
     assert!(h.tool_names(2).contains(&"beta_fresh".to_string()));
     // An exit keeps the tools (the next call restarts it): no change.
     h.emit("beta", BackendEvent::Exited("killed by signal 9".into()));
-    let st = h.request(3, "tools/call", r#"{"name":"harness_status"}"#);
+    let st = h.request(
+        3,
+        "tools/call",
+        r#"{"name":"harness_status","arguments":{"verbose":true}}"#,
+    );
     assert!(text_of(&st).contains("killed by signal 9"));
     let out = h.finish();
     assert_eq!(out.iter().filter(|v| is_changed(v)).count(), 1, "{out:?}");
@@ -947,7 +956,7 @@ fn failed_backend_shows_in_status_and_its_tools_are_absent() {
     let v = h.request(
         2,
         "tools/call",
-        r#"{"name":"harness_status","arguments":{}}"#,
+        r#"{"name":"harness_status","arguments":{"verbose":true}}"#,
     );
     let st = parse(&text_of(&v)).unwrap();
     assert_eq!(st.get("config").unwrap().as_str(), Some("test.json"));
@@ -1009,7 +1018,11 @@ fn first_list_waits_for_a_slow_start_without_blocking_input() {
     h.send(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
     // Other requests are answered while the list waits.
     h.request(2, "ping", "{}");
-    let st = h.request(3, "tools/call", r#"{"name":"harness_status"}"#);
+    let st = h.request(
+        3,
+        "tools/call",
+        r#"{"name":"harness_status","arguments":{"verbose":true}}"#,
+    );
     assert!(text_of(&st).contains(r#""state":"starting""#));
     assert!(!h
         .lines()
@@ -1086,7 +1099,11 @@ fn is_list_changed(v: &Value) -> bool {
 }
 
 fn status_of(h: &Harness, id: i64, backend: &str) -> Value {
-    let v = h.request(id, "tools/call", r#"{"name":"harness_status"}"#);
+    let v = h.request(
+        id,
+        "tools/call",
+        r#"{"name":"harness_status","arguments":{"verbose":true}}"#,
+    );
     let st = parse(&text_of(&v)).unwrap();
     st.get("backends")
         .unwrap()
@@ -1295,8 +1312,8 @@ fn bogus_cursor_is_rejected() {
     h.finish();
 }
 
-/// A line over the cap is answered -32700 (id null) and skipped; the next
-/// line is served.
+/// A line over the cap is answered -32600 (preserving top-level primitive id)
+/// and skipped; the next line is served.
 #[test]
 fn over_long_line_is_skipped() {
     let h = start(vec![], vec![]);
@@ -1312,7 +1329,7 @@ fn over_long_line_is_skipped() {
     let out = h.finish();
     assert_eq!(out.len(), 2, "{out:?}");
     let e = out[0].get("error").unwrap();
-    assert_eq!(e.get("code").unwrap().as_i64(), Some(-32700));
+    assert_eq!(e.get("code").unwrap().as_i64(), Some(-32600));
     // Answered with its own id (found in the line's start), so the client
     // is not left waiting.
     assert_eq!(out[0].get("id").unwrap().to_json(), "1");
@@ -1818,7 +1835,7 @@ fn line_one_byte_over_max_line_is_skipped() {
     assert_eq!(out.len(), 2, "{out:?}");
     assert_eq!(
         out[0].get("error").unwrap().get("code").unwrap().as_i64(),
-        Some(-32700)
+        Some(-32600)
     );
     assert_eq!(out[1].get("id").unwrap().to_json(), "2");
 }
@@ -1895,7 +1912,7 @@ fn jobs_waiting(h: &Harness, _id: i64) -> usize {
     // reply with the same id would be read again.
     static NEXT: AtomicU32 = AtomicU32::new(10_000);
     let id = i64::from(NEXT.fetch_add(1, Ordering::SeqCst));
-    let v = call(h, id, "harness_status", "{}");
+    let v = call(h, id, "harness_status", r#"{"verbose":true}"#);
     let st = parse(&text_of(&v)).unwrap();
     st.get("jobs")
         .unwrap()
@@ -2187,7 +2204,13 @@ fn failed_calls_are_kept_with_their_shape_and_survive_a_restart() {
     );
     call(&h, 4, "alpha_rpc_fail", r#"{"ids":"[\"a\"]"}"#);
     call(&h, 5, "alpha_rpc_fail", "{}");
-    let st = parse(&text_of(&call(&h, 6, "harness_status", "{}"))).unwrap();
+    let st = parse(&text_of(&call(
+        &h,
+        6,
+        "harness_status",
+        r#"{"verbose":true}"#,
+    )))
+    .unwrap();
     let alpha = st
         .get("failures")
         .unwrap()
@@ -2237,7 +2260,13 @@ fn failed_calls_are_kept_with_their_shape_and_survive_a_restart() {
     let h = start_opts(cfg(), vec![], vec![a, r, b], data_opts(&dir));
     h.init();
     h.tool_names(1);
-    let st = parse(&text_of(&call(&h, 2, "harness_status", "{}"))).unwrap();
+    let st = parse(&text_of(&call(
+        &h,
+        2,
+        "harness_status",
+        r#"{"verbose":true}"#,
+    )))
+    .unwrap();
     let alpha = st
         .get("failures")
         .unwrap()
@@ -2337,7 +2366,7 @@ fn status_publishes_the_read_only_subset() {
     let h = start_opts(c, vec![], vec![ro, b], no_timer());
     h.init();
     h.tool_names(1);
-    let v = call(&h, 2, "harness_status", "{}");
+    let v = call(&h, 2, "harness_status", r#"{"verbose":true}"#);
     let st = parse(&text_of(&v)).unwrap();
     let ro = st.get("read_only_tools").unwrap();
     assert_eq!(ro.get("alpha").unwrap().to_json(), r#"["alpha_find"]"#);
@@ -2439,7 +2468,7 @@ fn seal_calls(hub: &Fake) -> Vec<Value> {
 }
 
 fn seal_feed(h: &Harness, id: i64) -> Value {
-    let v = call(h, id, "harness_status", "{}");
+    let v = call(h, id, "harness_status", r#"{"verbose":true}"#);
     parse(&text_of(&v))
         .unwrap()
         .get("seal_feed")
@@ -2817,7 +2846,13 @@ fn short(list: &str) -> Config {
 }
 
 fn status_json(h: &Harness, id: i64) -> Value {
-    parse(&text_of(&call(h, id, "harness_status", "{}"))).unwrap()
+    parse(&text_of(&call(
+        h,
+        id,
+        "harness_status",
+        r#"{"verbose":true}"#,
+    )))
+    .unwrap()
 }
 
 fn instructions_of(h: &Harness) -> String {
@@ -2848,6 +2883,10 @@ fn a_short_list_lists_only_its_tools_and_the_harness_tools() {
             "harness_status",
             "harness_ask",
             "harness_lint_brief",
+            "harness_code_impact",
+            "harness_verify_diff",
+            "harness_remember",
+            "harness_recall",
             "harness_call",
             "harness_brief",
             "alpha_echo",
@@ -2862,8 +2901,8 @@ fn a_short_list_lists_only_its_tools_and_the_harness_tools() {
     );
     let st = status_json(&h, 2);
     let tools = st.get("tools").unwrap();
-    assert_eq!(tools.get("listed").and_then(Value::as_i64), Some(8));
-    assert_eq!(tools.get("on").and_then(Value::as_i64), Some(15));
+    assert_eq!(tools.get("listed").and_then(Value::as_i64), Some(12));
+    assert_eq!(tools.get("on").and_then(Value::as_i64), Some(19));
     let unmatched = tools.get("unmatched").unwrap().to_json();
     assert!(
         unmatched.contains("beta_nothing: matches no tool that is on in beta"),
@@ -2964,7 +3003,12 @@ fn harness_call_answers_as_the_tool_itself_and_never_reaches_a_tool_that_is_off(
     );
     assert!(both("beta_secret", "{}", "").contains("unknown tool"));
     // A native through harness_call works too.
-    let v = call(&h, 49, "harness_call", r#"{"tool":"harness_status"}"#);
+    let v = call(
+        &h,
+        49,
+        "harness_call",
+        r#"{"tool":"harness_status","arguments":{"verbose":true}}"#,
+    );
     assert!(text_of(&v).contains("seal_feed"), "{}", v.to_json());
     // Its own arguments wrong: an error result with the fix.
     let v = call(&h, 50, "harness_call", "{}");

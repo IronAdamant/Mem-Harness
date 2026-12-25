@@ -173,7 +173,7 @@ pub fn build_doctor_ledger(
             let low = e.to_ascii_lowercase();
             let st = if low.contains("not found") || low.contains("no such file") {
                 ToolStatus::NotInstalled
-            } else if low.contains("unsupported") || low.contains("not a git") {
+            } else if mh_core::contract::is_unsupported_env_error(e) {
                 ToolStatus::UnsupportedEnv
             } else {
                 ToolStatus::Fail
@@ -182,30 +182,38 @@ pub fn build_doctor_ledger(
         } else {
             let tool_count = list_res.and_then(|r| r.as_ref().ok()).map_or(0, Vec::len);
             match ready {
-                Some(r) if r.ready == Some(true) => (
-                    ToolStatus::Pass,
-                    format!(
-                        "{} ({tool_count} tools): {}",
-                        r.version.as_deref().unwrap_or("up"),
-                        r.summary
+                Some(r) => match r.effective_health() {
+                    mh_core::HealthState::Ready => (
+                        ToolStatus::Pass,
+                        format!(
+                            "READY ({}, {tool_count} tools): {}",
+                            r.version.as_deref().unwrap_or("up"),
+                            r.summary
+                        ),
                     ),
-                ),
-                Some(r) if r.ready == Some(false) => {
-                    let st = if matches!(r.state.as_str(), "missing" | "empty") {
-                        ToolStatus::NotRun
-                    } else if r.summary.to_ascii_lowercase().contains("not a git")
-                        || r.summary.to_ascii_lowercase().contains("unsupported")
-                    {
-                        ToolStatus::UnsupportedEnv
-                    } else {
-                        ToolStatus::Fail
-                    };
-                    (st, format!("{}: {}", r.state, r.summary))
-                }
-                Some(r) => (
-                    ToolStatus::NotRun,
-                    format!("{tool_count} tools; {}", r.summary),
-                ),
+                    mh_core::HealthState::ReadyEmpty => (
+                        ToolStatus::NotRun,
+                        format!("READY_EMPTY ({tool_count} tools): {}", r.summary),
+                    ),
+                    mh_core::HealthState::Indexing => (
+                        ToolStatus::NotRun,
+                        format!("INDEXING ({tool_count} tools): {}", r.summary),
+                    ),
+                    mh_core::HealthState::Unindexed => (
+                        ToolStatus::NotRun,
+                        format!("UNINDEXED ({tool_count} tools): {}", r.summary),
+                    ),
+                    mh_core::HealthState::Error => {
+                        // C1-CB-3: corrupt stores/ledgers (e.g. legatus `Ledger error: ... local-model=UNSUPPORTED_ENV`)
+                        // MUST map to FAIL, never UNSUPPORTED_ENV.
+                        let st = if mh_core::contract::is_unsupported_env_error(&r.summary) {
+                            ToolStatus::UnsupportedEnv
+                        } else {
+                            ToolStatus::Fail
+                        };
+                        (st, format!("ERROR ({}): {}", r.state, r.summary))
+                    }
+                },
                 None => (
                     ToolStatus::NotRun,
                     format!("{tool_count} tools listed; readiness unknown"),
@@ -230,7 +238,52 @@ pub fn build_doctor_ledger(
         )
     };
     entries.push(shadow_entry);
+    // C2-CB-2: surface `.sigillum/spec-lock.manifest` health in doctor's
+    // tool_ledger (`FAIL` when damaged so `doctor --json` returns `ok: false, rc=1`).
+    let sl = mh_hooks::protect::spec_lock_summary(root);
+    if sl.configured {
+        let entry = if sl.damaged {
+            ToolLedgerEntry::new(
+                "spec_lock",
+                ToolStatus::Fail,
+                &format!(
+                    "Spec-Lock ERROR (damaged): {}",
+                    sl.error
+                        .as_deref()
+                        .unwrap_or("corrupt `.sigillum/spec-lock.manifest`")
+                ),
+            )
+        } else {
+            ToolLedgerEntry::new(
+                "spec_lock",
+                ToolStatus::Pass,
+                &format!(
+                    "{} locked path(s) in `.sigillum/spec-lock.manifest`",
+                    sl.locked_count
+                ),
+            )
+        };
+        entries.push(entry);
+    }
     entries
+}
+
+/// Detect installed built-in backends that are silently omitted because an
+/// external user config (`~/.mem-harness/harness.json` or `$MEM_HARNESS_CONFIG`)
+/// shadows `Config::builtin()` (`C1-E2E-11`).
+pub fn find_omitted_builtin_backends(cfg: &Config, root: &Path) -> Vec<String> {
+    if cfg.source == "built-in" {
+        return Vec::new();
+    }
+    let builtin = Config::builtin();
+    let mut omitted = Vec::new();
+    for b in &builtin.backends {
+        if cfg.backend(&b.name).is_none() && project::find_command(&b.command, root).is_some() {
+            omitted.push(format!("{} ({})", b.name, b.command));
+        }
+    }
+    omitted.sort();
+    omitted
 }
 
 /// Check `~/.claude/settings.json` (read-only) for a `mem-harness` `PreToolUse`
@@ -361,6 +414,38 @@ mod tests {
         )
         .unwrap();
         assert!(check_claude_pre_tool_matcher(Some(&dir)).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn c1_cb3_corrupt_legatus_ledger_maps_to_fail_even_when_mcp_lists_tools() {
+        let dir = tmp("cb3-ledger");
+        let exe_path = std::env::current_exe().unwrap();
+        let mut cfg = Config::builtin();
+        cfg.backends.retain(|b| b.name == "legatus");
+        cfg.backends[0].command = exe_path.to_string_lossy().into_owned();
+        let readiness = vec![Readiness {
+            backend: "legatus".into(),
+            cli: "legatus".into(),
+            ready: Some(false),
+            state: "unknown".into(),
+            summary: "Ledger error: corrupt jsonl line 2; local-model=UNSUPPORTED_ENV".into(),
+            fix: Some("fix ledger".into()),
+            version: Some("0.2.7".into()),
+            behind_commits: None,
+            analysed_at: None,
+            reviewer_tools: Vec::new(),
+            groups_off: Vec::new(),
+            health: Some(mh_core::HealthState::Error),
+        }];
+        let lists = vec![("legatus".to_string(), Ok(vec![]))];
+        let ledger = build_doctor_ledger(&cfg, &dir, &readiness, &lists, &[]);
+        let leg = ledger.iter().find(|e| e.tool == "legatus").unwrap();
+        assert_eq!(
+            leg.status,
+            ToolStatus::Fail,
+            "corrupt legatus ledger with local-model=UNSUPPORTED_ENV must map to FAIL: {leg:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

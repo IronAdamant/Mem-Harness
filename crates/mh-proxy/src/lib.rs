@@ -6,7 +6,7 @@
 //! call never blocks another. All output goes through one mutex, one
 //! message per line, flushed after each. No batches; lines whose content
 //! (without the `\n` or `\r\n`) is over [`MAX_LINE`] bytes are answered
-//! -32700 and skipped. Backends' `notifications/message` are relayed, so the
+//! -32600 and skipped. Backends' `notifications/message` are relayed, so the
 //! server declares `logging`; `logging/setLevel` filters what is relayed.
 //!
 //! A backend whose start or `tools/list` failed is fetched again: by a
@@ -17,14 +17,20 @@
 //! `only_tools` are applied here, whatever the backend itself honours.
 
 mod assist;
+mod brief_handoff;
+mod brief_lint;
 mod catalog;
+mod facade;
 mod jobs;
+mod router;
+mod schema_cache;
 mod seals;
 mod server;
+mod status;
 mod text;
 
 use mh_backend::{Backend, BackendStatus, CallError, CancelToken, EventSink};
-use mh_core::Config;
+use mh_core::{Config, HostKind, HostProfile};
 use mh_json::Value;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -32,7 +38,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub use catalog::ReadOnly;
+pub use router::{resolve_call_route, resolve_required_route, PoolFactory};
 pub use server::{DEFAULT_PROTOCOL, MAX_LINE, PROTOCOL_VERSIONS};
+pub use status::COMPACT_STATUS_BYTES;
 pub use text::{instructions, INSTRUCTIONS_MAX};
 
 /// The read-only subset (contract C4) of what these backends list, as the
@@ -49,8 +57,27 @@ pub fn read_only_with_reviewer_tools(
     backends: &[(&str, &[Value])],
     probatio_reviewer_tools: &[(String, String)],
 ) -> ReadOnly {
+    read_only_for_host(
+        cfg,
+        &HostProfile::for_host(HostKind::Claude, true),
+        natives,
+        backends,
+        probatio_reviewer_tools,
+    )
+}
+
+/// [`read_only_with_reviewer_tools`] applying `host_profile` (muting AGY
+/// native-overlap tools when `host_profile.kind == HostKind::Agy` and
+/// `!host_profile.shared_worktree_locks`, matching `mcp --host agy`).
+pub fn read_only_for_host(
+    cfg: &Config,
+    host_profile: &HostProfile,
+    natives: &[NativeTool],
+    backends: &[(&str, &[Value])],
+    probatio_reviewer_tools: &[(String, String)],
+) -> ReadOnly {
     let names: Vec<&str> = backends.iter().map(|(n, _)| *n).collect();
-    catalog_of(cfg, natives, backends).read_only_with_reviewer_tools(
+    catalog_of_for_host(cfg, host_profile, natives, backends).read_only_with_reviewer_tools(
         cfg,
         &names,
         probatio_reviewer_tools,
@@ -67,23 +94,41 @@ pub fn listing(
     backends: &[(&str, &[Value])],
     down: &[(String, String)],
 ) -> Value {
-    catalog_of(cfg, natives, backends).listing_value(cfg, down)
+    listing_for_host(
+        cfg,
+        &HostProfile::for_host(HostKind::Claude, true),
+        natives,
+        backends,
+        down,
+    )
 }
 
-/// The catalog the server would build from these backends' tools.
-fn catalog_of(
+/// [`listing`] applying `host_profile` (matching `mcp --host <host>`).
+pub fn listing_for_host(
     cfg: &Config,
+    host_profile: &HostProfile,
+    natives: &[NativeTool],
+    backends: &[(&str, &[Value])],
+    down: &[(String, String)],
+) -> Value {
+    catalog_of_for_host(cfg, host_profile, natives, backends).listing_value(cfg, down)
+}
+
+/// The catalog the server would build from these backends' tools under `host_profile`.
+fn catalog_of_for_host(
+    cfg: &Config,
+    host_profile: &HostProfile,
     natives: &[NativeTool],
     backends: &[(&str, &[Value])],
 ) -> catalog::Catalog {
-    let mut defs = server::builtin_defs(cfg);
+    let mut defs = server::builtin_defs_for_host(cfg, host_profile);
     defs.extend(
         natives
             .iter()
             .enumerate()
             .map(|(i, n)| (n.def.clone(), catalog::Target::Native(i))),
     );
-    catalog::Catalog::build(cfg, &defs, backends).0
+    catalog::Catalog::build_for_host(cfg, host_profile, &defs, backends).0
 }
 
 /// A tool the harness answers itself.
@@ -98,8 +143,8 @@ pub struct NativeTool {
 }
 
 /// Serve MCP on `input`/`output` with one backend per `cfg.backends` entry
-/// (built by `mh_backend::build`, run in `project`). Returns on input EOF
-/// after shutting the backends down.
+/// (built by `mh_backend::build`, run in `project`), lazy-spawning backends on
+/// first call and using the disk schema cache for `<5 ms`, 0-spawn `tools/list`.
 pub fn serve<R: BufRead, W: Write + Send + 'static>(
     cfg: Config,
     project: PathBuf,
@@ -107,28 +152,65 @@ pub fn serve<R: BufRead, W: Write + Send + 'static>(
     input: R,
     output: W,
 ) -> Result<(), String> {
-    let plan: Vec<_> = cfg
-        .backends
-        .iter()
-        .map(|spec| cfg.launch(spec, &project))
-        .collect();
+    let profile = cfg.host_profile(None);
+    serve_for_host(cfg, Some(project), profile, natives, input, output)
+}
+
+/// [`serve`] with an explicit [`HostProfile`] and optional initial `project`
+/// (`None` when started from `$HOME` or a multi-workspace root, routing every
+/// tool call via per-call `project_root` with zero spawns in `$HOME`).
+pub fn serve_for_host<R: BufRead, W: Write + Send + 'static>(
+    cfg: Config,
+    project: Option<PathBuf>,
+    host_profile: HostProfile,
+    natives: Vec<NativeTool>,
+    input: R,
+    output: W,
+) -> Result<(), String> {
     let opts = Options {
-        project: Some(project.clone()),
-        data_dir: mh_core::inbox::harness_dir(&project),
+        project: project.clone(),
+        data_dir: project.as_deref().and_then(mh_core::inbox::harness_dir),
+        lazy_spawn: true,
+        idle_reap_s: cfg.idle_reap_s,
+        host_profile,
+        allow_home_root: mh_core::project::allow_home_root_env(),
+        require_project_root: project.is_none(),
         ..Options::default()
     };
-    let make = move |sink: EventSink| {
-        plan.into_iter()
-            .map(
-                |(spec, env)| match mh_backend::build(&spec, env, &project, sink.clone()) {
-                    Ok(b) => b,
-                    Err(e) => Arc::new(Broken {
-                        name: spec.name.clone(),
-                        error: e,
-                    }) as Arc<dyn Backend>,
-                },
-            )
-            .collect()
+    let make: Box<dyn FnOnce(EventSink) -> Vec<Arc<dyn Backend>>> = match project {
+        Some(proj) => {
+            let plan: Vec<_> = cfg
+                .backends
+                .iter()
+                .map(|spec| cfg.launch(spec, &proj))
+                .collect();
+            Box::new(move |sink: EventSink| {
+                plan.into_iter()
+                    .map(
+                        |(spec, env)| match mh_backend::build(&spec, env, &proj, sink.clone()) {
+                            Ok(b) => b,
+                            Err(e) => Arc::new(Broken {
+                                name: spec.name.clone(),
+                                error: e,
+                            }) as Arc<dyn Backend>,
+                        },
+                    )
+                    .collect()
+            })
+        }
+        None => {
+            // Started from $HOME or filesystem root: NEVER bind any primary
+            // backend to $HOME as CWD or store. Every call must pass a valid
+            // non-$HOME `project_root` (or `allow_home_root: true`) and routes
+            // dynamically through `DynamicPool`.
+            let names: Vec<String> = cfg.backends.iter().map(|s| s.name.clone()).collect();
+            Box::new(move |_sink: EventSink| {
+                names
+                    .into_iter()
+                    .map(|name| Arc::new(Unrouted { name }) as Arc<dyn Backend>)
+                    .collect()
+            })
+        }
     };
     serve_with_options(cfg, natives, make, input, output, opts)
 }
@@ -178,6 +260,25 @@ pub struct Options {
     /// How often the usage counts are saved while calls come in (they are
     /// always saved when the session ends).
     pub usage_every: Duration,
+    /// When true, `tools/list` uses the disk schema cache with 0 spawned
+    /// children at startup and spawns each backend lazily on first call.
+    pub lazy_spawn: bool,
+    /// Reap idle spawned backend processes after this many seconds (`0` disables).
+    pub idle_reap_s: u64,
+    /// Active host profile (`agy`, `claude`, or `generic`) governing allow-lists,
+    /// ownership wording, and AGY native-overlap suppression.
+    pub host_profile: HostProfile,
+    /// Optional disk directory override for the MCP schema cache (tests).
+    pub schema_cache_dir: Option<PathBuf>,
+    /// Default opt-in for allowing `$HOME`/filesystem roots when no per-call
+    /// `allow_home_root` is supplied.
+    pub allow_home_root: bool,
+    /// When `true` and `project` is `None` (started from `$HOME`), refuse tool
+    /// calls without an explicit non-`$HOME` `project_root` (unless
+    /// `allow_home_root: true`) and never run cold discovery in `$HOME`.
+    pub require_project_root: bool,
+    /// Optional custom backend builder for dynamically routed repos (tests).
+    pub dynamic_factory: Option<PoolFactory>,
 }
 
 impl Default for Options {
@@ -190,6 +291,13 @@ impl Default for Options {
             job_poll: Duration::from_secs(10),
             job_max: Duration::from_secs(6 * 3600),
             usage_every: Duration::from_secs(60),
+            lazy_spawn: false,
+            idle_reap_s: 600,
+            host_profile: HostProfile::for_host(HostKind::Claude, false),
+            schema_cache_dir: None,
+            allow_home_root: false,
+            require_project_root: false,
+            dynamic_factory: None,
         }
     }
 }
@@ -204,6 +312,41 @@ pub fn serve_with_options<R: BufRead, W: Write + Send + 'static>(
     opts: Options,
 ) -> Result<(), String> {
     server::run(cfg, natives, make_backends, input, output, opts)
+}
+
+/// Placeholder primary backend used when `mem-harness mcp` is launched from
+/// `$HOME` / a filesystem root (`project: None`): guarantees zero spawns in
+/// `$HOME` while per-call `project_root` routes through [`router::DynamicPool`].
+struct Unrouted {
+    name: String,
+}
+
+impl Backend for Unrouted {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn start(&self) -> Result<(), CallError> {
+        Err(CallError::Unavailable(
+            "no project_root bound (server started from $HOME); pass an explicit `project_root` inside a git repository"
+                .into(),
+        ))
+    }
+    fn status(&self) -> BackendStatus {
+        BackendStatus::default()
+    }
+    fn list_tools(&self) -> Result<Vec<Value>, CallError> {
+        self.start().map(|_| Vec::new())
+    }
+    fn call_tool(
+        &self,
+        _: &str,
+        _: Value,
+        _: Option<Value>,
+        _: &CancelToken,
+    ) -> Result<Value, CallError> {
+        self.start().map(|_| Value::Null)
+    }
+    fn shutdown(&self) {}
 }
 
 /// Stands in for a backend that could not even be built, so the failure

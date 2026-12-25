@@ -1,6 +1,7 @@
 //! Backends: the things the proxy fronts. Today every backend is a stdio
-//! MCP server (one of the fourteen suite tools). The trait is the seam for
-//! later kinds (HTTP MCP, external APIs) without touching the proxy.
+//! MCP server (one of the nineteen suite tools: 14 core + 5 optional Phase 5).
+//! The trait is the seam for later kinds (HTTP MCP, external APIs) without
+//! touching the proxy.
 
 use mh_json::Value;
 use std::path::Path;
