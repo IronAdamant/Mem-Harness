@@ -200,7 +200,9 @@ fn agy_camel_case_protojson_envelopes_all_nine_lifecycle_events() {
     ])
     .to_json();
     assert!(is_agy_payload(&ss));
-    let expected_dir = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+    let expected_dir = mh_core::velum::root::strip_verbatim_prefix(
+        &std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone()),
+    );
     assert_eq!(project_root_from_stdin(&ss), Some(expected_dir));
     let ss_out = run_agy_hook_with(&cfg, &dir, "session-start", &ss, &deps).unwrap();
     assert!(

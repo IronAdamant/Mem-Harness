@@ -114,7 +114,12 @@ fn extract_line_ranges(line: &str) -> Vec<Result<(usize, usize), String>> {
                     after_dash[..end_len]
                         .parse::<usize>()
                         .map(|end| (start, end))
-                        .map_err(|_| format!("invalid end line in `#L{start}-L{}`", &after_dash[..end_len]))
+                        .map_err(|_| {
+                            format!(
+                                "invalid end line in `#L{start}-L{}`",
+                                &after_dash[..end_len]
+                            )
+                        })
                 }
             }
         } else if let Some(after_dash) = tail.strip_prefix('-') {
@@ -135,7 +140,9 @@ fn extract_line_ranges(line: &str) -> Vec<Result<(usize, usize), String>> {
                     after_dash[..end_len]
                         .parse::<usize>()
                         .map(|end| (start, end))
-                        .map_err(|_| format!("invalid end line in `#L{start}-{}`", &after_dash[..end_len]))
+                        .map_err(|_| {
+                            format!("invalid end line in `#L{start}-{}`", &after_dash[..end_len])
+                        })
                 }
             }
         } else {

@@ -130,7 +130,10 @@ pub(super) fn run_agy_pre_tool(
     } else {
         let is_patch = norm_name == "apply_patch";
         let is_multi = norm_name == "multi_edit" || norm_name == "multiedit";
-        let is_move_like = matches!(norm_name.as_str(), "move_file" | "rename_file" | "copy_file");
+        let is_move_like = matches!(
+            norm_name.as_str(),
+            "move_file" | "rename_file" | "copy_file"
+        );
         if mapped != "Write" && mapped != "Edit" && !is_patch && !is_move_like {
             return Ok(allow_decision());
         }
@@ -207,7 +210,9 @@ pub(super) fn run_agy_post_tool(
         .unwrap_or("");
     let mapped = map_tool_name(raw_name);
     let parsed_args = crate::gates::parse_tool_args_object(tc.and_then(|t| t.get("args"))).ok();
-    let args_ref = parsed_args.as_ref().or_else(|| tc.and_then(|t| t.get("args")));
+    let args_ref = parsed_args
+        .as_ref()
+        .or_else(|| tc.and_then(|t| t.get("args")));
     let path = extract_file_path(args_ref);
     if mapped == "Bash" && cfg.backend("chisel").is_some() {
         let cli = cfg

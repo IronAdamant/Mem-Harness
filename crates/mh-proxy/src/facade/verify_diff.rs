@@ -255,7 +255,10 @@ pub fn run(
         CallOutcome::Ok(v) => {
             impacted_tests = extract_impacted_tests(&v);
             chisel_payload = Some(v.clone());
-            let body = v.get("result").filter(|r| r.as_object().is_some()).unwrap_or(&v);
+            let body = v
+                .get("result")
+                .filter(|r| r.as_object().is_some())
+                .unwrap_or(&v);
             if let Some(supps) = body
                 .get("suppressions")
                 .or_else(|| v.get("suppressions"))
@@ -274,10 +277,7 @@ pub fn run(
                 .and_then(Value::as_array)
             {
                 for entry in ledger {
-                    let st = entry
-                        .get("status")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
+                    let st = entry.get("status").and_then(Value::as_str).unwrap_or("");
                     if st.eq_ignore_ascii_case("FAIL") || st.eq_ignore_ascii_case("ERROR") {
                         chisel_blockers.push(entry.clone());
                     }

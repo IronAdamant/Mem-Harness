@@ -67,7 +67,11 @@ fn attached_inline_code<'a>(stem: &str, raw: &'a str) -> Option<&'a str> {
         if bytes.get(idx) == Some(&b'c') && idx + 1 < bytes.len() {
             return Some(&body[idx + 1..]);
         }
-    } else if is_js || matches!(stem, "ruby" | "perl") || stem.starts_with("perl5.") || stem.starts_with("ruby") {
+    } else if is_js
+        || matches!(stem, "ruby" | "perl")
+        || stem.starts_with("perl5.")
+        || stem.starts_with("ruby")
+    {
         // `-e<code>`, `-pe<code>`, `-ne<code>`, `-pie<code>` (`-p<code>` for node, `-E<code>` for perl).
         let mut idx = 0;
         while idx < bytes.len()
@@ -272,7 +276,10 @@ pub(super) fn script_code_is_write(code_low: &str) -> bool {
     ];
     for candidate in [code_low, norm_low.as_str()] {
         if WRITE_CUES.iter().any(|cue| candidate.contains(cue))
-            || ((candidate.contains("print ") || candidate.contains("printf ") || candidate.contains("print(") || candidate.contains("printf("))
+            || ((candidate.contains("print ")
+                || candidate.contains("printf ")
+                || candidate.contains("print(")
+                || candidate.contains("printf("))
                 && candidate.contains(" > "))
             || super::shell_deobf::has_open_write_mode(candidate)
             || python_dynamic_or_from_import(candidate).0

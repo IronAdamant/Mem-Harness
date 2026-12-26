@@ -211,7 +211,9 @@ pub(crate) fn cmd_doctor(rest: &[String]) -> ExitCode {
         )
     });
     let matcher_warn = match profile.kind {
-        HostKind::Claude => doctor_checks::check_claude_pre_tool_matcher(project::home().as_deref()),
+        HostKind::Claude => {
+            doctor_checks::check_claude_pre_tool_matcher(project::home().as_deref())
+        }
         HostKind::Agy => doctor_checks::check_agy_pre_tool_matcher(project::home().as_deref()),
         HostKind::Generic => None,
     };

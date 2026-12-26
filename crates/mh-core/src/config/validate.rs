@@ -300,11 +300,11 @@ impl Config {
 /// UTF-16, which Windows PowerShell 5.1 writes for `>`, gets a clear error.
 pub(super) fn read_json(p: &Path) -> Result<Value, String> {
     use std::io::Read;
-    let meta = std::fs::symlink_metadata(p)
-        .map_err(|e| format!("cannot inspect {}: {e}", p.display()))?;
+    let meta =
+        std::fs::symlink_metadata(p).map_err(|e| format!("cannot inspect {}: {e}", p.display()))?;
     if meta.file_type().is_symlink() {
-        let target_meta = std::fs::metadata(p)
-            .map_err(|e| format!("cannot inspect {}: {e}", p.display()))?;
+        let target_meta =
+            std::fs::metadata(p).map_err(|e| format!("cannot inspect {}: {e}", p.display()))?;
         if !target_meta.file_type().is_file() {
             return Err(format!("refusing non-regular config file {}", p.display()));
         }

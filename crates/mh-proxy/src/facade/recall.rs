@@ -227,9 +227,7 @@ pub fn run(
                 return Err("harness_recall: `limit` must be a positive integer.".to_string());
             };
             if n < 1 {
-                return Err(format!(
-                    "harness_recall: `limit` must be >= 1 (got {n})."
-                ));
+                return Err(format!("harness_recall: `limit` must be >= 1 (got {n})."));
             }
             n.min(30) as usize
         }

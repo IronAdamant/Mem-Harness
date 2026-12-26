@@ -713,7 +713,10 @@ fn extract_makefile_recipes(content: &str, requested_targets: &[String]) -> Stri
                 if !target_order.contains(tgt) {
                     target_order.push(tgt.clone());
                 }
-                deps_map.entry(tgt.clone()).or_default().extend(deps.clone());
+                deps_map
+                    .entry(tgt.clone())
+                    .or_default()
+                    .extend(deps.clone());
             }
             cur_targets = targets;
         } else {
@@ -764,12 +767,7 @@ fn check_local_script_execution(
     let args = seg.tokens.get(ci + 1..).unwrap_or(&[]);
 
     // 1. `source ./helper.sh` / `. ./helper.sh` (`command_index` skipped `.`/`source`).
-    if ci > 0
-        && matches!(
-            cmd_stem(&seg.tokens[ci - 1].text).as_str(),
-            "." | "source"
-        )
-    {
+    if ci > 0 && matches!(cmd_stem(&seg.tokens[ci - 1].text).as_str(), "." | "source") {
         let script_path = resolve_local_path(cwd, raw_cmd);
         if let Some(body) = read_regular_script_bounded(&script_path) {
             return shell_command_denial_depth(

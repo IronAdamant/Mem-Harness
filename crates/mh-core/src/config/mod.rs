@@ -187,10 +187,8 @@ impl Config {
                 "built-in".to_string(),
             ),
         };
-        let user_pinned_praxis = base_path.is_some()
-            && v.get("brief")
-                .and_then(|b| b.get("praxis_mode"))
-                .is_some();
+        let user_pinned_praxis =
+            base_path.is_some() && v.get("brief").and_then(|b| b.get("praxis_mode")).is_some();
         let overlay = project.join(".mem-harness").join("harness.json");
         let same = base_path.as_ref().is_some_and(|b| same_file(b, &overlay));
         if overlay.is_file() && !same {

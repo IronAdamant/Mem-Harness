@@ -275,28 +275,26 @@ pub(super) fn extract_shell_inline_command(stem: &str, rest: &[Tok]) -> Option<S
                 || (raw.starts_with('-')
                     && !raw.starts_with("--")
                     && raw.ends_with('c')
-                    && raw[1..raw.len() - 1]
-                        .bytes()
-                        .all(|b| {
-                            matches!(
-                                b,
-                                b'e' | b'l'
-                                    | b'x'
-                                    | b'u'
-                                    | b'o'
-                                    | b'i'
-                                    | b'f'
-                                    | b'm'
-                                    | b'v'
-                                    | b's'
-                                    | b'p'
-                                    | b'h'
-                                    | b'r'
-                                    | b'a'
-                                    | b'n'
-                                    | b'C'
-                            )
-                        }))
+                    && raw[1..raw.len() - 1].bytes().all(|b| {
+                        matches!(
+                            b,
+                            b'e' | b'l'
+                                | b'x'
+                                | b'u'
+                                | b'o'
+                                | b'i'
+                                | b'f'
+                                | b'm'
+                                | b'v'
+                                | b's'
+                                | b'p'
+                                | b'h'
+                                | b'r'
+                                | b'a'
+                                | b'n'
+                                | b'C'
+                        )
+                    }))
             {
                 let joined: Vec<&str> = rest[idx + 1..].iter().map(|t| t.text.as_str()).collect();
                 if !joined.is_empty() {

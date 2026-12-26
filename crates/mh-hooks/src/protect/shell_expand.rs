@@ -561,7 +561,10 @@ fn extract_wrapper_inner(seg: &Segment, prev: Option<&Segment>) -> Option<String
                 prev.filter(|_| seg.piped_from_prev)
                     .and_then(extract_piped_text_payload)
                     .map(|body| {
-                        let flag = if matches!(other, "node" | "deno" | "bun" | "ruby" | "perl" | "osascript") {
+                        let flag = if matches!(
+                            other,
+                            "node" | "deno" | "bun" | "ruby" | "perl" | "osascript"
+                        ) {
                             "-e"
                         } else if other == "php" {
                             "-r"
@@ -666,7 +669,10 @@ fn extract_subcmd_run_cmd(rest: &[Tok]) -> Option<String> {
         if let Some(val) = low
             .starts_with("--cmd=")
             .then(|| &t["--cmd=".len()..])
-            .or_else(|| low.starts_with("--command=").then(|| &t["--command=".len()..]))
+            .or_else(|| {
+                low.starts_with("--command=")
+                    .then(|| &t["--command=".len()..])
+            })
         {
             let v = val.trim();
             return (!v.is_empty()).then(|| v.to_string());
@@ -915,7 +921,9 @@ fn extract_heredoc_expansions(cmd: &str) -> Vec<String> {
                 .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
                 .count();
             let delim = &raw_after[..delim_len];
-            let post_delim = raw_after[delim_len..].trim_start_matches(['\'', '"']).trim();
+            let post_delim = raw_after[delim_len..]
+                .trim_start_matches(['\'', '"'])
+                .trim();
             if !delim.is_empty() && idx + 1 < lines.len() {
                 let mut body_lines = Vec::new();
                 let mut end = idx + 1;

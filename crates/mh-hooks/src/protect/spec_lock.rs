@@ -165,7 +165,8 @@ pub fn parse_spec_lock_manifest(text: &str) -> Vec<String> {
 pub fn summary(project: &Path) -> SpecLockSummary {
     let manifest = project.join(SPEC_LOCK_MANIFEST);
     let allowlist = project.join(ALLOWLIST_JSON);
-    let (configured, locked_count, damaged, error) = match read_manifest_regular_bounded(&manifest) {
+    let (configured, locked_count, damaged, error) = match read_manifest_regular_bounded(&manifest)
+    {
         Ok(None) => (false, 0, false, None),
         Ok(Some(text)) => {
             let (paths, err) = parse_spec_lock_manifest_checked(&text);

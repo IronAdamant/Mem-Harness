@@ -124,7 +124,9 @@ fn cpio_is_extract(args: &[Tok]) -> bool {
         let s = t.text.as_str();
         s == "--extract"
             || s == "--pass-through"
-            || (s.starts_with('-') && !s.starts_with("--") && (s[1..].contains('i') || s[1..].contains('p')))
+            || (s.starts_with('-')
+                && !s.starts_with("--")
+                && (s[1..].contains('i') || s[1..].contains('p')))
     })
 }
 

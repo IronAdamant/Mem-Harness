@@ -525,7 +525,12 @@ mod tests {
         .unwrap();
         let warn = check_agy_pre_tool_matcher(Some(&dir))
             .expect("must warn on narrowed AGY plugin matcher");
-        for missing in ["edit_file", "run_command", "invoke_subagent", "call_mcp_tool"] {
+        for missing in [
+            "edit_file",
+            "run_command",
+            "invoke_subagent",
+            "call_mcp_tool",
+        ] {
             assert!(warn.contains(missing), "missing {missing} in: {warn}");
         }
         let _ = std::fs::remove_dir_all(&dir);

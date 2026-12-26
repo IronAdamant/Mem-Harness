@@ -131,9 +131,9 @@ pub(super) fn shell_obfuscation_reason(seg: &Segment) -> Option<String> {
             );
         }
         if matches!(stem.as_str(), "base64" | "gbase64")
-            && seg.tokens[ci + 1..].iter().any(|t| {
-                matches!(t.text.trim(), "-d" | "-D" | "--decode")
-            })
+            && seg.tokens[ci + 1..]
+                .iter()
+                .any(|t| matches!(t.text.trim(), "-d" | "-D" | "--decode"))
         {
             return Some(
                 "obfuscated `base64 -d` decoding is blocked by built-in protection; pass plain readable commands."

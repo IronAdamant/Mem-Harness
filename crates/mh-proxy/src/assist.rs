@@ -327,16 +327,12 @@ fn split_range(token: &str) -> (&str, RangeSpec) {
         }
         let body = trimmed.strip_prefix('L').unwrap_or(trimmed);
         if body.starts_with('-') {
-            return Some(RangeSpec::Invalid(format!(
-                "negative line range `{token}`"
-            )));
+            return Some(RangeSpec::Invalid(format!("negative line range `{token}`")));
         }
         if let Some((a_raw, b_raw)) = body.split_once('-') {
             let b_clean = b_raw.strip_prefix('L').unwrap_or(b_raw);
             if b_clean.starts_with('-') {
-                return Some(RangeSpec::Invalid(format!(
-                    "negative line range `{token}`"
-                )));
+                return Some(RangeSpec::Invalid(format!("negative line range `{token}`")));
             }
             let a = a_raw.parse::<usize>().ok()?;
             let b = b_clean.parse::<usize>().ok()?;

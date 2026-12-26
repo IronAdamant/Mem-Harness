@@ -36,12 +36,13 @@ pub fn validate_mcp_root(
     default_project: Option<&Path>,
     allow_home_root: bool,
 ) -> Result<PathBuf, String> {
-    let validated = project::validate_project_root(Path::new(raw), allow_home_root).map_err(|e| {
-        e.replace(
-            "(pass allow_home_root: true to override)",
-            "(set operator env MEM_HARNESS_ALLOW_HOME_ROOT=1 or pass --allow-home-root)",
-        )
-    })?;
+    let validated =
+        project::validate_project_root(Path::new(raw), allow_home_root).map_err(|e| {
+            e.replace(
+                "(pass allow_home_root: true to override)",
+                "(set operator env MEM_HARNESS_ALLOW_HOME_ROOT=1 or pass --allow-home-root)",
+            )
+        })?;
     let in_default = default_project
         .is_some_and(|base| mh_core::root_guard::is_same_or_within(&validated, base));
     let in_workspace = mh_core::root_guard::allowed_workspace_roots()

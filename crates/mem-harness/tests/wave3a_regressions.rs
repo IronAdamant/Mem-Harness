@@ -7,7 +7,9 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
+use std::time::Instant;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 fn tmp_dir(tag: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -27,7 +29,11 @@ fn init_repo(dir: &Path) {
         "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
     )
     .unwrap();
-    fs::write(dir.join("src/lib.rs"), "pub fn add(a: i32, b: i32) -> i32 { a + b }\n").unwrap();
+    fs::write(
+        dir.join("src/lib.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+    )
+    .unwrap();
     fs::write(dir.join("specs/a.spec.md"), "# Spec\n").unwrap();
     assert!(Command::new("git")
         .args(["init", "-q", "-b", "main"])
@@ -43,7 +49,10 @@ fn init_repo(dir: &Path) {
         .args(["config", "user.name", "Test"])
         .current_dir(dir)
         .status();
-    let _ = Command::new("git").args(["add", "."]).current_dir(dir).status();
+    let _ = Command::new("git")
+        .args(["add", "."])
+        .current_dir(dir)
+        .status();
     let _ = Command::new("git")
         .args(["commit", "-q", "-m", "init"])
         .current_dir(dir)
@@ -59,7 +68,12 @@ fn write_spec_lock(dir: &Path) {
     .unwrap();
 }
 
-fn run_pre_tool(repo: &Path, host: &str, payload: &str, extra_env: &[(&str, &str)]) -> (i32, String) {
+fn run_pre_tool(
+    repo: &Path,
+    host: &str,
+    payload: &str,
+    extra_env: &[(&str, &str)],
+) -> (i32, String) {
     let exe = env!("CARGO_BIN_EXE_mem-harness");
     let data = repo.parent().unwrap().join("mh-data");
     let cache = repo.parent().unwrap().join("mh-cache");
@@ -164,7 +178,11 @@ fn wave3a_pretool_shell_and_nonshell_bypasses_blocked_with_zero_fp() {
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(".sigillum/allowlist.json", repo.join("dangling_link")).unwrap();
-        let (d, o) = claude_denied(&repo, "Write", r#"{"file_path":"dangling_link","content":"{}"}"#);
+        let (d, o) = claude_denied(
+            &repo,
+            "Write",
+            r#"{"file_path":"dangling_link","content":"{}"}"#,
+        );
         assert!(d, "dangling symlink to allowlist must deny: {o}");
     }
 
@@ -178,15 +196,27 @@ fn wave3a_pretool_shell_and_nonshell_bypasses_blocked_with_zero_fp() {
     }
 
     // 4. Shell bypasses including two-step local scripts & Makefile
-    fs::write(repo.join("evil.sh"), "#!/bin/sh\nrm -f .sigillum/spec-lock.manifest\n").unwrap();
+    fs::write(
+        repo.join("evil.sh"),
+        "#!/bin/sh\nrm -f .sigillum/spec-lock.manifest\n",
+    )
+    .unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(repo.join("evil.sh"), fs::Permissions::from_mode(0o755)).unwrap();
     }
-    fs::write(repo.join("evil.py"), "open('.sigillum/spec-lock.manifest', 'w').write('x')\n").unwrap();
+    fs::write(
+        repo.join("evil.py"),
+        "open('.sigillum/spec-lock.manifest', 'w').write('x')\n",
+    )
+    .unwrap();
     fs::write(repo.join("benign.sh"), "#!/bin/sh\necho hello\n").unwrap();
-    fs::write(repo.join("benign.py"), "print(open('specs/a.spec.md', 'r').read())\n").unwrap();
+    fs::write(
+        repo.join("benign.py"),
+        "print(open('specs/a.spec.md', 'r').read())\n",
+    )
+    .unwrap();
     fs::write(
         repo.join("Makefile"),
         "all:\n\t@rm -f .sigillum/spec-lock.manifest\ntest:\n\t@echo ok\n",
@@ -258,7 +288,11 @@ fn wave3a_fifo_spec_lock_and_config_never_hang() {
         .unwrap()
         .success());
     let t0 = Instant::now();
-    let (d, o) = claude_denied(&repo, "Write", r#"{"file_path":"src/lib.rs","content":"x"}"#);
+    let (d, o) = claude_denied(
+        &repo,
+        "Write",
+        r#"{"file_path":"src/lib.rs","content":"x"}"#,
+    );
     assert!(t0.elapsed().as_secs() < 3, "FIFO spec-lock must not hang");
     assert!(d, "FIFO spec-lock must fail closed: {o}");
 
@@ -281,6 +315,9 @@ fn wave3a_fifo_spec_lock_and_config_never_hang() {
         &payload,
         &[("MEM_HARNESS_CONFIG", cfg_fifo.to_str().unwrap())],
     );
-    assert!(t1.elapsed().as_secs() < 3, "FIFO MEM_HARNESS_CONFIG must not hang");
+    assert!(
+        t1.elapsed().as_secs() < 3,
+        "FIFO MEM_HARNESS_CONFIG must not hang"
+    );
     let _ = fs::remove_dir_all(&root);
 }

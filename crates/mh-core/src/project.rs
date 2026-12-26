@@ -76,7 +76,9 @@ pub fn validate_project_root(path: &Path, allow_home_root: bool) -> Result<PathB
         ));
     }
     if !allow_home_root && is_refused_root(&canon) {
-        return Err(rewrite_home_hint(RootError::HomeDirRefused(canon).to_string()));
+        return Err(rewrite_home_hint(
+            RootError::HomeDirRefused(canon).to_string(),
+        ));
     }
     match vroot::discover_git_root(&canon, allow_home_root) {
         Ok(root) => {
@@ -88,7 +90,9 @@ pub fn validate_project_root(path: &Path, allow_home_root: bool) -> Result<PathB
                 ));
             }
             if !allow_home_root && is_refused_root(&resolved) {
-                return Err(rewrite_home_hint(RootError::HomeDirRefused(resolved).to_string()));
+                return Err(rewrite_home_hint(
+                    RootError::HomeDirRefused(resolved).to_string(),
+                ));
             }
             Ok(resolved)
         }
@@ -101,7 +105,9 @@ pub fn validate_project_root(path: &Path, allow_home_root: bool) -> Result<PathB
                 ));
             }
             if !allow_home_root && is_refused_root(&clean) {
-                return Err(rewrite_home_hint(RootError::HomeDirRefused(clean).to_string()));
+                return Err(rewrite_home_hint(
+                    RootError::HomeDirRefused(clean).to_string(),
+                ));
             }
             Ok(clean)
         }

@@ -241,14 +241,9 @@ pub fn gate_with_harness(
     if matches!(unwrapped_bare.as_str(), "bilanx_run" | "bilanx_replay") {
         let cwd = v.get("cwd").and_then(Value::as_str).unwrap_or("").trim();
         if let Some(ref b_args) = unwrapped_args {
-            if let Some(reason) = bilanx_cmd_denial(
-                cfg,
-                project,
-                Path::new(cwd),
-                b_args,
-                harness,
-                is_subagent,
-            ) {
+            if let Some(reason) =
+                bilanx_cmd_denial(cfg, project, Path::new(cwd), b_args, harness, is_subagent)
+            {
                 return deny(&reason);
             }
         }
@@ -448,7 +443,11 @@ fn ancestor_protection_denial(
             }
             t.strip_prefix(b).ok().map(|p| {
                 let s = p.to_string_lossy().replace('\\', "/");
-                if s.is_empty() { ".".to_string() } else { s }
+                if s.is_empty() {
+                    ".".to_string()
+                } else {
+                    s
+                }
             })
         };
         let cb = std::fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf());
@@ -496,8 +495,7 @@ fn bilanx_cmd_denial(
         let val = obj
             .iter()
             .find(|(k, _)| {
-                k.eq_ignore_ascii_case(key)
-                    || crate::gates::normalize_tool_name(k) == key
+                k.eq_ignore_ascii_case(key) || crate::gates::normalize_tool_name(k) == key
             })
             .map(|(_, v)| v);
         let Some(v) = val else { continue };
@@ -531,7 +529,11 @@ fn bilanx_cmd_denial(
         };
         let is_banned_stem = |raw_tok: &str| -> bool {
             let norm = raw_tok.replace('\\', "/");
-            let base = norm.rsplit('/').next().unwrap_or(&norm).to_ascii_lowercase();
+            let base = norm
+                .rsplit('/')
+                .next()
+                .unwrap_or(&norm)
+                .to_ascii_lowercase();
             let stem = base
                 .strip_suffix(".exe")
                 .or_else(|| base.strip_suffix(".cmd"))
@@ -641,7 +643,11 @@ fn bilanx_cmd_denial(
             let candidate = if p.is_absolute() {
                 Some(p.to_path_buf())
             } else if p.components().count() > 1 {
-                let base_dir = if !cwd.as_os_str().is_empty() { cwd } else { project };
+                let base_dir = if !cwd.as_os_str().is_empty() {
+                    cwd
+                } else {
+                    project
+                };
                 Some(base_dir.join(p))
             } else {
                 std::env::var_os("PATH").and_then(|pv| {
@@ -712,11 +718,7 @@ fn shebang_interpreter(path: &Path) -> Option<String> {
     if n < 2 || &buf[..2] != b"#!" {
         return None;
     }
-    let line = std::str::from_utf8(&buf[2..n])
-        .ok()?
-        .lines()
-        .next()?
-        .trim();
+    let line = std::str::from_utf8(&buf[2..n]).ok()?.lines().next()?.trim();
     let mut parts = line.split_whitespace();
     let first = parts.next()?;
     let first_base = first.rsplit('/').next().unwrap_or(first);

@@ -273,8 +273,8 @@ fn check_one(cfg: &Config, b: &BackendSpec, root: &Path, run: &Runner<'_>) -> Re
         }
     }
     let args: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
-    let allow_home = mh_core::project::allow_home_root_env()
-        && mh_core::project::is_refused_root(root);
+    let allow_home =
+        mh_core::project::allow_home_root_env() && mh_core::project::is_refused_root(root);
     let res = if allow_home && !args.contains(&"--allow-home-root") {
         let mut with_flag = args.clone();
         with_flag.push("--allow-home-root");

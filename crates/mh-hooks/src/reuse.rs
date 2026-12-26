@@ -107,9 +107,7 @@ fn find_nonempty_str_ci(input: &Value, keys: &[&str]) -> Option<String> {
     for want in keys {
         let want_norm = crate::gates::normalize_tool_name(want);
         for (k, v) in obj {
-            if k.eq_ignore_ascii_case(want)
-                || crate::gates::normalize_tool_name(k) == want_norm
-            {
+            if k.eq_ignore_ascii_case(want) || crate::gates::normalize_tool_name(k) == want_norm {
                 if let Some(s) = v.as_str() {
                     let val = unquote(s);
                     if !val.is_empty() {
@@ -127,8 +125,7 @@ fn get_arg_ci<'a>(input: &'a Value, keys: &[&str]) -> Option<&'a Value> {
     for want in keys {
         let want_norm = crate::gates::normalize_tool_name(want);
         for (k, v) in obj {
-            if (k.eq_ignore_ascii_case(want)
-                || crate::gates::normalize_tool_name(k) == want_norm)
+            if (k.eq_ignore_ascii_case(want) || crate::gates::normalize_tool_name(k) == want_norm)
                 && !matches!(v, Value::Null)
             {
                 if let Some(s) = v.as_str() {
@@ -148,22 +145,12 @@ fn get_arg_ci<'a>(input: &'a Value, keys: &[&str]) -> Option<&'a Value> {
 fn extract_resume_target(tool: &str, input: &Value) -> Option<String> {
     let low = crate::gates::normalize_tool_name(tool);
     let keys: &[&str] = if low == "sendmessage" || low == "send_message" {
-        &[
-            "recipient",
-            "conversation_id",
-            "agent_id",
-            "to",
-            "target",
-        ]
+        &["recipient", "conversation_id", "agent_id", "to", "target"]
     } else if matches!(
         low.as_str(),
         "agent" | "task" | "invoke_subagent" | "dispatch_subagent"
     ) {
-        &[
-            "resume",
-            "resume_id",
-            "conversation_id",
-        ]
+        &["resume", "resume_id", "conversation_id"]
     } else if low == "swarm" {
         let act = find_nonempty_str_ci(input, &["action"])
             .map(|s| s.to_ascii_lowercase())
