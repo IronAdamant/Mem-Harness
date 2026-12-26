@@ -134,10 +134,15 @@ fn c2_rt9_host_auto_pre_tool_emits_agy_deny_exit_0_on_oversized_and_overdepth_ag
         claude_nested.as_bytes(),
     );
     assert_eq!(code_ok, 0, "valid Claude payload must exit 0: {stdout_ok}");
-    assert_eq!(
-        stdout_ok.trim(),
-        "{}",
-        "valid Claude payload with nested AGY keys must not be denied: {stdout_ok}"
+    assert!(
+        claude_decision(&stdout_ok).is_none() && agy_decision(&stdout_ok).is_none(),
+        "valid Claude payload with nested AGY keys must not be denied or misclassified as AGY: {stdout_ok}"
+    );
+    let ok_obj = mh_json::parse(stdout_ok.trim()).expect("valid JSON output");
+    let ok_pairs = ok_obj.as_object().expect("JSON object output");
+    assert!(
+        ok_pairs.iter().all(|(k, _)| k == "systemMessage"),
+        "valid Claude payload must allow cleanly ({{}} or optional systemMessage when coordinationhub is absent): {stdout_ok}"
     );
     let _ = std::fs::remove_dir_all(&repo);
 }
