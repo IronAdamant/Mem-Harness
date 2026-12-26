@@ -120,7 +120,9 @@ const AGY_NATIVE_OVERLAP_EXACT: &[&str] = &[
     "hub_list_agents",
     "hub_heartbeat",
     "hub_register",
+    "hub_register_agent",
     "hub_deregister",
+    "hub_deregister_agent",
 ];
 
 impl HostProfile {
@@ -363,6 +365,8 @@ mod tests {
         );
         assert!(agy.is_native_overlap_muted("vigil_stale"));
         assert!(agy.is_native_overlap_muted("hub_send_message"));
+        assert!(agy.is_native_overlap_muted("hub_register_agent"));
+        assert!(agy.is_native_overlap_muted("hub_deregister_agent"));
         assert!(agy.is_native_overlap_muted("libellus_board"));
         assert!(!agy.is_native_overlap_muted("stele_find_references"));
         assert!(!agy.is_native_overlap_muted("harness_code_impact"));

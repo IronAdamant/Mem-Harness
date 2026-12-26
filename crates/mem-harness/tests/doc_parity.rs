@@ -76,6 +76,7 @@ fn docs_and_config_agree_on_nineteen_backends_eighteen_ownerships_and_templates(
     );
 
     let readme = read("README.md");
+    let agents_md = read("AGENTS.md");
     assert!(
         readme.contains("nineteen std-only"),
         "README must state nineteen std-only tools"
@@ -86,6 +87,40 @@ fn docs_and_config_agree_on_nineteen_backends_eighteen_ownerships_and_templates(
             && !readme.contains("ten std-only"),
         "README must not contain stale backend counts"
     );
+    for stale in [
+        "trust-boundary-tcb-ledger",
+        "performance-benchmark-gate",
+        "build-cache-oracle",
+        "local-llm-delegation",
+    ] {
+        assert!(
+            !readme.contains(stale),
+            "README.md contains stale ownership name `{stale}`"
+        );
+        assert!(
+            !agents_md.contains(stale),
+            "AGENTS.md contains stale ownership name `{stale}`"
+        );
+    }
+    for own in &cfg.ownership {
+        assert!(
+            readme.contains(&format!("`{}`", own.feature)),
+            "README.md missing ownership feature `{}`",
+            own.feature
+        );
+    }
+    for phase5_feature in [
+        "formal-verification",
+        "tcb-axiom-ledger",
+        "differential-fuzz-oracle",
+        "toolchain-provisioning",
+        "cross-model-dispatch",
+    ] {
+        assert!(
+            agents_md.contains(&format!("`{phase5_feature}`")),
+            "AGENTS.md missing Phase 5 ownership feature `{phase5_feature}`"
+        );
+    }
     for tool in [
         "Mnema", "Atlas", "Praxis", "Velum", "Certum", "Limes", "Bilanx", "Fabrica", "Legatus",
     ] {

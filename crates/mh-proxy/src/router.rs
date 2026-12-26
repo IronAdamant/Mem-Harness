@@ -2,7 +2,9 @@
 //! argument forwarding, and lazy multi-repo/worktree backend pooling (Bug 1).
 //!
 //! Instead of freezing the proxy to its startup CWD, every tool call may pass
-//! `project_root` (and opt-in `allow_home_root: true`). When a call targets a
+//! `project_root` (while `$HOME` override via `allow_home_root` stays strictly
+//! operator-controlled through `MEM_HARNESS_ALLOW_HOME_ROOT=1` or CLI
+//! `--allow-home-root`, never MCP tool arguments). When a call targets a
 //! different git repository or worktree than the proxy's initial project,
 //! [`DynamicPool`] lazily spawns and caches a scoped backend process for that
 //! `(canonical_root, backend_name)` pair and reaps idle instances after

@@ -30,7 +30,7 @@ memories that survive compaction.
 | `mh-hooks` | Claude Code hook handling, the merged compaction brief, `ready` (readiness checks), `hub` (the write gate, root registration, the plan section) |
 | `mh-proxy` | the MCP server Claude Code talks to; fronts every backend plus native tools; uses `mh-hooks` for readiness and store lookups |
 | `mh-sys` | the only OS calls: `signal_group`, `signal`, `become_subreaper` (Linux), `descendants` |
-| `mem-harness` | the binary: `mcp`, `hook`, `brief`, `init`, `ownership`, `doctor`, `read-only-tools`, `used-tools`, `install`, `print-config` |
+| `mem-harness` | the binary: `mcp`, `hook`, `brief`, `init`, `ownership`, `doctor`, `gate`, `measure`, `read-only-tools`, `used-tools`, `env`, `projects`, `install`, `print-config` |
 
 `mh-core` also holds `inbox` (finished-job records) and `usage` (calls per
 session): the proxy writes both, the hooks read them.
@@ -50,7 +50,7 @@ session): the proxy writes both, the hooks read them.
 - cross-project semantic memory: Mnema (global `~/.mnema` store)
 - macro architecture knowledge graph: Atlas (rebuildable cache via `ATLAS_DIR`)
 - autonomous External-RSI lesson lifecycle & reusable oracles: Praxis (durable data via `PRAXIS_DIR`)
-- optional Phase 5: formal verification (`certum`), trust-boundary TCB axiom ledger (`limes`), benchmark regression gate (`bilanx`), build/cache oracle (`fabrica`), and strictly lead-only local-LLM delegation (`legatus`)
+- optional Phase 5: formal verification (`certum`), trust-boundary TCB axiom ledger (`limes`), differential equivalence & property/fuzz oracle (`bilanx`), offline toolchain probe, baseline & SecOps/SPDX auditor (`fabrica`), and strictly lead-only stratified cross-model dispatch (`legatus`)
 
 ## Naming
 
@@ -106,12 +106,15 @@ deleted). The harness gives it `<base>/<project id>/<backend>`:
 
 - `cache`: the OS cache folder (`~/Library/Caches/mem-harness`,
   `$XDG_CACHE_HOME/mem-harness` or `~/.cache/mem-harness`,
-  `%LOCALAPPDATA%\mem-harness\cache`). Stele's code index and Atlas's
-  architecture graph (`ATLAS_DIR`), both large and rebuildable if the system
-  clears them.
+  `%LOCALAPPDATA%\mem-harness\cache`). Stele's code index, Probatio's mutant
+  cache (`PROBATIO_CACHE_DIR`), Atlas's architecture graph (`ATLAS_DIR`),
+  Certum's proof cache (`CERTUM_CACHE_DIR`), and Limes's TCB cache
+  (`LIMES_CACHE_DIR`), all rebuildable if the system clears them.
 - `data`: `~/.mem-harness/projects`. Chisel (test results and issues, not
-  only analysis), Trammel (plans), CoordinationHub (locks, messages), and
-  Praxis (`PRAXIS_DIR`, causal lesson WAL and verified oracle ledger).
+  only analysis), Trammel (plans), CoordinationHub (locks, messages),
+  Praxis (`PRAXIS_DIR`, causal lesson WAL and verified oracle ledger),
+  Bilanx (`BILANX_STORE_DIR`, differential corpus and reproducers), and
+  Legatus (`LEGATUS_DIR`, dispatch ledger `runs.jsonl`).
 
 The project id is the folder name and an FNV-1a hash of the canonical path,
 so checkouts and worktrees never share a store, and nothing depends on git.
@@ -1067,12 +1070,15 @@ not duplicates. The route "is a background process or wait stuck"
 names `vigil_stale`, then `vigil_list`, `vigil_show` and
 `vigil_kill`.
 
-Vigil's hooks (`vigil hook <event>`) are installed beside the harness's in
-`settings.json`, not run by the harness: they register what agents start,
-and a harness hook that started Vigil would add a process start to every
-tool call for every user, Vigil or not. Each Vigil hook does local file
-work only and never starts CoordinationHub. `vigil watch` is not a tool: it
-runs as a background task, so the agent starts it from Bash.
+Under Claude Code, Vigil's hooks (`vigil hook <event>`) are installed beside the
+harness's in `settings.json`, not run by the harness: they register what agents
+start, and a harness hook that started Vigil would add a process start to every
+tool call for every user, Vigil or not. Under AGY (`mh-hooks/src/agy.rs`),
+Mem-Harness forwards `session-start`, `stop`, `subagent-start`, and
+`subagent-stop` to `vigil hook --host agy <event>` when `vigil` is installed.
+Each Vigil hook does local file work only and never starts CoordinationHub.
+`vigil watch` is not a tool: it runs as a background task, so the agent starts
+it from the shell.
 
 ## Mnema, Atlas, and Praxis as backends (+ Velum shared core)
 
@@ -1180,9 +1186,9 @@ pointers come only from Adsertio (`adsertio_view`).
   wraps stored sections (Libellus notes, Relatum rules, Adsertio claims,
   CoordinationHub plan and open work) in `<stored-data>...</stored-data>`,
   keeping headings outside the tags and escaping embedded closing tags.
-- **Protection guards (`crates/mh-sys/src/file_id.rs`, `mh-hooks/src/protect.rs`, `hub.rs`):**
+- **Protection guards (`crates/mh-sys/src/file_id.rs`, `mh-hooks/src/protect/`, `hub.rs`):**
   `file_root_with` canonicalizes existing files (resolving Windows 8.3 short
-  names and symlinks); `protect.rs` matches hard links by OS file identity
+  names and symlinks); `protect/` matches hard links by OS file identity
   (`GetFileInformationByHandle` / `dev`+`ino`), loads repo-root
   `.mem-harness/harness.json` when the session started in a parent folder, and
   unconditionally denies file-tool or shell writes under `<os-home>/.config/sigillum/`

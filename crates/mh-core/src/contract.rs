@@ -3,7 +3,7 @@
 //! - **Contract 1 (`tool_ledger`)**: uniform 5-state honest tool ledger
 //!   (`PASS | FAIL | NOT_INSTALLED | UNSUPPORTED_ENV | NOT_RUN`) validated by
 //!   `Adsertio` `attestation:` and surfaced in `harness_status` and `doctor --json`.
-//! - **Contract 5 (`verification_contract`)**: Chisel deterministic `R0 | R1 | R2`
+//! - **Contract 5 (`verification_contract`)**: Chisel deterministic `R0 | R1 | R2 | R3`
 //!   blast-radius contract injected identically into `builder`, `runner`, and
 //!   `critic`/`reviewer` cards.
 
@@ -138,6 +138,8 @@ pub fn is_unsupported_env_error(msg: &str) -> bool {
     }
     if low.contains("not a git")
         || low.contains("no git repository")
+        || low.contains("no .git directory")
+        || low.contains("multi-project container")
         || low.contains("unsupported platform")
         || low.contains("unsupported os")
         || low.contains("unsupported environment")
@@ -428,6 +430,12 @@ mod tests {
             "corrupt sqlite store; local-model=UNSUPPORTED_ENV"
         ));
         assert!(is_unsupported_env_error("not a git repository"));
+        assert!(is_unsupported_env_error(
+            "no .git directory or worktree file found at or above '/tmp/workspace'"
+        ));
+        assert!(is_unsupported_env_error(
+            "project_root looks like a multi-project container (32 child projects)"
+        ));
         assert!(is_unsupported_env_error("unsupported platform on plan9"));
     }
 

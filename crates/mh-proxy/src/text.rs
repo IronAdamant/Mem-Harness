@@ -293,7 +293,7 @@ pub fn template_def(kinds: &[&str]) -> Value {
                             "verification_contract",
                             Value::obj(vec![
                                 ("type", Value::str("object")),
-                                ("description", Value::str("Optional Chisel verification_contract (R0/R1/R2) injected identically into builder, runner, and critic/reviewer cards.")),
+                                ("description", Value::str("Optional Chisel verification_contract (R0/R1/R2/R3) injected identically into builder, runner, and critic/reviewer cards.")),
                             ]),
                         ),
                         (
