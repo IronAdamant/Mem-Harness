@@ -449,8 +449,10 @@ fn c1_facades_defang_redact_dedup_unwrap_verbose_and_report_crashed_backends() {
 fn c1_cb10_eof_drains_fetch_for_call_and_rejects_bad_id_args_and_overflow_float() {
     let repo = tmp_dir("cb10");
     std::fs::create_dir_all(repo.join(".git")).unwrap();
+    let exe = std::env::current_exe().unwrap();
     let mut cfg = Config::builtin();
     cfg.backends.retain(|b| b.name == "stele");
+    cfg.backends[0].command = exe.to_string_lossy().into_owned();
     let stele = StubBackend::new(
         "stele",
         vec![tool_def("search")],
