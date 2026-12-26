@@ -19,12 +19,15 @@ use std::time::Duration;
 /// The states of contract C1, plus `indexing`, `constitution_tampered`, and `unknown`.
 pub const STATES: &[&str] = &[
     "ready",
+    "ready_empty",
+    "unindexed",
     "empty",
     "missing",
     "stale",
     "building",
     "indexing",
     "failed",
+    "error",
     "damaged",
     "constitution_tampered",
     "unknown",
@@ -270,7 +273,29 @@ fn check_one(cfg: &Config, b: &BackendSpec, root: &Path, run: &Runner<'_>) -> Re
         }
     }
     let args: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
-    let res = run(&argv[0], &args, root, limit, &env);
+    let allow_home = mh_core::project::allow_home_root_env()
+        && mh_core::project::is_refused_root(root);
+    let res = if allow_home && !args.contains(&"--allow-home-root") {
+        let mut with_flag = args.clone();
+        with_flag.push("--allow-home-root");
+        let first = run(&argv[0], &with_flag, root, limit, &env);
+        let rejected_flag = first.as_ref().is_ok_and(|o| {
+            o.code != Some(0) && {
+                let err = o.stderr.to_ascii_lowercase();
+                err.contains("unknown")
+                    || err.contains("unexpected")
+                    || err.contains("unrecognized")
+                    || err.contains("invalid")
+            }
+        });
+        if rejected_flag {
+            run(&argv[0], &args, root, limit, &env)
+        } else {
+            first
+        }
+    } else {
+        run(&argv[0], &args, root, limit, &env)
+    };
     parse(&b.name, &argv[0], &spec.since, res)
 }
 
@@ -353,6 +378,34 @@ pub fn parse(backend: &str, cli: &str, since: &str, res: Result<CmdOut, String>)
             .find(|l| !l.is_empty())
             .map(clean)
             .unwrap_or_default();
+        let why_low = why.to_ascii_lowercase();
+        let looks_too_old = why_low.contains("unrecognized subcommand")
+            || why_low.contains("unknown subcommand")
+            || why_low.contains("unknown command")
+            || why_low.contains("unexpected argument")
+            || why_low.contains("found argument")
+            || (why.is_empty() && out.code == Some(2));
+        if !looks_too_old && out.code != Some(0) && !why.is_empty() {
+            return Readiness {
+                backend: backend.to_string(),
+                cli: cli.to_string(),
+                ready: Some(false),
+                state: "failed".to_string(),
+                summary: format!(
+                    "ready check failed (`{cli} ready --json` exited {}): {why}",
+                    out.code
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "on a signal".into())
+                ),
+                fix: None,
+                behind_commits: None,
+                analysed_at: None,
+                reviewer_tools: Vec::new(),
+                groups_off: Vec::new(),
+                health: Some(HealthState::Error),
+                version: None,
+            };
+        }
         let mut summary = upgrade(backend, since);
         if out.code != Some(0) || !why.is_empty() {
             summary.push_str(&format!(

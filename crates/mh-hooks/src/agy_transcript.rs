@@ -87,6 +87,7 @@ pub(super) fn is_measure_or_mcp_wrapper(raw_name: &str) -> bool {
     mh_core::is_lead_only_tool(raw_name)
         || mh_core::is_lead_only_tool(bare)
         || bare == "harness_measure"
+        || matches!(bare, "bilanx_run" | "bilanx_replay" | "praxis_oracle")
         || is_harness_call(raw_name)
         || is_harness_call(&low)
         || bare == "call_mcp_tool"

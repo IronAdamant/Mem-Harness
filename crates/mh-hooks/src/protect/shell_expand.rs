@@ -86,23 +86,34 @@ pub(super) fn command_index(seg: &Segment) -> Option<usize> {
                 }
             }
             "env" => {
-                i += 1;
-                while let Some(arg) = seg.tokens.get(i).map(|x| x.text.trim()) {
+                // `env -S` / `--split-string` splits a command string and executes it;
+                // leave it at `i` so `extract_wrapper_inner` expands the inner command.
+                let mut j = i + 1;
+                let mut has_split = false;
+                while let Some(arg) = seg.tokens.get(j).map(|x| x.text.trim()) {
                     if arg == "--" {
-                        i += 1;
+                        j += 1;
                         break;
                     }
-                    if matches!(
-                        arg,
-                        "-u" | "--unset" | "-C" | "--chdir" | "-S" | "--split-string"
-                    ) {
-                        i += 2;
+                    if matches!(arg, "-S" | "--split-string")
+                        || arg.starts_with("-S")
+                        || arg.starts_with("--split-string=")
+                    {
+                        has_split = true;
+                        break;
+                    }
+                    if matches!(arg, "-u" | "--unset" | "-C" | "--chdir") {
+                        j += 2;
                     } else if arg.starts_with('-') || is_env_assignment(arg) {
-                        i += 1;
+                        j += 1;
                     } else {
                         break;
                     }
                 }
+                if has_split {
+                    return Some(i);
+                }
+                i = j;
             }
             "sudo" => {
                 i += 1;
@@ -162,6 +173,75 @@ pub(super) fn command_index(seg: &Segment) -> Option<usize> {
                     if matches!(arg, "-i" | "-o" | "-e") {
                         i += 2;
                     } else if arg.starts_with('-') {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "arch" => {
+                i += 1;
+                while let Some(arg) = seg.tokens.get(i).map(|x| x.text.trim()) {
+                    if arg == "--" {
+                        i += 1;
+                        break;
+                    }
+                    if arg == "-e" {
+                        i += 2;
+                    } else if arg.starts_with('-') {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "caffeinate" => {
+                i += 1;
+                while let Some(arg) = seg.tokens.get(i).map(|x| x.text.trim()) {
+                    if arg == "--" {
+                        i += 1;
+                        break;
+                    }
+                    if matches!(arg, "-t" | "-w") {
+                        i += 2;
+                    } else if arg.starts_with('-') {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "xcrun" => {
+                i += 1;
+                while let Some(arg) = seg.tokens.get(i).map(|x| x.text.trim()) {
+                    if arg == "--" {
+                        i += 1;
+                        break;
+                    }
+                    if matches!(arg, "--sdk" | "--toolchain") {
+                        i += 2;
+                    } else if arg.starts_with('-') {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "script" => {
+                i += 1;
+                let mut skipped_file = false;
+                while let Some(arg) = seg.tokens.get(i).map(|x| x.text.trim()) {
+                    if arg == "--" {
+                        i += 1;
+                        break;
+                    }
+                    if matches!(arg, "-t" | "-c") {
+                        i += 2;
+                    } else if arg.starts_with('-') {
+                        i += 1;
+                    } else if !skipped_file && seg.tokens.get(i + 1).is_some() {
+                        // macOS `script [-q] <transcript_file> <command> [args...]`
+                        skipped_file = true;
                         i += 1;
                     } else {
                         break;
@@ -445,7 +525,22 @@ fn extract_wrapper_inner(seg: &Segment, prev: Option<&Segment>) -> Option<String
             PsEncoded::None => extract_shell_inline_command(&stem, rest),
             PsEncoded::Undecodable => None,
         },
-        "sh" | "bash" | "zsh" | "dash" | "ksh" => extract_shell_inline_command(&stem, rest),
+        "sh" | "bash" | "zsh" | "dash" | "ksh" => extract_shell_inline_command(&stem, rest)
+            .or_else(|| {
+                prev.filter(|_| seg.piped_from_prev)
+                    .and_then(extract_piped_text_payload)
+            }),
+        "eval" => {
+            let joined: Vec<&str> = rest
+                .iter()
+                .map(|t| t.text.trim())
+                .filter(|t| !t.is_empty() && *t != "--")
+                .collect();
+            (!joined.is_empty()).then(|| joined.join(" "))
+        }
+        "env" => extract_env_split_string(rest),
+        "bilanx" => extract_bilanx_cli_cmds(rest),
+        "praxis" | "chisel" => extract_subcmd_run_cmd(rest),
         "iex" | "invoke-expression" => extract_iex_command(rest),
         "invoke-command" | "icm" => extract_invoke_or_scriptblock(rest),
         "start-process" | "saps" => extract_start_process_command(rest),
@@ -459,8 +554,444 @@ fn extract_wrapper_inner(seg: &Segment, prev: Option<&Segment>) -> Option<String
                 .unwrap_or_default();
             extract_xargs_command(rest, &upstream)
         }
+        other if super::shell_script::is_script_interpreter(other) => {
+            if super::shell_script::script_inline_code_for(other, rest).is_some() {
+                None
+            } else {
+                prev.filter(|_| seg.piped_from_prev)
+                    .and_then(extract_piped_text_payload)
+                    .map(|body| {
+                        let flag = if matches!(other, "node" | "deno" | "bun" | "ruby" | "perl" | "osascript") {
+                            "-e"
+                        } else if other == "php" {
+                            "-r"
+                        } else {
+                            "-c"
+                        };
+                        format!("{other} {flag} {}", shell_quote_tok(&body))
+                    })
+            }
+        }
         _ => None,
     }
+}
+
+fn extract_env_split_string(rest: &[Tok]) -> Option<String> {
+    let mut i = 0;
+    while i < rest.len() {
+        let arg = rest[i].text.trim();
+        if arg == "--" {
+            return None;
+        }
+        if matches!(arg, "-S" | "--split-string") {
+            let payload = rest.get(i + 1).map(|t| t.text.trim()).unwrap_or("");
+            let tail: Vec<&str> = rest[i + 2..]
+                .iter()
+                .map(|t| t.text.trim())
+                .filter(|t| !t.is_empty())
+                .collect();
+            let mut parts = Vec::new();
+            if !payload.is_empty() {
+                parts.push(payload);
+            }
+            parts.extend(tail);
+            return (!parts.is_empty()).then(|| parts.join(" "));
+        }
+        if let Some(val) = arg
+            .strip_prefix("--split-string=")
+            .or_else(|| arg.strip_prefix("-S"))
+            .filter(|s| !s.is_empty())
+        {
+            let mut parts = vec![val];
+            parts.extend(
+                rest[i + 1..]
+                    .iter()
+                    .map(|t| t.text.trim())
+                    .filter(|t| !t.is_empty()),
+            );
+            return Some(parts.join(" "));
+        }
+        if matches!(arg, "-u" | "--unset" | "-C" | "--chdir") {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn extract_subcmd_run_cmd(rest: &[Tok]) -> Option<String> {
+    let mut i = 0;
+    while i < rest.len() {
+        let t = rest[i].text.trim();
+        let low = t.to_ascii_lowercase();
+        if low == "run" {
+            i += 1;
+            break;
+        }
+        if matches!(
+            low.as_str(),
+            "--root" | "--project-root" | "--store-dir" | "--db" | "--config"
+        ) {
+            i += 2;
+        } else if t.starts_with('-') {
+            i += 1;
+        } else {
+            return None;
+        }
+    }
+    if i >= rest.len() {
+        return None;
+    }
+    let tail = &rest[i..];
+    if let Some(dd) = tail.iter().position(|t| t.text.trim() == "--") {
+        let parts: Vec<String> = tail[dd + 1..]
+            .iter()
+            .map(|t| t.text.trim())
+            .filter(|s| !s.is_empty())
+            .map(shell_quote_tok)
+            .collect();
+        return (!parts.is_empty()).then(|| parts.join(" "));
+    }
+    let mut j = 0;
+    while j < tail.len() {
+        let t = tail[j].text.trim();
+        let low = t.to_ascii_lowercase();
+        if matches!(low.as_str(), "--cmd" | "--command") {
+            return tail
+                .get(j + 1)
+                .map(|n| n.text.trim().to_string())
+                .filter(|s| !s.is_empty());
+        }
+        if let Some(val) = low
+            .starts_with("--cmd=")
+            .then(|| &t["--cmd=".len()..])
+            .or_else(|| low.starts_with("--command=").then(|| &t["--command=".len()..]))
+        {
+            let v = val.trim();
+            return (!v.is_empty()).then(|| v.to_string());
+        }
+        if matches!(
+            low.as_str(),
+            "--root"
+                | "--project-root"
+                | "--store-dir"
+                | "--timeout-ms"
+                | "--timeout"
+                | "--cwd"
+                | "--label"
+                | "--id"
+                | "--suite"
+        ) {
+            j += 2;
+            continue;
+        }
+        if t.starts_with('-') {
+            j += 1;
+            continue;
+        }
+        let parts: Vec<String> = tail[j..]
+            .iter()
+            .map(|x| x.text.trim())
+            .filter(|s| !s.is_empty())
+            .map(shell_quote_tok)
+            .collect();
+        return (!parts.is_empty()).then(|| parts.join(" "));
+    }
+    None
+}
+
+fn extract_bilanx_cli_cmds(rest: &[Tok]) -> Option<String> {
+    let mut cmds = Vec::new();
+    let mut i = 0;
+    while i < rest.len() {
+        let t = rest[i].text.trim();
+        let low = t.to_ascii_lowercase();
+        if matches!(low.as_str(), "--ref-cmd" | "--target-cmd") {
+            if let Some(next) = rest.get(i + 1) {
+                let v = next.text.trim();
+                if !v.is_empty() {
+                    cmds.push(v.to_string());
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = low
+            .starts_with("--ref-cmd=")
+            .then(|| &t["--ref-cmd=".len()..])
+            .or_else(|| {
+                low.starts_with("--target-cmd=")
+                    .then(|| &t["--target-cmd=".len()..])
+            })
+        {
+            let v = val.trim();
+            if !v.is_empty() {
+                cmds.push(v.to_string());
+            }
+        }
+        i += 1;
+    }
+    (!cmds.is_empty()).then(|| cmds.join(" ; "))
+}
+
+fn extract_piped_text_payload(prev: &Segment) -> Option<String> {
+    let ci = command_index(prev)?;
+    let stem = cmd_stem(&prev.tokens[ci].text);
+    if !matches!(
+        stem.as_str(),
+        "echo" | "printf" | "write-output" | "write" | "print"
+    ) {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    let mut skipped_printf_fmt = false;
+    for tok in &prev.tokens[ci + 1..] {
+        let t = tok.text.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if stem == "echo" && parts.is_empty() && matches!(t, "-n" | "-e" | "-E" | "-ne" | "-en") {
+            continue;
+        }
+        if stem == "printf" && !skipped_printf_fmt {
+            skipped_printf_fmt = true;
+            if t.contains('%') && prev.tokens.len() > ci + 2 {
+                // Skip format specifier (`printf '%s\n' 'cmd'`) so the payload is parsed as the command.
+                continue;
+            }
+        }
+        parts.push(t);
+    }
+    let joined = parts.join(" ");
+    let trimmed = joined.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Extract inner executable bodies from POSIX `$(...)`, `<(...)`, `>(...)`, and
+/// paired backtick `` `...` `` command substitutions (quote-aware).
+fn extract_posix_substitutions(cmd: &str) -> Vec<String> {
+    let chars: Vec<char> = cmd.chars().collect();
+    let len = chars.len();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+
+    while i < len {
+        let c = chars[i];
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '\\' && i + 1 < len {
+            i += 2;
+            continue;
+        }
+        if c == '\'' && !in_double {
+            in_single = true;
+            i += 1;
+            continue;
+        }
+        if c == '"' {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        let is_dollar_sub = c == '$' && chars.get(i + 1) == Some(&'(');
+        let is_proc_sub = !in_double && matches!(c, '<' | '>') && chars.get(i + 1) == Some(&'(');
+        if is_dollar_sub || is_proc_sub {
+            let start = i + 2;
+            let mut j = start;
+            let mut depth = 1usize;
+            let mut sub_single = false;
+            let mut sub_double = false;
+            while j < len && depth > 0 {
+                let ch = chars[j];
+                if sub_single {
+                    if ch == '\'' {
+                        sub_single = false;
+                    }
+                } else if ch == '\\' && j + 1 < len {
+                    j += 1;
+                } else if ch == '\'' && !sub_double {
+                    sub_single = true;
+                } else if ch == '"' {
+                    sub_double = !sub_double;
+                } else if !sub_double && ch == '(' {
+                    depth += 1;
+                } else if !sub_double && ch == ')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            if depth == 0 && j > start {
+                let inner: String = chars[start..j].iter().collect();
+                let trimmed = inner.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_string());
+                }
+                // `case x in pat) cmd ;; esac` or heredoc `)` inside `$(...)` can close
+                // `depth` prematurely; also extract up to the last `)` in the command
+                // when another `)` follows so trailing statements are never skipped.
+                let tail_has_close = chars[j + 1..].contains(&')');
+                if tail_has_close
+                    && (trimmed.contains("case ")
+                        || trimmed.contains("<<")
+                        || trimmed.contains('\n'))
+                {
+                    if let Some(last_close) = chars.iter().rposition(|&ch| ch == ')') {
+                        if last_close > j {
+                            let full_inner: String = chars[start..last_close].iter().collect();
+                            let ft = full_inner.trim();
+                            if !ft.is_empty() {
+                                out.push(ft.to_string());
+                            }
+                        }
+                    }
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        if c == '`' {
+            let start = i + 1;
+            let mut j = start;
+            while j < len {
+                if chars[j] == '\\' && j + 1 < len {
+                    j += 2;
+                    continue;
+                }
+                if chars[j] == '`' {
+                    break;
+                }
+                j += 1;
+            }
+            if j < len && chars[j] == '`' && j > start {
+                let inner: String = chars[start..j].iter().collect();
+                let trimmed = inner.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_string());
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Extract heredoc (`<< 'EOF' ... EOF`) and herestring (`<<< '...'`) payloads
+/// fed into shells (`sh`/`bash`/`zsh`/`dash`/`ksh`) or script interpreters
+/// (`python*`/`node`/`ruby`/`perl`/`php`/`osascript`/`swift`).
+fn extract_heredoc_expansions(cmd: &str) -> Vec<String> {
+    let lines: Vec<&str> = cmd.lines().collect();
+    let mut out = Vec::new();
+    let mut idx = 0usize;
+    while idx < lines.len() {
+        let line = lines[idx];
+        // Herestring `<<< <payload>` on a single line (supports both `cmd <<< "..."` and `<<< "..." cmd`).
+        if let Some((head, tail)) = line.split_once("<<<") {
+            let (payload, after_cmd) = split_herestring_payload_and_tail(tail.trim());
+            if !payload.is_empty() {
+                if let Some(expanded) = wrap_heredoc_target(head, &payload)
+                    .or_else(|| wrap_heredoc_target(after_cmd, &payload))
+                {
+                    out.push(expanded);
+                }
+            }
+        } else if let Some((head, after)) = line.split_once("<<") {
+            let rest = after.trim_start_matches('-').trim_start();
+            let raw_after = rest.trim_start_matches(['\'', '"', '\\']);
+            let delim_len = raw_after
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                .count();
+            let delim = &raw_after[..delim_len];
+            let post_delim = raw_after[delim_len..].trim_start_matches(['\'', '"']).trim();
+            if !delim.is_empty() && idx + 1 < lines.len() {
+                let mut body_lines = Vec::new();
+                let mut end = idx + 1;
+                while end < lines.len() {
+                    if lines[end].trim() == delim {
+                        break;
+                    }
+                    body_lines.push(lines[end]);
+                    end += 1;
+                }
+                let body = body_lines.join("\n");
+                if !body.trim().is_empty() {
+                    if let Some(expanded) = wrap_heredoc_target(post_delim, &body)
+                        .or_else(|| wrap_heredoc_target(head, &body))
+                    {
+                        out.push(expanded);
+                    }
+                }
+                idx = end + 1;
+                continue;
+            }
+        }
+        idx += 1;
+    }
+    out
+}
+
+fn split_herestring_payload_and_tail(tail: &str) -> (String, &str) {
+    let bytes = tail.as_bytes();
+    if let Some(&q) = bytes.first().filter(|&&b| b == b'\'' || b == b'"') {
+        let mut i = 1usize;
+        let mut escaped = false;
+        while i < bytes.len() {
+            if q == b'"' && escaped {
+                escaped = false;
+            } else if q == b'"' && bytes[i] == b'\\' {
+                escaped = true;
+            } else if bytes[i] == q {
+                let payload = tail[1..i].trim().to_string();
+                let rest = tail[i + 1..].trim();
+                return (payload, rest);
+            }
+            i += 1;
+        }
+    }
+    match tail.find(char::is_whitespace) {
+        Some(pos) => (tail[..pos].trim().to_string(), tail[pos..].trim()),
+        None => (tail.trim().to_string(), ""),
+    }
+}
+
+fn wrap_heredoc_target(head: &str, body: &str) -> Option<String> {
+    let head_segs = parse_segments(head);
+    for seg in head_segs.iter().rev() {
+        let Some(ci) = command_index(seg) else {
+            continue;
+        };
+        let stem = cmd_stem(&seg.tokens[ci].text);
+        if matches!(stem.as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh") {
+            return Some(body.to_string());
+        }
+        if super::shell_script::is_script_interpreter(&stem) {
+            let flag = if matches!(
+                stem.as_str(),
+                "node" | "deno" | "bun" | "ruby" | "perl" | "osascript"
+            ) {
+                "-e"
+            } else if stem == "php" {
+                "-r"
+            } else {
+                "-c"
+            };
+            return Some(format!("{stem} {flag} {}", shell_quote_tok(body)));
+        }
+    }
+    None
 }
 
 /// Expand shell wrappers into flat segments up to [`MAX_EXPAND_DEPTH`].
@@ -482,6 +1013,18 @@ pub(super) fn expand_segments(cmd: &str, depth: usize) -> (Vec<Segment>, bool) {
                 out.extend(nested);
                 depth_exceeded |= nested_over;
             }
+        }
+    }
+    for sub in extract_posix_substitutions(cmd)
+        .into_iter()
+        .chain(extract_heredoc_expansions(cmd))
+    {
+        if depth >= MAX_EXPAND_DEPTH {
+            depth_exceeded = true;
+        } else {
+            let (nested, nested_over) = expand_segments(&sub, depth + 1);
+            out.extend(nested);
+            depth_exceeded |= nested_over;
         }
     }
     (out, depth_exceeded)

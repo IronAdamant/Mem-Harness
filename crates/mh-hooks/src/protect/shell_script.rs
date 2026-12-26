@@ -3,11 +3,32 @@
 
 use super::shell_lex::{expand_home_prefix, Tok};
 
+fn is_python_stem(stem: &str) -> bool {
+    matches!(stem, "python" | "python3" | "python2" | "py")
+        || stem.starts_with("python3.")
+        || stem.starts_with("python2.")
+}
+
 pub(super) fn is_script_interpreter(stem: &str) -> bool {
-    matches!(
-        stem,
-        "python" | "python3" | "py" | "node" | "deno" | "bun" | "ruby" | "perl" | "php"
-    )
+    is_python_stem(stem)
+        || stem.starts_with("perl5.")
+        || stem.starts_with("ruby")
+        || stem.starts_with("php")
+        || matches!(
+            stem,
+            "node"
+                | "deno"
+                | "bun"
+                | "ruby"
+                | "perl"
+                | "php"
+                | "osascript"
+                | "swift"
+                | "awk"
+                | "gawk"
+                | "mawk"
+                | "nawk"
+        )
 }
 
 fn attached_inline_code<'a>(stem: &str, raw: &'a str) -> Option<&'a str> {
@@ -30,7 +51,7 @@ fn attached_inline_code<'a>(stem: &str, raw: &'a str) -> Option<&'a str> {
         return None;
     }
     let bytes = body.as_bytes();
-    let is_py = matches!(stem, "python" | "python3" | "py");
+    let is_py = is_python_stem(stem);
     let is_js = matches!(stem, "node" | "deno" | "bun");
     if is_py {
         // `-c<code>` or bundled Python boolean flags ending in `c` (`-uc<code>`).
@@ -46,7 +67,7 @@ fn attached_inline_code<'a>(stem: &str, raw: &'a str) -> Option<&'a str> {
         if bytes.get(idx) == Some(&b'c') && idx + 1 < bytes.len() {
             return Some(&body[idx + 1..]);
         }
-    } else if is_js || matches!(stem, "ruby" | "perl") {
+    } else if is_js || matches!(stem, "ruby" | "perl") || stem.starts_with("perl5.") || stem.starts_with("ruby") {
         // `-e<code>`, `-pe<code>`, `-ne<code>`, `-pie<code>` (`-p<code>` for node, `-E<code>` for perl).
         let mut idx = 0;
         while idx < bytes.len()
@@ -55,7 +76,8 @@ fn attached_inline_code<'a>(stem: &str, raw: &'a str) -> Option<&'a str> {
             idx += 1;
         }
         let target = bytes.get(idx).copied();
-        if (target == Some(b'e') || (stem == "perl" && target == Some(b'E')))
+        if (target == Some(b'e')
+            || ((stem == "perl" || stem.starts_with("perl5.")) && target == Some(b'E')))
             && idx + 1 < bytes.len()
         {
             return Some(&body[idx + 1..]);
@@ -77,18 +99,19 @@ fn is_standalone_inline_flag(stem: &str, raw: &str) -> bool {
     if matches!(stem, "node" | "deno" | "bun") && matches!(low.as_str(), "-p" | "--print" | "-pe") {
         return true;
     }
-    if matches!(stem, "perl" | "ruby")
+    if (matches!(stem, "perl" | "ruby") || stem.starts_with("perl5.") || stem.starts_with("ruby"))
         && raw.starts_with('-')
         && !raw.starts_with("--")
         && raw.len() >= 2
-        && (raw.ends_with('e') || (stem == "perl" && raw.ends_with('E')))
+        && (raw.ends_with('e')
+            || ((stem == "perl" || stem.starts_with("perl5.")) && raw.ends_with('E')))
         && raw[1..raw.len() - 1]
             .bytes()
             .all(|b| matches!(b, b'p' | b'n' | b'i' | b'l' | b'w' | b'a' | b'0'))
     {
         return true;
     }
-    matches!(stem, "python" | "python3" | "py")
+    is_python_stem(stem)
         && raw.starts_with('-')
         && !raw.starts_with("--")
         && raw.ends_with('c')
@@ -101,6 +124,22 @@ fn is_standalone_inline_flag(stem: &str, raw: &str) -> bool {
 }
 
 pub(super) fn script_inline_code_for(stem: &str, args: &[Tok]) -> Option<String> {
+    if matches!(stem, "awk" | "gawk" | "mawk" | "nawk") {
+        let mut i = 0;
+        while i < args.len() {
+            let raw = args[i].text.trim();
+            if matches!(raw, "-F" | "-v" | "-f") {
+                i += 2;
+                continue;
+            }
+            if raw.starts_with('-') {
+                i += 1;
+                continue;
+            }
+            return (!raw.is_empty()).then(|| raw.to_string());
+        }
+        return None;
+    }
     let mut parts: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -138,6 +177,29 @@ pub(super) fn script_code_is_write(code_low: &str) -> bool {
         "file_put_contents",
         "truncate",
         "unlink",
+        "do shell script",
+        "system(",
+        "removeitem",
+        "moveitem",
+        "copyitem",
+        "createfile",
+        "writetofile",
+        "write(to",
+        "nsfilemanager",
+        "open for access",
+        "with write permission",
+        "sysopen",
+        "> \"",
+        "> '",
+        ">\"",
+        ">'",
+        "\">",
+        "'>",
+        "\"+>",
+        "'+>",
+        "\"+<",
+        "'+<",
+        ">>",
         "os.open(",
         "os.open ",
         "o_wronly",
@@ -210,6 +272,8 @@ pub(super) fn script_code_is_write(code_low: &str) -> bool {
     ];
     for candidate in [code_low, norm_low.as_str()] {
         if WRITE_CUES.iter().any(|cue| candidate.contains(cue))
+            || ((candidate.contains("print ") || candidate.contains("printf ") || candidate.contains("print(") || candidate.contains("printf("))
+                && candidate.contains(" > "))
             || super::shell_deobf::has_open_write_mode(candidate)
             || python_dynamic_or_from_import(candidate).0
             || js_fs_mutating(candidate).0
@@ -261,6 +325,12 @@ pub(super) fn script_code_is_dir_mut(code_low: &str) -> bool {
         "execfilesync",
         "execfile(",
         "spawnsync",
+        "do shell script",
+        "system(",
+        "removeitem",
+        "moveitem",
+        "copyitem",
+        "nsfilemanager",
     ];
     for candidate in [code_low, norm_low.as_str()] {
         if DIR_CUES.iter().any(|cue| candidate.contains(cue))
@@ -301,6 +371,11 @@ pub(super) fn extract_script_paths(code: &str) -> Vec<String> {
                 let t = lit.trim();
                 if !t.is_empty() && !t.contains('\n') {
                     quoted_literals.push(t.to_string());
+                    // Handle Perl `open(F, ">.sigillum/spec-lock.manifest")` redirection prefix inside quotes.
+                    let stripped = t.trim_start_matches(['>', '<', '+', '|', ' ']);
+                    if !stripped.is_empty() && stripped != t {
+                        quoted_literals.push(stripped.to_string());
+                    }
                 }
                 continue;
             }

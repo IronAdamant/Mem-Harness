@@ -214,13 +214,46 @@ pub fn is_critic_role(cfg: &Config, agent_type: &str) -> bool {
     )
 }
 
+fn all_input_strs_ci(input: &Value, keys: &[&str]) -> Vec<String> {
+    let Some(obj) = input.as_object() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for want in keys {
+        let want_norm = normalize_tool_name(want);
+        for (k, v) in obj {
+            if k.eq_ignore_ascii_case(want) || normalize_tool_name(k) == want_norm {
+                if let Some(s) = v.as_str() {
+                    let val = unquote_json_str(s);
+                    if !val.is_empty() {
+                        out.push(val);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn find_input_str_ci(input: &Value, keys: &[&str]) -> Option<String> {
+    all_input_strs_ci(input, keys).into_iter().next()
+}
+
 fn dispatch_prompt_text(input: &Value) -> String {
+    let Some(obj) = input.as_object() else {
+        return String::new();
+    };
     let mut parts = Vec::new();
     for key in ["prompt", "brief", "description", "message", "task"] {
-        if let Some(s) = input.get(key).and_then(Value::as_str) {
-            let t = s.trim();
-            if !t.is_empty() {
-                parts.push(t);
+        let want = normalize_tool_name(key);
+        for (k, v) in obj {
+            if k.eq_ignore_ascii_case(key) || normalize_tool_name(k) == want {
+                if let Some(s) = v.as_str() {
+                    let t = s.trim();
+                    if !t.is_empty() {
+                        parts.push(t);
+                    }
+                }
             }
         }
     }
@@ -266,6 +299,91 @@ fn check_verdict_text(
     }
 }
 
+fn prompt_mentions_git_review_target(prompt: &str) -> bool {
+    let low = prompt.to_ascii_lowercase();
+    let has_word = |w: &str| {
+        low.match_indices(w).any(|(i, _)| {
+            let before = low[..i].chars().next_back();
+            let after = low[i + w.len()..].chars().next();
+            !before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                && !after.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+    };
+    has_word("head")
+        || low.contains("head~")
+        || low.contains("head^")
+        || has_word("diff")
+        || has_word("commit")
+        || has_word("commits")
+        || has_word("branch")
+        || has_word("merge")
+        || low.contains("safe to land")
+        || low.contains("pass/fail")
+        || low.contains("pass or fail")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_verdict_text_or_head(
+    cfg: &Config,
+    project: &Path,
+    harness: Option<&Path>,
+    v: &Value,
+    text: &str,
+    explicit_critic: bool,
+    now: u64,
+    run: &Runner,
+) -> Option<verdict::Verdict> {
+    let cwd = v
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Path::new);
+    let ctx = Ctx {
+        project,
+        harness,
+        run,
+        now,
+    };
+    if !text.trim().is_empty() {
+        match verdict::for_reviewer(&ctx, cfg, text, cwd) {
+            Outcome::Red(red) => return Some(red),
+            Outcome::Green(_) | Outcome::Waived(_) | Outcome::NoVerdict(_) => return None,
+            Outcome::NoDiff => {}
+        }
+    }
+    if explicit_critic && prompt_mentions_git_review_target(text) {
+        verdict::standing_red_for_head(&ctx, cwd)
+    } else {
+        None
+    }
+}
+
+fn prompt_looks_like_diff_review(prompt: &str) -> bool {
+    if !prompt.contains("..") {
+        return false;
+    }
+    let low = prompt.to_ascii_lowercase();
+    low.starts_with("review ")
+        || low.contains("\nreview ")
+        || low.contains("review diff")
+        || low.contains("diff review")
+        || low.contains("code review")
+        || low.contains("merge / do not merge")
+        || low.contains("do not merge")
+        || low.contains("emit pass")
+        || low.contains("pass/fail")
+        || low.contains("pass or fail")
+        || low.contains("safe to land")
+        || low.contains("safe to merge")
+        || low.contains("verdict")
+        || low.contains("review the diff")
+        || low.contains("review main ")
+        || low.contains("review branch ")
+        || low.contains("audit diff")
+        || low.contains("inspect diff")
+}
+
 /// `PreToolUse` check for subagent dispatch tools: blocks dispatching a
 /// critic/reviewer ONLY when the diff named in its prompt has a standing red
 /// verdict (and no waiver).
@@ -287,10 +405,8 @@ pub fn check_dispatch_gate_in(
     }
     let input = v.get("tool_input")?;
     let swarm_action = tool.trim().eq_ignore_ascii_case("swarm").then(|| {
-        input
-            .get("action")
-            .and_then(Value::as_str)
-            .map(|s| unquote_json_str(s).to_ascii_lowercase())
+        find_input_str_ci(input, &["action"])
+            .map(|s| s.to_ascii_lowercase())
             .filter(|s| !s.is_empty())
     });
     if let Some(Some(act)) = swarm_action {
@@ -298,17 +414,16 @@ pub fn check_dispatch_gate_in(
             return None;
         }
     }
-    let role_hint = ["subagent_type", "agent_type", "agentType", "role", "name"]
-        .iter()
-        .find_map(|k| input.get(k).and_then(Value::as_str))
-        .map(unquote_json_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_default();
-    if role_hint.is_empty() || !is_critic_role(cfg, &role_hint) {
+    let role_hints = all_input_strs_ci(
+        input,
+        &["subagent_type", "agent_type", "type_name", "role", "name"],
+    );
+    let prompt = dispatch_prompt_text(input);
+    let explicit_critic = role_hints.iter().any(|h| is_critic_role(cfg, h));
+    if !explicit_critic && !prompt_looks_like_diff_review(&prompt) {
         return None;
     }
-    let prompt = dispatch_prompt_text(input);
-    check_verdict_text(cfg, project, harness, v, &prompt, now, run)
+    check_verdict_text_or_head(cfg, project, harness, v, &prompt, explicit_critic, now, run)
         .map(|red| red_block_message(&red))
 }
 

@@ -25,18 +25,21 @@ use std::time::Duration;
 pub const HUB: &str = "hub";
 
 /// The edit/delete/patch tools the gate checks (Claude Code & AGY names).
-pub const GATE_TOOLS: [&str; 7] = [
+pub const GATE_TOOLS: [&str; 10] = [
     "Write",
     "Edit",
     "MultiEdit",
     "NotebookEdit",
     "delete_file",
     "remove_file",
+    "move_file",
+    "rename_file",
+    "copy_file",
     "apply_patch",
 ];
 
 /// The `install` matcher for Claude Code's `PreToolUse` entry.
-pub const GATE_MATCHER: &str = "Write|Edit|MultiEdit|NotebookEdit|Bash|Agent|Task|SendMessage|mcp__mem-harness__harness_measure|mcp__mem-harness__harness_call|mcp__mem-harness__legatus_.*|delete_file|remove_file|apply_patch";
+pub const GATE_MATCHER: &str = "Write|Edit|MultiEdit|NotebookEdit|Bash|Agent|Task|SendMessage|mcp__mem-harness__harness_measure|mcp__mem-harness__harness_call|mcp__mem-harness__legatus_.*|mcp__mem-harness__bilanx_run|mcp__mem-harness__bilanx_replay|mcp__mem-harness__praxis_oracle|delete_file|remove_file|move_file|rename_file|copy_file|apply_patch";
 
 /// The first CoordinationHub with `gate`, `plan` and the seal tools.
 pub const SINCE: &str = "1.5.0";
@@ -219,8 +222,8 @@ pub fn gate_with_harness(
     // 1b. Unwrap nested MCP wrapper calls fail-closed (depth > 3 denied) and
     //     never let a sub-agent call lead-only tools (`harness_measure`, `legatus_*`),
     //     whether directly or wrapped via `harness_call` / `call_mcp_tool` (`MR2-L-2`).
-    let unwrapped_bare = match crate::gates::unwrap_tool_call_checked(&v) {
-        Ok((bare, _)) => bare,
+    let (unwrapped_bare, unwrapped_args) = match crate::gates::unwrap_tool_call_checked(&v) {
+        Ok(pair) => pair,
         Err(reason) => return deny(&reason),
     };
     if is_subagent {
@@ -233,6 +236,28 @@ pub fn gate_with_harness(
             return deny(&format!(
                 "{unwrapped_bare} is strictly lead-only and cannot be invoked by a sub-agent."
             ));
+        }
+    }
+    if matches!(unwrapped_bare.as_str(), "bilanx_run" | "bilanx_replay") {
+        let cwd = v.get("cwd").and_then(Value::as_str).unwrap_or("").trim();
+        if let Some(ref b_args) = unwrapped_args {
+            if let Some(reason) = bilanx_cmd_denial(
+                cfg,
+                project,
+                Path::new(cwd),
+                b_args,
+                harness,
+                is_subagent,
+            ) {
+                return deny(&reason);
+            }
+        }
+    }
+    if unwrapped_bare == "praxis_oracle" {
+        if let Some(ref p_args) = unwrapped_args {
+            if let Some(reason) = praxis_oracle_cmd_denial(p_args) {
+                return deny(&reason);
+            }
         }
     }
     let norm_tool = crate::gates::normalize_tool_name(&tool);
@@ -270,6 +295,9 @@ pub fn gate_with_harness(
             | "multi_replace_file_content"
             | "delete_file"
             | "remove_file"
+            | "move_file"
+            | "rename_file"
+            | "copy_file"
             | "apply_patch"
             | "multi_edit"
             | "notebook_edit"
@@ -333,6 +361,10 @@ pub fn gate_with_harness(
                     ));
                 }
             }
+        }
+        // 5b. Block deleting/replacing ancestor directories of protected or spec-locked files.
+        if let Some(reason) = ancestor_protection_denial(cfg, project, &root, &file) {
+            return deny(&reason);
         }
         resolved_targets.push((root, file));
     }
@@ -401,4 +433,350 @@ pub fn gate_with_harness(
         session,
         &format!("{program} gate failed: {}", first_line(&out)),
     )
+}
+
+fn ancestor_protection_denial(
+    cfg: &Config,
+    project: &Path,
+    root: &Path,
+    file: &Path,
+) -> Option<String> {
+    let rel_under = |base: &Path, target: &Path| -> Option<String> {
+        let strip = |b: &Path, t: &Path| {
+            if t == b || b.starts_with(t) {
+                return Some(".".to_string());
+            }
+            t.strip_prefix(b).ok().map(|p| {
+                let s = p.to_string_lossy().replace('\\', "/");
+                if s.is_empty() { ".".to_string() } else { s }
+            })
+        };
+        let cb = std::fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf());
+        let ct = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+        strip(base, target).or_else(|| strip(&cb, &ct))
+    };
+    for (c, base) in [(cfg, root), (cfg, project)] {
+        if let Some(rel) = rel_under(base, file) {
+            if let Some((dir, locked)) =
+                crate::protect::spec_lock::ancestor_of_protected(c, base, &rel)
+            {
+                return Some(format!(
+                    "{dir}: blocked — directory contains protected/locked path `{locked}`; ancestor directories of protected files cannot be deleted or modified autonomously."
+                ));
+            }
+        }
+    }
+    if !crate::verdict::same_path(root, project) {
+        if let Ok(repo_cfg) = Config::load(root) {
+            if let Some(rel) = rel_under(root, file) {
+                if let Some((dir, locked)) =
+                    crate::protect::spec_lock::ancestor_of_protected(&repo_cfg, root, &rel)
+                {
+                    return Some(format!(
+                        "{dir}: blocked — directory contains protected/locked path `{locked}` in {}; ancestor directories of protected files cannot be deleted or modified autonomously.",
+                        root.display()
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn bilanx_cmd_denial(
+    cfg: &Config,
+    project: &Path,
+    cwd: &Path,
+    args: &Value,
+    harness: Option<&Path>,
+    is_subagent: bool,
+) -> Option<String> {
+    let obj = args.as_object()?;
+    for key in ["ref_cmd", "target_cmd"] {
+        let val = obj
+            .iter()
+            .find(|(k, _)| {
+                k.eq_ignore_ascii_case(key)
+                    || crate::gates::normalize_tool_name(k) == key
+            })
+            .map(|(_, v)| v);
+        let Some(v) = val else { continue };
+        let (first_tok, full_cmd): (String, String) = match v {
+            Value::Str(s) => {
+                let t = s.trim();
+                let first = t.split_whitespace().next().unwrap_or("").to_string();
+                (first, t.to_string())
+            }
+            Value::Array(items) => {
+                let strs: Vec<String> = items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect();
+                let first = strs.first().cloned().unwrap_or_default();
+                let joined = strs
+                    .iter()
+                    .map(|a| {
+                        if a.chars().any(char::is_whitespace) {
+                            format!("'{}'", a.replace('\'', "'\\''"))
+                        } else {
+                            a.clone()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                (first, joined)
+            }
+            _ => continue,
+        };
+        let is_banned_stem = |raw_tok: &str| -> bool {
+            let norm = raw_tok.replace('\\', "/");
+            let base = norm.rsplit('/').next().unwrap_or(&norm).to_ascii_lowercase();
+            let stem = base
+                .strip_suffix(".exe")
+                .or_else(|| base.strip_suffix(".cmd"))
+                .or_else(|| base.strip_suffix(".bat"))
+                .or_else(|| base.strip_suffix(".com"))
+                .unwrap_or(&base);
+            matches!(
+                stem,
+                "sh" | "bash"
+                    | "zsh"
+                    | "dash"
+                    | "ksh"
+                    | "csh"
+                    | "tcsh"
+                    | "fish"
+                    | "cmd"
+                    | "powershell"
+                    | "pwsh"
+                    | "python"
+                    | "python3"
+                    | "python2"
+                    | "node"
+                    | "deno"
+                    | "bun"
+                    | "ruby"
+                    | "perl"
+                    | "php"
+                    | "osascript"
+                    | "swift"
+                    | "awk"
+                    | "gawk"
+                    | "mawk"
+                    | "nawk"
+                    | "sed"
+                    | "gsed"
+                    | "find"
+                    | "tee"
+                    | "sqlite3"
+                    | "env"
+                    | "sudo"
+                    | "su"
+                    | "xargs"
+                    | "script"
+                    | "arch"
+                    | "nice"
+                    | "nohup"
+                    | "caffeinate"
+                    | "xcrun"
+                    | "timeout"
+                    | "make"
+                    | "open"
+                    | "launchctl"
+                    | "rm"
+                    | "rmdir"
+                    | "mv"
+                    | "cp"
+                    | "dd"
+                    | "ln"
+                    | "unlink"
+                    | "chmod"
+                    | "chown"
+                    | "curl"
+                    | "wget"
+                    | "ditto"
+                    | "tar"
+                    | "rsync"
+                    | "git"
+                    | "ssh"
+                    | "ssh-keygen"
+                    | "sigillum"
+                    | "legatus"
+                    | "mem-harness"
+                    | "adsertio"
+                    | "fabrica"
+                    | "praxis"
+                    | "praxis-mcp"
+                    | "bilanx"
+                    | "bilanx-mcp"
+                    | "chisel"
+                    | "chisel-mcp"
+                    | "certum"
+                    | "limes"
+                    | "trammel"
+                    | "probatio"
+                    | "relatum"
+                    | "libellus"
+                    | "mnema"
+                    | "atlas"
+                    | "stele-context"
+                    | "wikifier"
+                    | "vigil"
+                    | "lua"
+                    | "tclsh"
+                    | "wish"
+                    | "expect"
+            ) || is_versioned_stem(stem, "python")
+                || is_versioned_stem(stem, "perl")
+                || is_versioned_stem(stem, "ruby")
+                || is_versioned_stem(stem, "php")
+                || is_versioned_stem(stem, "lua")
+                || is_versioned_stem(stem, "bash")
+                || is_versioned_stem(stem, "zsh")
+                || is_versioned_stem(stem, "tclsh")
+        };
+        let resolved_target: Option<std::path::PathBuf> = {
+            let p = Path::new(&first_tok);
+            let candidate = if p.is_absolute() {
+                Some(p.to_path_buf())
+            } else if p.components().count() > 1 {
+                let base_dir = if !cwd.as_os_str().is_empty() { cwd } else { project };
+                Some(base_dir.join(p))
+            } else {
+                std::env::var_os("PATH").and_then(|pv| {
+                    std::env::split_paths(&pv)
+                        .map(|d| d.join(&first_tok))
+                        .find(|cand| cand.is_file())
+                })
+            };
+            candidate.and_then(|c| std::fs::canonicalize(c).ok())
+        };
+        let shebang_banned = resolved_target
+            .as_deref()
+            .and_then(shebang_interpreter)
+            .is_some_and(|interp| {
+                is_banned_stem(&interp)
+                    || std::fs::canonicalize(&interp)
+                        .ok()
+                        .and_then(|c| c.to_str().map(str::to_string))
+                        .is_some_and(|s| is_banned_stem(&s))
+            });
+        if is_banned_stem(&first_tok)
+            || resolved_target
+                .as_deref()
+                .and_then(|c| c.to_str())
+                .is_some_and(is_banned_stem)
+            || shebang_banned
+        {
+            return Some(format!(
+                "bilanx `{key}` cannot execute shell, interpreter, script, or admin binary `{first_tok}` over MCP."
+            ));
+        }
+        if !full_cmd.is_empty() {
+            if let Some(reason) = crate::protect::shell_command_denial_for(
+                cfg,
+                project,
+                cwd,
+                &full_cmd,
+                harness,
+                is_subagent,
+            ) {
+                return Some(reason);
+            }
+        }
+    }
+    None
+}
+
+fn is_versioned_stem(stem: &str, prefix: &str) -> bool {
+    let Some(rest) = stem.strip_prefix(prefix) else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest.as_bytes()[0].is_ascii_digit()
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b'.' || b == b'-')
+}
+
+fn shebang_interpreter(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = [0u8; 256];
+    let n = file.read(&mut buf).ok()?;
+    if n < 2 || &buf[..2] != b"#!" {
+        return None;
+    }
+    let line = std::str::from_utf8(&buf[2..n])
+        .ok()?
+        .lines()
+        .next()?
+        .trim();
+    let mut parts = line.split_whitespace();
+    let first = parts.next()?;
+    let first_base = first.rsplit('/').next().unwrap_or(first);
+    if first_base.eq_ignore_ascii_case("env") {
+        for tok in parts {
+            if tok.starts_with('-') || tok.contains('=') {
+                continue;
+            }
+            return Some(tok.to_string());
+        }
+        return Some("env".to_string());
+    }
+    Some(first.to_string())
+}
+
+fn praxis_oracle_cmd_denial(args: &Value) -> Option<String> {
+    fn value_has_bespoke_oracle_cmd(v: &Value, depth: usize) -> bool {
+        if depth > 6 {
+            return false;
+        }
+        match v {
+            Value::Object(pairs) => {
+                for (k, val) in pairs {
+                    let norm = crate::gates::normalize_tool_name(k);
+                    if matches!(norm.as_str(), "oracle_cmd" | "command_probe") {
+                        let non_empty = match val {
+                            Value::Str(s) => !s.trim().is_empty(),
+                            Value::Array(a) => !a.is_empty(),
+                            Value::Object(o) => !o.is_empty(),
+                            Value::Bool(b) => *b,
+                            _ => false,
+                        };
+                        if non_empty {
+                            return true;
+                        }
+                    }
+                    if norm == "kind"
+                        && val
+                            .as_str()
+                            .is_some_and(|s| s.eq_ignore_ascii_case("command_probe"))
+                    {
+                        return true;
+                    }
+                    if value_has_bespoke_oracle_cmd(val, depth + 1) {
+                        return true;
+                    }
+                }
+                false
+            }
+            Value::Array(items) => items
+                .iter()
+                .any(|item| value_has_bespoke_oracle_cmd(item, depth + 1)),
+            _ => false,
+        }
+    }
+    if value_has_bespoke_oracle_cmd(args, 0) {
+        return Some(
+            "praxis_oracle refuses bespoke `command_probe` / `oracle_cmd` execution over MCP; run `praxis oracle` via CLI instead."
+                .into(),
+        );
+    }
+    None
 }

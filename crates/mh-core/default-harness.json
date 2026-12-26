@@ -112,6 +112,7 @@
     {
       "name": "probatio",
       "kind": "stdio-mcp",
+      "storage": { "kind": "cache", "env": "PROBATIO_CACHE_DIR" },
       "ready": { "command": ["probatio", "ready", "--json"], "since": "0.10.0" },
       "command": "probatio",
       "args": ["mcp"],
@@ -547,7 +548,7 @@
         "- Compose each subagent from an immutable Role Kernel plus Relatum DomainPack IDs via {relatum_get} <id>#<slug>.",
         "- Closed-World Seam Waves: freeze & commit Wave K-1 self-indexed seam handoffs (.swarmwork/handoffs/<seam>.md with top-of-file H2 #L<start>-L<end> index) before fanning out Wave K; enforce pairwise-disjoint write_set scopes via {hub_validate_wave}, keep production writers separate from test writers, and relay NEEDS_SCOPE_EXPANSION / NEEDS_USER_DECISION blocks cleanly.",
         "- Short-circuit critic dispatch while the reviewer gate for that diff is red (added suppressions in {chisel_diff_impact} or P0 violations in {chisel_runner_gate}).",
-        "- Zero-Reuse Failed-Agent Ratchet (Gen 1 -> Gen 2 -> SPLIT): any failed/errored agent is terminated and NEVER resumed (resumes permitted strictly on the 4-item Succeeded-Only Allowlist); cap surgical in-place remediation at <=2 rounds with fresh writers, apply the 3-Question Stagnation Breaker to hard-block Gen 3 (force SPLIT or debugger), check user hunks before path-scoped rollback ({trammel_rollback_step}), and seed Gen 2 with a concise FailureCapsule.",
+        "- Zero-Reuse Failed-Agent Ratchet (Gen 1 -> Gen 2 -> SPLIT): any failed/errored agent is terminated and NEVER resumed (resumes permitted strictly on the 4-item Succeeded-Only Allowlist); cap surgical in-place remediation at <=2 rounds with fresh writers, apply the 3-Question Stagnation Breaker to hard-block Gen 3 (force SPLIT or debugger), check user hunks before path-scoped rollback, and seed Gen 2 with a concise FailureCapsule.",
         "- Four-Lens Anti-Sycophancy Adjudication & Zero Ignored P2s: vet every candidate finding against 4 primary-source questions (true at file:line? improves correctness vs churn? breaks callers/callees? fixes root cause?) before editing; bound meta-review to <=Degree 2; deploy 3-Lens Verification Council (verify_tracer, verify_breaker, verify_simplifier -> VERIFIED_SOUND | VERIFIED_WITH_RISKS | FAULTS_FOUND) on high-risk R2 waves; require every ratified P2 to reach resolved, disproven, or human-authorized deferred_approved before KEEP.",
         "- 2-Phase Atomic Stage 4 KEEP Barrier: complete Phase 1 path-targeted commit + staged secret scan + direct commit-time signing (preserving .git/index on timeout) and verify HEAD advanced BEFORE running Phase 2 parallel store curation ({mnema_remember}, {wikifier_record_change}) and global plugin SHA-256 parity check; never start mutating Wave K+1 while Wave K is uncommitted.",
         "- Track the queue in {libellus_board}, state in {libellus_note} kind=context, and shared rules in {relatum_new}."
@@ -707,7 +708,7 @@
         "A delivery arrives -> {sigillum_verify_manifest} (first step: verify the manifest or SHA256SUMS before using the files)",
         "Before sending a brief -> harness_lint_brief (what the brief makes the agent read); name the lane's exact test batch (no workspace-wide run and no gate unless asked)",
         "A decision made -> {relatum_new} (later briefs cite the id instead of pasting it)",
-        "A lane fails or times out -> mark subagent DISPOSED (never resume); roll back path-scoped edits via {trammel_rollback_step} and spawn fresh Gen-2 with FailureCapsule",
+        "A lane fails or times out -> mark subagent DISPOSED (never resume); perform path-scoped rollback and spawn fresh Gen-2 with FailureCapsule",
         "A lane hands back -> {adsertio_view} tag=<lane>; read the Untested line; {hub_get_hand_backs}",
         "Your state changed (an approval, a plan, what comes next) -> {libellus_note} kind=context (the one current state: writing it retires the older)",
         "A lane goes to review -> if the reviewer gate for that diff is red, fix the suppressions first (or ask the owner to waive via `mem-harness gate waive`); when green, give the reviewer the reviewer line of `mem-harness read-only-tools` (it adds the seeded-fault tools) and the review template: {probatio_seed_faults} / {probatio_mutate_diff} {worktree_root, since: \"<base>...HEAD\", targetDir} for the lane, not seeds by hand",

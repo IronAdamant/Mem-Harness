@@ -79,10 +79,29 @@ fn extract_patch_body_paths(patch: &str, out: &mut Vec<String>) {
             .or_else(|| t.strip_prefix("*** Delete File:"))
             .or_else(|| t.strip_prefix("*** Add File:"))
             .or_else(|| t.strip_prefix("*** Move to:"))
+            .or_else(|| t.strip_prefix("rename from "))
+            .or_else(|| t.strip_prefix("rename to "))
+            .or_else(|| t.strip_prefix("copy from "))
+            .or_else(|| t.strip_prefix("copy to "))
         {
             (Some(r), false)
         } else if let Some(r) = t.strip_prefix("+++ ").or_else(|| t.strip_prefix("--- ")) {
             (Some(r), true)
+        } else if let Some(rest) = t.strip_prefix("diff --git ") {
+            for tok in rest.split_whitespace() {
+                let clean = tok
+                    .trim_matches('"')
+                    .strip_prefix("a/")
+                    .or_else(|| tok.trim_matches('"').strip_prefix("b/"))
+                    .unwrap_or(tok.trim_matches('"'));
+                if !clean.is_empty() && clean != "/dev/null" {
+                    let expanded = expand_tilde(clean);
+                    if !out.contains(&expanded) {
+                        out.push(expanded);
+                    }
+                }
+            }
+            (None, false)
         } else {
             (None, false)
         };
@@ -125,10 +144,34 @@ pub(super) fn extract_edit_paths(tool: &str, input: Option<&Value>) -> Vec<Strin
         "absolutepath",
         "target_file",
         "targetfile",
+        "source",
+        "src",
+        "destination",
+        "dest",
+        "dst",
+        "old_path",
+        "oldpath",
+        "new_path",
+        "newpath",
+        "from",
+        "to",
     ];
-    if let Some(s) = find_arg_ci(input, KEYS) {
-        push_unique_path(s, &mut paths);
-    }
+    let collect_all_path_keys = |obj_val: Option<&Value>, out: &mut Vec<String>| {
+        let Some(pairs) = obj_val.and_then(Value::as_object) else {
+            return;
+        };
+        for (k, val) in pairs {
+            let kn = crate::gates::normalize_tool_name(k);
+            if KEYS.iter().any(|want| {
+                k.eq_ignore_ascii_case(want) || kn == crate::gates::normalize_tool_name(want)
+            }) {
+                if let Some(s) = val.as_str() {
+                    push_unique_path(s, out);
+                }
+            }
+        }
+    };
+    collect_all_path_keys(input, &mut paths);
     // C2-RT-7: inspect per-item `edits[].file_path` / `filePath` / `path` on MultiEdit
     // and multi-file edit tools (handling stringified JSON edit items as well).
     if let Some(pairs) = input.and_then(Value::as_object) {
@@ -150,9 +193,7 @@ pub(super) fn extract_edit_paths(tool: &str, input: Option<&Value>) -> Vec<Strin
                     for item in &items {
                         let resolved = crate::gates::parse_tool_args_object(Some(item)).ok();
                         let obj_ref = resolved.as_ref().or(Some(item));
-                        if let Some(s) = find_arg_ci(obj_ref, KEYS) {
-                            push_unique_path(s, &mut paths);
-                        }
+                        collect_all_path_keys(obj_ref, &mut paths);
                     }
                 }
             }

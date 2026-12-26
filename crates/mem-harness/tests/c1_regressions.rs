@@ -309,6 +309,11 @@ fn c1_cb3_e2e11_doctor_fails_on_corrupt_ledger_and_warns_on_omitted_builtins() {
             "#!/bin/sh\nif [ \"$1\" = \"ready\" ]; then\n  echo '{\"ready\":false,\"health\":\"ERROR\",\"state\":\"error\",\"summary\":\"Ledger error: invalid json at line 1; local-model=UNSUPPORTED_ENV\"}'\n  exit 1\nfi\nexit 1\n",
         )
         .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         p
     };
     let fake_cmd = fake_bin.to_string_lossy().replace('\\', "\\\\");

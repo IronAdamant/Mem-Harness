@@ -241,6 +241,7 @@ pub(super) fn robocopy_extra_paths(args: &[Tok]) -> Vec<String> {
 
 pub(super) enum DirChange {
     Cd(String),
+    OldPwd,
     Pushd(String),
     Popd,
 }
@@ -257,6 +258,9 @@ pub(super) fn dir_change(seg: &Segment) -> Option<DirChange> {
     }
     for tok in &seg.tokens[ci + 1..] {
         let t = tok.text.trim();
+        if t == "-" && !is_push {
+            return Some(DirChange::OldPwd);
+        }
         if t.is_empty()
             || t.eq_ignore_ascii_case("/d")
             || t.eq_ignore_ascii_case("-path")
@@ -270,6 +274,9 @@ pub(super) fn dir_change(seg: &Segment) -> Option<DirChange> {
         } else {
             DirChange::Cd(t.to_string())
         });
+    }
+    if !is_push {
+        return Some(DirChange::Cd("~".to_string()));
     }
     None
 }
@@ -295,6 +302,14 @@ pub(super) fn token_path_value(tok: &Tok) -> Option<String> {
         if let Some((_, rhs)) = raw.split_once(':') {
             let v = rhs.trim();
             return (!v.is_empty()).then(|| expand_home_prefix(v));
+        }
+        // Handle attached short output flags like `curl -o.sigillum/spec-lock.manifest` or `wget -Opath`.
+        if let Some(rest) = raw
+            .strip_prefix("-o")
+            .or_else(|| raw.strip_prefix("-O"))
+            .filter(|s| !s.is_empty() && !s.starts_with('-'))
+        {
+            return Some(expand_home_prefix(rest));
         }
         return None;
     }

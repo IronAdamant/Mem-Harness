@@ -134,6 +134,7 @@ fn launch_adds_the_store_by_variable_or_flag() {
             "STELE_CONTEXT_STORAGE_DIR",
             "CHISEL_STORAGE_DIR",
             "TRAMMEL_DB_PATH",
+            "PROBATIO_CACHE_DIR",
             "ATLAS_DIR",
             "PRAXIS_DIR",
             "CERTUM_CACHE_DIR",

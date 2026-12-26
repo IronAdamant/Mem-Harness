@@ -221,8 +221,52 @@ pub(super) fn segment_is_write(seg: &Segment) -> bool {
         "dd",
         "install",
         "touch",
+        "unlink",
+        "ditto",
+        "cpio",
+        "pax",
+        "bsdtar",
+        "ed",
+        "ex",
+        "sponge",
+        "shred",
+        "sqlite3",
+        "plutil",
+        "chflags",
+        "xattr",
+        "grm",
+        "gmv",
+        "gcp",
+        "gsed",
+        "gtar",
+        "gdd",
+        "gln",
+        "ginstall",
+        "gtouch",
+        "gtruncate",
     ];
+    let is_http_file_write = (stem == "curl"
+        && args.iter().any(|t| {
+            let s = t.text.trim();
+            matches!(s, "-o" | "--output" | "-O" | "--remote-name")
+                || s.starts_with("-o")
+                || s.starts_with("--output=")
+        }))
+        || (stem == "wget"
+            && args.iter().any(|t| {
+                let s = t.text.trim();
+                matches!(s, "-O" | "--output-document")
+                    || s.starts_with("-O")
+                    || s.starts_with("--output-document=")
+            }));
+    let is_sort_output = stem == "sort"
+        && args.iter().any(|t| {
+            let s = t.text.trim();
+            matches!(s, "-o" | "--output") || s.starts_with("-o") || s.starts_with("--output=")
+        });
     if WRITE_CMDS.contains(&stem.as_str())
+        || is_http_file_write
+        || is_sort_output
         || is_inplace_editor_write(&stem, args)
         || is_archive_or_patch_write(&stem, args)
         || (stem == "find" && find_delete_targets(args).is_some())
@@ -267,6 +311,17 @@ pub(super) fn segment_is_dir_mutation(raw_cmd: &str, stem: &str, args: &[Tok]) -
     {
         return true;
     }
+    if matches!(stem, "cp" | "gcp")
+        && args.iter().take_while(|t| t.text != "--").any(|t| {
+            let s = t.text.as_str();
+            matches!(s, "--recursive" | "--archive")
+                || (s.starts_with('-')
+                    && !s.starts_with("--")
+                    && (s[1..].contains('r') || s[1..].contains('R') || s[1..].contains('a')))
+        })
+    {
+        return true;
+    }
     if matches!(
         stem,
         "mv" | "move"
@@ -283,6 +338,11 @@ pub(super) fn segment_is_dir_mutation(raw_cmd: &str, stem: &str, args: &[Tok]) -
             | "erase"
             | "ri"
             | "remove-item"
+            | "unlink"
+            | "ditto"
+            | "shred"
+            | "grm"
+            | "gmv"
             | "robocopy"
             | "xcopy"
             | "rsync"
@@ -300,6 +360,12 @@ pub(super) fn segment_is_dir_mutation(raw_cmd: &str, stem: &str, args: &[Tok]) -
                     | "checkout-index"
                     | "read-tree"
                     | "restore"
+                    | "stash"
+                    | "am"
+                    | "revert"
+                    | "merge"
+                    | "rebase"
+                    | "cherry-pick"
             )
         })
 }

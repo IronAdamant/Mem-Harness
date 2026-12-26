@@ -69,12 +69,17 @@ fn is_os_system_norm(norm_lower: &str) -> bool {
         }
     }
     // Unix / macOS OS system directories (never blocking `/tmp` or `/var/folders`).
+    let unix_norm = norm_lower
+        .strip_prefix("/system/volumes/data")
+        .filter(|rest| rest.starts_with('/'))
+        .unwrap_or(norm_lower);
     const UNIX_SYS_DIRS: &[&str] = &[
         "/etc",
         "/private/etc",
         "/usr",
         "/system",
         "/library",
+        "/applications",
         "/bin",
         "/sbin",
         "/lib",
@@ -84,9 +89,20 @@ fn is_os_system_norm(norm_lower: &str) -> bool {
         "/proc",
         "/sys",
     ];
-    UNIX_SYS_DIRS
-        .iter()
-        .any(|d| matches_dir_or_child(norm_lower, d))
+    const UNIX_EXACT_DIRS: &[&str] = &[
+        "/users",
+        "/home",
+        "/volumes",
+        "/private",
+        "/var",
+        "/private/var",
+        "/var/root",
+        "/private/var/root",
+    ];
+    UNIX_EXACT_DIRS.contains(&unix_norm)
+        || UNIX_SYS_DIRS
+            .iter()
+            .any(|d| matches_dir_or_child(unix_norm, d))
 }
 
 /// Lexically collapse `.` and `..` components so relative traversals like

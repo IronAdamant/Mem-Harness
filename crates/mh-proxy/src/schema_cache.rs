@@ -188,6 +188,11 @@ mod tests {
         });
         std::fs::create_dir_all(&base).unwrap();
         std::fs::write(&fake_bin, b"v1-binary").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
 
         let mut cfg = Config::builtin();
         cfg.backends.retain(|b| b.name == "stele");
@@ -246,6 +251,11 @@ mod tests {
         std::fs::create_dir_all(&repo1).unwrap();
         std::fs::create_dir_all(&repo2).unwrap();
         std::fs::write(&fake_bin, b"v1-cross-repo-bin").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
 
         let mut cfg = Config::builtin();
         for b in &mut cfg.backends {

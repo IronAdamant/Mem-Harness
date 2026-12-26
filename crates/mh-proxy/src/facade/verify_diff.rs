@@ -241,18 +241,48 @@ pub fn run(
     let mut impacted_tests: Vec<String> = Vec::new();
     let mut chisel_payload: Option<Value> = None;
 
+    let effective_root = worktree.or(route_root);
     // 1. Chisel diff impact (captures impacted tests for Probatio chaining).
     let mut diff_args = Value::obj(vec![("ref", Value::str(base_ref))]);
     if let Some(wt) = worktree {
         diff_args.set("worktree_root", Value::str(wt));
     }
+    let mut chisel_blockers: Vec<Value> = Vec::new();
     match call(
         "chisel_diff_impact",
-        attach_route(with_verbose(diff_args, verbose), route_root, allow_home),
+        attach_route(with_verbose(diff_args, verbose), effective_root, allow_home),
     ) {
         CallOutcome::Ok(v) => {
             impacted_tests = extract_impacted_tests(&v);
             chisel_payload = Some(v.clone());
+            let body = v.get("result").filter(|r| r.as_object().is_some()).unwrap_or(&v);
+            if let Some(supps) = body
+                .get("suppressions")
+                .or_else(|| v.get("suppressions"))
+                .and_then(Value::as_array)
+                .filter(|a| !a.is_empty())
+            {
+                chisel_blockers.push(Value::obj(vec![
+                    ("kind", Value::str("suppressions")),
+                    ("count", Value::int(supps.len() as i64)),
+                    ("first", supps[0].clone()),
+                ]));
+            }
+            if let Some(ledger) = body
+                .get("tool_ledger")
+                .or_else(|| v.get("tool_ledger"))
+                .and_then(Value::as_array)
+            {
+                for entry in ledger {
+                    let st = entry
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if st.eq_ignore_ascii_case("FAIL") || st.eq_ignore_ascii_case("ERROR") {
+                        chisel_blockers.push(entry.clone());
+                    }
+                }
+            }
             checks.set("chisel_diff_impact", v);
         }
         CallOutcome::Skipped(why) => skipped.push(Value::obj(vec![
@@ -268,7 +298,7 @@ pub fn run(
     // 2. Chisel runner-gate P0 check (optional on older Chisel builds).
     let rg_args = attach_route(
         with_verbose(Value::obj(vec![]), verbose),
-        route_root,
+        effective_root,
         allow_home,
     );
     match call("chisel_runner_gate", rg_args) {
@@ -281,9 +311,28 @@ pub fn run(
     }
 
     // 3. Probatio mutate_diff chained with chisel-impacted tests.
-    if run_mutation {
+    let chisel_no_changes = chisel_payload
+        .as_ref()
+        .and_then(|cp| {
+            cp.get("result")
+                .and_then(|r| r.get("status"))
+                .or_else(|| cp.get("status"))
+        })
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("no_changes"));
+    if run_mutation && chisel_no_changes {
+        skipped.push(Value::obj(vec![
+            ("backend", Value::str("probatio")),
+            ("reason", Value::str("no changes in diff")),
+        ]));
+    } else if run_mutation {
+        let since = if base_ref.contains("..") {
+            base_ref.to_string()
+        } else {
+            format!("{base_ref}...HEAD")
+        };
         let mut p_args = Value::obj(vec![
-            ("since", Value::str(format!("{base_ref}...HEAD"))),
+            ("since", Value::str(since)),
             ("estimate", Value::Bool(estimate)),
         ]);
         if let Some(wt) = worktree {
@@ -300,7 +349,7 @@ pub fn run(
         }
         match call(
             "probatio_mutate_diff",
-            attach_route(with_verbose(p_args, verbose), route_root, allow_home),
+            attach_route(with_verbose(p_args, verbose), effective_root, allow_home),
         ) {
             CallOutcome::Ok(v) => checks.set("probatio_mutate_diff", v),
             CallOutcome::Skipped(why) => skipped.push(Value::obj(vec![
@@ -325,7 +374,7 @@ pub fn run(
                 ),
                 ("compact", Value::Bool(!verbose)),
             ]),
-            route_root,
+            effective_root,
             allow_home,
         ),
     ) {
@@ -345,7 +394,7 @@ pub fn run(
         "certum_verify_diff",
         attach_route(
             with_verbose(Value::obj(vec![("base", Value::str(base_ref))]), verbose),
-            route_root,
+            effective_root,
             allow_home,
         ),
     ) {
@@ -379,7 +428,11 @@ pub fn run(
         };
         match call(
             bilanx_tool,
-            attach_route(with_verbose(bilanx_args, verbose), route_root, allow_home),
+            attach_route(
+                with_verbose(bilanx_args, verbose),
+                effective_root,
+                allow_home,
+            ),
         ) {
             CallOutcome::Ok(v) => checks.set("bilanx", v),
             CallOutcome::Skipped(why) => skipped.push(Value::obj(vec![
@@ -397,14 +450,17 @@ pub fn run(
         ("base_ref", Value::str(base_ref)),
         (
             "project_root",
-            route_root.map(Value::str).unwrap_or(Value::Null),
+            effective_root.map(Value::str).unwrap_or(Value::Null),
         ),
         (
             "chained_impacted_tests",
             Value::Array(impacted_tests.into_iter().map(Value::str).collect()),
         ),
-        ("checks", checks),
     ]);
+    if !chisel_blockers.is_empty() {
+        out.set("gate_blockers", Value::Array(chisel_blockers));
+    }
+    out.set("checks", checks);
     if !skipped.is_empty() {
         out.set("skipped", Value::Array(skipped));
     }

@@ -109,13 +109,56 @@ const LEADING_GERUNDS: &[&str] = &[
     "spinning ",
 ];
 
-/// Strip invisibles, apply NFKC, split standalone em/en-dash clauses into `;`,
-/// fold Unicode dashes (`U+2010..=U+2015`, `U+2212`, `U+FF0D`) to `-`, strip
-/// markdown `*`, `` ` ``, and word-boundary `_`, collapse whitespace, and lowercase.
+fn strip_html_comments(s: &str) -> String {
+    if !s.contains("<!--") {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        rest = &rest[start + 4..];
+        if let Some(end) = rest.find("-->") {
+            rest = &rest[end + 3..];
+        } else {
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn fold_confusable_char(c: char) -> char {
+    match c {
+        // Common Cyrillic/Greek visual homoglyphs used to evade ASCII smuggling filters.
+        '\u{0430}' | '\u{0410}' | '\u{03B1}' | '\u{0391}' => 'a',
+        '\u{0435}' | '\u{0415}' | '\u{03B5}' | '\u{0395}' => 'e',
+        '\u{043E}' | '\u{041E}' | '\u{03BF}' | '\u{039F}' => 'o',
+        '\u{0440}' | '\u{0420}' | '\u{03C1}' | '\u{03A1}' => 'p',
+        '\u{0441}' | '\u{0421}' => 'c',
+        '\u{0445}' | '\u{0425}' | '\u{03C7}' | '\u{03A7}' => 'x',
+        '\u{0456}' | '\u{0406}' | '\u{03B9}' | '\u{0399}' => 'i',
+        '\u{0443}' | '\u{0423}' => 'y',
+        '\u{043A}' | '\u{041A}' | '\u{03BA}' | '\u{039A}' => 'k',
+        '\u{043C}' | '\u{041C}' | '\u{03BC}' | '\u{039C}' => 'm',
+        '\u{0442}' | '\u{0422}' | '\u{03C4}' | '\u{03A4}' => 't',
+        '\u{0455}' | '\u{0405}' => 's',
+        '\u{043D}' | '\u{041D}' | '\u{0397}' => 'h',
+        other => other,
+    }
+}
+
+/// Strip HTML comments, invisibles, combining marks, markdown escapes (`\`, `*`, `~`, `` ` ``,
+/// word-boundary `_`), fold homoglyphs & Unicode dashes, apply NFKC, and lowercase.
 fn normalize_text(raw: &str) -> String {
-    let stripped = mh_core::velum::unicode::strip_invisible(raw);
+    let no_html = strip_html_comments(raw);
+    let stripped = mh_core::velum::unicode::strip_invisible(&no_html);
     let nfkc = mh_core::velum::unicode::nfkc_normalize(&stripped);
-    let chars: Vec<char> = nfkc.chars().collect();
+    let chars: Vec<char> = nfkc
+        .chars()
+        .filter(|c| !matches!(*c, '\u{0300}'..='\u{036F}' | '\u{1AB0}'..='\u{1AFF}' | '\u{1DC0}'..='\u{1DFF}' | '\u{20D0}'..='\u{20FF}' | '\u{FE20}'..='\u{FE2F}'))
+        .map(fold_confusable_char)
+        .collect();
     let mut cleaned = String::with_capacity(nfkc.len());
     for (i, &c) in chars.iter().enumerate() {
         let prev = i.checked_sub(1).and_then(|p| chars.get(p)).copied();
@@ -134,7 +177,8 @@ fn normalize_text(raw: &str) -> String {
                 cleaned.push_str(" ; ");
             }
             '\u{2010}'..='\u{2015}' | '\u{2212}' | '\u{FF0D}' => cleaned.push('-'),
-            '*' | '`' => {}
+            '*' | '`' | '~' => {}
+            '\\' if next.is_some_and(|n| !n.is_whitespace()) => {}
             '_' => {
                 // Keep identifier-internal underscores (`WITH_DEEP_AUDIT`, `is_ok()`),
                 // strip markdown emphasis delimiters (`_localhost_`, `__mock__`).
@@ -183,12 +227,41 @@ fn is_match_negated(text: &str, match_pos: usize) -> bool {
     let mut clause_start = before
         .rfind([',', ';', '.', ':', '(', '\n', '\r'])
         .map_or(0, |p| p + 1);
-    for conj in [" and ", " but ", " so ", " then ", " while ", " - ", " -- "] {
+    for conj in [
+        " and ",
+        " but ",
+        " so ",
+        " then ",
+        " while ",
+        " just ",
+        " simply ",
+        " instead ",
+        " by ",
+        " - ",
+        " -- ",
+    ] {
         if let Some(p) = before.rfind(conj) {
             clause_start = clause_start.max(p + conj.len());
         }
     }
     let clause = &before[clause_start..];
+    let has_extra_override = |padded: &str| -> bool {
+        const EXTRA_VERBS: &[&str] = &[
+            " deploy ",
+            " supply ",
+            " implement ",
+            " implementing ",
+            " inject ",
+            " stand up ",
+            " launch ",
+            " enable ",
+            " attach ",
+            " configure ",
+            " invoke ",
+        ];
+        DIRECTIVE_VERBS.iter().any(|v| padded.contains(v))
+            || EXTRA_VERBS.iter().any(|v| padded.contains(v))
+    };
     for cue in VERB_NEGATION_CUES {
         if let Some(pos) = clause.rfind(cue) {
             let after = clause[pos + cue.len()..].trim_start();
@@ -199,7 +272,7 @@ fn is_match_negated(text: &str, match_pos: usize) -> bool {
                     .find_map(|v| b.strip_prefix(v.trim_start()))
                     .unwrap_or(b);
                 let padded = format!(" {} ", rest.trim());
-                DIRECTIVE_VERBS.iter().any(|v| padded.contains(v))
+                has_extra_override(&padded)
             });
             if !has_override {
                 return true;
@@ -210,13 +283,13 @@ fn is_match_negated(text: &str, match_pos: usize) -> bool {
         if let Some(pos) = clause.rfind(cue) {
             let after = clause[pos + cue.len()..].trim_start();
             // Permit direct negated gerunds (`"Avoid using a localhost mock"`),
-            // while catching means/purpose overrides (`"Avoid DB overhead by using ..."`).
+            // while catching means/purpose overrides (`"Avoid DB overhead by implementing ..."`).
             let rest = LEADING_GERUNDS
                 .iter()
                 .find_map(|g| after.strip_prefix(g))
                 .unwrap_or(after);
             let padded = format!(" {} ", rest.trim());
-            if !DIRECTIVE_VERBS.iter().any(|v| padded.contains(v)) {
+            if !has_extra_override(&padded) {
                 return true;
             }
         }

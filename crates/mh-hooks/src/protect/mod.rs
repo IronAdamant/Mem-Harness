@@ -71,14 +71,31 @@ pub(crate) fn norm_abs(p: &Path) -> String {
 }
 
 /// Resolve `file` as far as it exists on disk (including canonicalizing existing
-/// files so Windows 8.3 short names and symlinks expand to their true names).
+/// files AND iteratively following dangling symlinks so links pointing to
+/// non-existent protected targets like `.sigillum/allowlist.json` are caught).
 fn resolve_file(project: &Path, file: &Path) -> PathBuf {
-    let joined = if file.is_absolute() {
+    let mut cur = if file.is_absolute() {
         file.to_path_buf()
     } else {
         project.join(file)
     };
-    mh_core::project::file_root_with(&joined, project, project, false).1
+    for _ in 0..16 {
+        let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+            break;
+        };
+        if !meta.file_type().is_symlink() {
+            break;
+        }
+        let Ok(target) = std::fs::read_link(&cur) else {
+            break;
+        };
+        cur = if target.is_absolute() {
+            target
+        } else {
+            cur.parent().unwrap_or(project).join(target)
+        };
+    }
+    mh_core::project::file_root_with(&cur, project, project, false).1
 }
 
 /// Enumerate existing files inside `project` matching `pat` (bounded depth/count)

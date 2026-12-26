@@ -75,8 +75,9 @@ fn is_trusted_suite_dir(dir: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        std::fs::symlink_metadata(dir)
-            .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink() && (m.mode() & 0o022) == 0)
+        // Reject world-writable directories (`o+w`) while permitting macOS
+        // Homebrew/admin `0o775` directories (`/opt/homebrew/bin`, `/usr/local/bin`).
+        std::fs::metadata(dir).is_ok_and(|m| m.is_dir() && (m.mode() & 0o002) == 0)
     }
     #[cfg(not(any(windows, unix)))]
     {
@@ -84,8 +85,10 @@ fn is_trusted_suite_dir(dir: &Path) -> bool {
     }
 }
 
-/// Verify a candidate suite sibling binary is a regular, non-symlink/non-reparse
-/// executable (strictly `.exe` on Windows; never `.cmd`/`.bat`/`.com`).
+/// Verify a candidate suite sibling binary is a trusted executable:
+/// - Windows: regular `.exe` file, non-symlink/non-reparse, never `.cmd`/`.bat`/`.com`.
+/// - Unix: regular executable file (following Homebrew/Nix/Stow symlinks safely),
+///   not world-writable (`o+w`), with target and parent dir outside CWD when symlinked.
 pub fn is_trusted_suite_binary(p: &Path) -> bool {
     #[cfg(windows)]
     {
@@ -104,12 +107,63 @@ pub fn is_trusted_suite_binary(p: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        std::fs::symlink_metadata(p).is_ok_and(|m| {
-            m.is_file()
-                && !m.file_type().is_symlink()
-                && (m.mode() & 0o111) != 0
-                && (m.mode() & 0o022) == 0
-        })
+        let cwd_canon = std::env::current_dir()
+            .ok()
+            .and_then(|d| std::fs::canonicalize(&d).ok());
+        let mut cur = p.to_path_buf();
+        let mut followed_symlink = false;
+        for _ in 0..16 {
+            let Some(parent) = cur.parent() else {
+                return false;
+            };
+            if !is_trusted_suite_dir(parent) {
+                return false;
+            }
+            if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+                if !is_trusted_suite_dir(&canon_parent) {
+                    return false;
+                }
+                if followed_symlink {
+                    if let Some(ref cwd) = cwd_canon {
+                        if canon_parent.starts_with(cwd) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            let Ok(lmeta) = std::fs::symlink_metadata(&cur) else {
+                return false;
+            };
+            if lmeta.file_type().is_symlink() {
+                followed_symlink = true;
+                let Ok(link_target) = std::fs::read_link(&cur) else {
+                    return false;
+                };
+                cur = if link_target.is_absolute() {
+                    link_target
+                } else {
+                    parent.join(link_target)
+                };
+                continue;
+            }
+            if followed_symlink {
+                let Ok(canon) = std::fs::canonicalize(&cur) else {
+                    return false;
+                };
+                if let Some(ref cwd) = cwd_canon {
+                    if canon.starts_with(cwd) {
+                        return false;
+                    }
+                }
+                if let Some(cp) = canon.parent() {
+                    if !is_trusted_suite_dir(cp) {
+                        return false;
+                    }
+                }
+            }
+            return lmeta.is_file() && (lmeta.mode() & 0o111) != 0 && (lmeta.mode() & 0o002) == 0;
+        }
+        false
     }
     #[cfg(not(any(windows, unix)))]
     {
@@ -186,7 +240,7 @@ pub fn find_suite_sibling(cmd: &str) -> Option<PathBuf> {
                 continue;
             }
             if let (Some(ref c), Ok(dc)) = (&cwd_canon, canonical(&dir)) {
-                if &dc == c {
+                if dc.starts_with(c) {
                     continue;
                 }
             }

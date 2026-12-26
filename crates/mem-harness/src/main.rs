@@ -212,15 +212,24 @@ pub(crate) fn natives(root: Option<&Path>, cfg: &Config) -> Vec<mh_proxy::Native
                 .get("verbose")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let target_env = brief_cfg.storage_env(&target_root);
+            let brief_cfg_ref = &brief_cfg;
+            let target_ref = &target_root;
+            let scoped_run =
+                move |prog: &str, args: &[&str], cwd: &Path, timeout: std::time::Duration| {
+                    let mut env = target_env.clone();
+                    env.extend(brief_cfg_ref.command_env(prog, target_ref));
+                    mh_hooks::run_command_env(prog, args, cwd, timeout, &env)
+                };
             let out = if markdown {
                 mh_hooks::portable_brief::build_portable_markdown_brief(
                     &brief_cfg,
                     &target_root,
                     &agent,
-                    &mh_hooks::run_command,
+                    &scoped_run,
                 )
             } else if verbose {
-                mh_hooks::compose_brief(&brief_cfg, &target_root, &agent)
+                mh_hooks::compose_brief_with(&brief_cfg, &target_root, &agent, &scoped_run)
             } else {
                 let harness = mh_core::inbox::harness_dir(&target_root);
                 mh_hooks::portable_brief::build_post_compact_brief(
@@ -228,7 +237,7 @@ pub(crate) fn natives(root: Option<&Path>, cfg: &Config) -> Vec<mh_proxy::Native
                     &target_root,
                     &agent,
                     harness.as_deref(),
-                    &mh_hooks::run_command,
+                    &scoped_run,
                 )
             };
             Ok(text_result(out))

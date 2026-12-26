@@ -218,6 +218,24 @@ impl Shared {
                 .cloned()
         };
         let mut arguments = router::filter_routing_args(&arguments, tool_def.as_ref());
+        if route.allow_home_root
+            && route
+                .project_root
+                .as_deref()
+                .is_some_and(mh_core::project::is_refused_root)
+        {
+            let schema = tool_def.as_ref().and_then(|d| d.get("inputSchema"));
+            let strict = schema
+                .and_then(|s| s.get("additionalProperties"))
+                .and_then(Value::as_bool)
+                == Some(false);
+            let declared = schema
+                .and_then(|s| s.get("properties"))
+                .is_some_and(|p| p.get("allow_home_root").is_some());
+            if !strict || declared {
+                arguments.set("allow_home_root", Value::Bool(true));
+            }
+        }
         self.fix_array_strings(name, &mut arguments);
         // For the standing faults: who the arguments name and their shape.
         let fault_agent = seals::agent_of(&arguments, "");

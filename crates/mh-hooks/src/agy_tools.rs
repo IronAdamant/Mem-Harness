@@ -130,7 +130,8 @@ pub(super) fn run_agy_pre_tool(
     } else {
         let is_patch = norm_name == "apply_patch";
         let is_multi = norm_name == "multi_edit" || norm_name == "multiedit";
-        if mapped != "Write" && mapped != "Edit" && !is_patch {
+        let is_move_like = matches!(norm_name.as_str(), "move_file" | "rename_file" | "copy_file");
+        if mapped != "Write" && mapped != "Edit" && !is_patch && !is_move_like {
             return Ok(allow_decision());
         }
         let path = extract_file_path(Some(&args));
@@ -140,6 +141,8 @@ pub(super) fn run_agy_pre_tool(
                 "apply_patch"
             } else if is_multi {
                 "MultiEdit"
+            } else if is_move_like {
+                raw_name
             } else {
                 &mapped
             }),
@@ -203,7 +206,9 @@ pub(super) fn run_agy_post_tool(
         .and_then(Value::as_str)
         .unwrap_or("");
     let mapped = map_tool_name(raw_name);
-    let path = extract_file_path(tc.and_then(|t| t.get("args")));
+    let parsed_args = crate::gates::parse_tool_args_object(tc.and_then(|t| t.get("args"))).ok();
+    let args_ref = parsed_args.as_ref().or_else(|| tc.and_then(|t| t.get("args")));
+    let path = extract_file_path(args_ref);
     if mapped == "Bash" && cfg.backend("chisel").is_some() {
         let cli = cfg
             .backend("chisel")
@@ -222,14 +227,13 @@ pub(super) fn run_agy_post_tool(
     let mut fields = base_claude_stdin(v, project);
     fields.push(("tool_name", Value::str(mapped)));
     if !path.is_empty() {
-        let mut input = tc
-            .and_then(|t| t.get("args"))
+        let mut input = args_ref
             .filter(|a| a.as_object().is_some())
             .cloned()
             .unwrap_or_else(|| Value::obj(vec![]));
         input.set("file_path", Value::str(path));
         fields.push(("tool_input", input));
-    } else if let Some(args) = tc.and_then(|t| t.get("args")).filter(|a| !a.is_null()) {
+    } else if let Some(args) = args_ref.filter(|a| !a.is_null()) {
         fields.push(("tool_input", args.clone()));
     }
     let before_resp = fields.len();

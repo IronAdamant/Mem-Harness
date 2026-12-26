@@ -25,8 +25,8 @@ use mh_json::Value;
 use std::path::{Path, PathBuf};
 
 /// PreToolUse matcher for AGY file-editing tools, deletion/patch tools, shell
-/// commands (`run_command`), and `harness_measure`/`harness_call`/`legatus_*` wrappers.
-pub const AGY_GATE_MATCHER: &str = "write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|delete_file|remove_file|apply_patch|run_command|.*harness_measure|.*harness_call|.*legatus_.*|call_mcp_tool";
+/// commands (`run_command`), and `harness_measure`/`harness_call`/`legatus_*`/`bilanx_*` wrappers.
+pub const AGY_GATE_MATCHER: &str = "write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|delete_file|remove_file|move_file|rename_file|copy_file|apply_patch|run_command|.*harness_measure|.*harness_call|.*legatus_.*|.*bilanx_(run|replay)|.*praxis_oracle|call_mcp_tool";
 
 /// PreToolUse matcher for AGY subagent dispatch/message tools (omits Claude-only `Task`, `C1-E2E-7`).
 pub const AGY_DISPATCH_MATCHER: &str =
@@ -413,6 +413,7 @@ fn run_agy_hook_inner(
                 (&["agentTranscriptPath", "agent_transcript_path"][..], "agent_transcript_path"),
                 (&["lastAssistantMessage", "last_assistant_message"], "last_assistant_message"),
                 (&["terminationReason", "termination_reason"], "termination_reason"),
+                (&["stopReason", "stop_reason"], "stop_reason"),
                 (&["continuationActive", "stop_hook_active"], "stop_hook_active"),
                 (&["failed"], "failed"),
                 (&["timedOut", "timed_out"], "timed_out"),
@@ -487,6 +488,16 @@ fn run_agy_hook_inner(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             fields.push(("stop_hook_active", Value::Bool(active)));
+            for (src, dst) in [
+                (&["terminationReason", "termination_reason"][..], "termination_reason"),
+                (&["stopReason", "stop_reason"], "stop_reason"),
+                (&["status"], "status"),
+                (&["failed"], "failed"),
+                (&["timedOut", "timed_out"], "timed_out"),
+                (&["exitCode", "exit_code"], "exit_code"),
+            ] {
+                copy_opt_field(&v, src, dst, &mut fields);
+            }
             let translated = Value::obj(fields).to_json();
             let out =
                 hook::run_hook_with_praxis(cfg, project, "stop", &translated, deps, praxis_run)?;

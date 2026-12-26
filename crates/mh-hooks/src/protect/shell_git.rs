@@ -191,7 +191,13 @@ pub(super) fn git_subcommand_and_tail(args: &[Tok]) -> Option<(String, &[Tok])> 
         let t = args[i].text.as_str();
         if matches!(
             t,
-            "-C" | "-c" | "--git-dir" | "--work-tree" | "--config-env"
+            "-C" | "-c"
+                | "--git-dir"
+                | "--work-tree"
+                | "--config-env"
+                | "--namespace"
+                | "--super-prefix"
+                | "--list-cmds"
         ) {
             i += 2;
             continue;

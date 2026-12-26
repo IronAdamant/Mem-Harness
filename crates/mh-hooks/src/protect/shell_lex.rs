@@ -437,12 +437,10 @@ pub(super) fn cmd_stem(raw: &str) -> String {
         if has_win_ext || is_known_cmd_stem(last_stem) {
             return last_stem.to_string();
         }
+        // Unconditionally strip unquoted POSIX `\` escapes in command position
+        // (`un\link`, `dit\to`, `e\d`, `os\ascript`, `swi\ft`, `fab\rica`, etc.).
         let unesc: String = low.chars().filter(|&c| c != '\\').collect();
-        let unesc_stem = strip_exec_ext(&unesc);
-        if is_known_cmd_stem(unesc_stem) {
-            return unesc_stem.to_string();
-        }
-        return last_stem.to_string();
+        return strip_exec_ext(&unesc).to_string();
     }
     strip_exec_ext(&low).to_string()
 }
@@ -466,6 +464,12 @@ pub(super) fn expand_home_prefix(raw: &str) -> String {
     };
     let h_str = h.to_string_lossy();
     let low = raw.to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "~" | "$home" | "${home}" | "$env:userprofile" | "%userprofile%"
+    ) {
+        return h_str.into_owned();
+    }
     for prefix in [
         "~/",
         "~\\",
@@ -480,6 +484,25 @@ pub(super) fn expand_home_prefix(raw: &str) -> String {
     ] {
         if low.starts_with(prefix) {
             return format!("{h_str}/{}", &raw[prefix.len()..]);
+        }
+    }
+    if let Some(after_tilde) = raw.strip_prefix('~') {
+        let (user, rest) = match after_tilde.find(['/', '\\']) {
+            Some(pos) => (&after_tilde[..pos], Some(&after_tilde[pos + 1..])),
+            None => (after_tilde, None),
+        };
+        if !user.is_empty()
+            && user
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        {
+            let home_user = h.file_name().and_then(|n| n.to_str());
+            if home_user.is_some_and(|u| u.eq_ignore_ascii_case(user)) {
+                return match rest {
+                    Some(r) => format!("{h_str}/{r}"),
+                    None => h_str.into_owned(),
+                };
+            }
         }
     }
     raw.to_string()

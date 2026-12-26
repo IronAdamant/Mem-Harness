@@ -203,16 +203,37 @@ pub fn run(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or("harness_recall requires a non-empty `query`.")?;
-    let scope = args
-        .get("scope")
-        .and_then(Value::as_str)
-        .unwrap_or("all")
-        .to_ascii_lowercase();
-    let limit = args
-        .get("limit")
-        .and_then(Value::as_i64)
-        .unwrap_or(8)
-        .clamp(1, 30) as usize;
+    let scope = match args.get("scope") {
+        None | Some(Value::Null) => "all".to_string(),
+        Some(Value::Str(s)) => {
+            let low = s.trim().to_ascii_lowercase();
+            if !matches!(
+                low.as_str(),
+                "all" | "repo" | "session" | "cross_repo" | "cross-repo" | "claims"
+            ) {
+                return Err(format!(
+                    "harness_recall: invalid `scope` '{}' (expected all | repo | session | cross_repo | claims)",
+                    s.trim()
+                ));
+            }
+            low
+        }
+        Some(_) => return Err("harness_recall: `scope` must be a string.".to_string()),
+    };
+    let limit = match args.get("limit") {
+        None | Some(Value::Null) => 8usize,
+        Some(v) => {
+            let Some(n) = v.as_i64() else {
+                return Err("harness_recall: `limit` must be a positive integer.".to_string());
+            };
+            if n < 1 {
+                return Err(format!(
+                    "harness_recall: `limit` must be >= 1 (got {n})."
+                ));
+            }
+            n.min(30) as usize
+        }
+    };
     let agent = args.get("agent").and_then(Value::as_str).unwrap_or("main");
     let verbose = args
         .get("verbose")
@@ -243,6 +264,11 @@ pub fn run(
                 ("backend", Value::str(src)),
                 ("reason", Value::str(why)),
             ])),
+            // Cold repos without `.swarmnotes/` are not an error on recall; treat as 0 hits.
+            CallOutcome::Error(why)
+                if src == "relatum"
+                    && (why.to_ascii_lowercase().contains("no .swarmnotes")
+                        || why.to_ascii_lowercase().contains("not initialized")) => {}
             // C1-CB-5: surface crashed/corrupt backend errors instead of dropping them.
             CallOutcome::Error(why) => errors.push(Value::obj(vec![
                 ("backend", Value::str(src)),

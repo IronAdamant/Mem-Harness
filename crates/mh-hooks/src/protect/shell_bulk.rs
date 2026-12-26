@@ -7,13 +7,34 @@ use super::shell_lex::{expand_home_prefix, unescape_subcmd_token, Tok};
 
 /// Detect in-place file modification flags on `sed`, `awk`/`gawk`, `perl`, and `ruby`.
 pub(super) fn is_inplace_editor_write(stem: &str, args: &[Tok]) -> bool {
+    if stem.starts_with("perl5.") || stem.starts_with("ruby") {
+        return args.iter().take_while(|t| t.text != "--").any(|t| {
+            let s = t.text.as_str();
+            if s == "-i" || s.starts_with("-i") {
+                return true;
+            }
+            if s.starts_with('-') && !s.starts_with("--") && s.len() >= 2 {
+                if let Some(i_pos) = s[1..].find('i') {
+                    return s[1..1 + i_pos]
+                        .bytes()
+                        .all(|b| matches!(b, b'p' | b'n' | b'l' | b'w' | b'a' | b'0' | b's'));
+                }
+            }
+            false
+        });
+    }
     match stem {
-        "sed" => args.iter().take_while(|t| t.text != "--").any(|t| {
+        "sed" | "gsed" => args.iter().take_while(|t| t.text != "--").any(|t| {
             let low = t.text.to_ascii_lowercase();
-            low == "-i"
+            if low == "-i"
                 || low.starts_with("-i")
                 || low == "--in-place"
                 || low.starts_with("--in-place=")
+            {
+                return true;
+            }
+            // Detect sed `w <file>` / `W <file>` write commands (e.g. `sed -n 'w .sigillum/...'`).
+            sed_script_writes_file(&t.text)
         }),
         "perl" | "ruby" => args.iter().take_while(|t| t.text != "--").any(|t| {
             let s = t.text.as_str();
@@ -98,10 +119,82 @@ fn patch_is_dry_run(args: &[Tok]) -> bool {
         .any(|t| t.text == "--dry-run")
 }
 
+fn cpio_is_extract(args: &[Tok]) -> bool {
+    args.iter().take_while(|t| t.text != "--").any(|t| {
+        let s = t.text.as_str();
+        s == "--extract"
+            || s == "--pass-through"
+            || (s.starts_with('-') && !s.starts_with("--") && (s[1..].contains('i') || s[1..].contains('p')))
+    })
+}
+
+fn pax_is_write(args: &[Tok]) -> bool {
+    args.iter().take_while(|t| t.text != "--").any(|t| {
+        let s = t.text.as_str();
+        s == "--read" || (s.starts_with('-') && !s.starts_with("--") && s[1..].contains('r'))
+    })
+}
+
+fn sed_script_writes_file(script: &str) -> bool {
+    !extract_sed_write_paths_from_script(script).is_empty()
+}
+
+fn extract_sed_write_paths_from_script(script: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for stmt in script.split([';', '\n']) {
+        let t = stmt.trim_start();
+        if let Some(rest) = t
+            .strip_prefix("w ")
+            .or_else(|| t.strip_prefix("W "))
+            .or_else(|| t.strip_prefix("w\t"))
+            .or_else(|| t.strip_prefix("W\t"))
+        {
+            let target = rest.trim();
+            if !target.is_empty() {
+                out.push(expand_home_prefix(target));
+            }
+            continue;
+        }
+        // Address or flag-prefixed write command: `1w file`, `/pat/w file`, `s/a/b/w file`.
+        let bytes = t.as_bytes();
+        for idx in 0..bytes.len() {
+            if matches!(bytes[idx], b'w' | b'W')
+                && bytes.get(idx + 1).is_some_and(|&b| b == b' ' || b == b'\t')
+                && idx > 0
+                && matches!(
+                    bytes[idx - 1],
+                    b'0'..=b'9' | b'/' | b'$' | b'}' | b' ' | b'\t' | b'g'
+                )
+            {
+                let target = t[idx + 2..].trim();
+                if !target.is_empty() {
+                    out.push(expand_home_prefix(target));
+                }
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Extract target paths written by `sed` `w <file>` / `W <file>` commands.
+pub(super) fn sed_write_targets(args: &[Tok]) -> Vec<String> {
+    let mut out = Vec::new();
+    for tok in args {
+        if tok.text == "--" {
+            break;
+        }
+        out.extend(extract_sed_write_paths_from_script(&tok.text));
+    }
+    out
+}
+
 /// Detect archive extraction or patch commands that overwrite files on disk.
 pub(super) fn is_archive_or_patch_write(stem: &str, args: &[Tok]) -> bool {
     match stem {
-        "tar" => tar_is_extract(args),
+        "tar" | "bsdtar" | "gtar" => tar_is_extract(args),
+        "cpio" => cpio_is_extract(args),
+        "pax" => pax_is_write(args),
         "unzip" => !unzip_is_readonly(args),
         "expand-archive" => true,
         "7z" | "7za" | "7zz" | "7zr" => sevenzip_is_extract(args),
@@ -115,7 +208,7 @@ pub(super) fn is_archive_or_patch_write(stem: &str, args: &[Tok]) -> bool {
 pub(super) fn archive_or_patch_targets(stem: &str, args: &[Tok]) -> Vec<String> {
     let mut out = Vec::new();
     match stem {
-        "tar" => {
+        "tar" | "bsdtar" | "gtar" => {
             let mut dir: Option<String> = None;
             let mut i = 0;
             while i < args.len() {
@@ -231,6 +324,9 @@ pub(super) fn archive_or_patch_targets(stem: &str, args: &[Tok]) -> Vec<String> 
             }
             out.push(dir.unwrap_or_else(|| ".".to_string()));
         }
+        "cpio" | "pax" => {
+            out.push(".".to_string());
+        }
         _ => {}
     }
     out
@@ -251,10 +347,13 @@ pub(super) fn git_is_write_subcommand(sub: &str, tail: &[Tok]) -> bool {
     match sub {
         "clean" => !super::shell_guards::git_clean_is_dry_run_only(tail),
         "reset" => git_reset_is_destructive(tail),
-        "checkout" | "checkout-index" | "restore" | "mv" | "rm" => true,
+        "checkout" | "checkout-index" | "restore" | "mv" | "rm" | "am" | "revert" | "merge"
+        | "rebase" | "cherry-pick" => true,
         "read-tree" => git_read_tree_mutates_worktree(tail),
         "apply" => !git_apply_is_readonly(tail),
-        "stash" => git_stash_is_mutating(tail),
+        "stash" => !tail
+            .first()
+            .is_some_and(|t| matches!(t.text.to_ascii_lowercase().as_str(), "list" | "show")),
         "branch" => git_branch_is_destructive(tail),
         "switch" => git_switch_is_force(tail),
         _ => false,
@@ -321,10 +420,7 @@ fn git_stash_is_mutating(tail: &[Tok]) -> bool {
         .iter()
         .map(|t| unescape_subcmd_token(&t.text))
         .find(|t| !t.is_empty() && !t.starts_with('-'));
-    matches!(
-        sub.as_deref(),
-        Some("pop" | "apply" | "drop" | "clear" | "branch")
-    )
+    !matches!(sub.as_deref(), Some("list" | "show"))
 }
 
 fn git_branch_is_destructive(tail: &[Tok]) -> bool {
@@ -405,6 +501,11 @@ pub(super) fn git_bulk_command_label(sub: &str, tail: &[Tok]) -> Option<&'static
         "checkout-index" if git_checkout_index_is_bulk(tail) => Some("git checkout-index"),
         "apply" if !git_apply_is_readonly(tail) => Some("git apply"),
         "stash" if git_stash_is_mutating(tail) => Some("git stash"),
+        "am" => Some("git am"),
+        "revert" => Some("git revert"),
+        "merge" => Some("git merge"),
+        "rebase" => Some("git rebase"),
+        "cherry-pick" => Some("git cherry-pick"),
         "branch" if git_branch_is_destructive(tail) => Some("git branch -D"),
         "switch" if git_switch_is_force(tail) => Some("git switch -f"),
         "restore" if git_has_pathspec_from_file(tail) => Some("git restore --pathspec-from-file"),

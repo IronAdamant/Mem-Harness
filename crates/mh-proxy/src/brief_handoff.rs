@@ -54,32 +54,94 @@ pub fn resolve_confined_path(root: &Path, raw: &str) -> Option<PathBuf> {
     Some(canon_cand)
 }
 
-/// Extract `#L<start>-L<end>` ranges from one markdown line.
-fn extract_line_ranges(line: &str) -> Vec<(usize, usize)> {
+/// Extract self-file `#L<start>-L<end>` ranges from one markdown line
+/// (skipping cross-file links such as `[Scope](other.md#L7-L8)`).
+/// Returns `Err` for malformed or negative ranges (e.g. `#L-5-L-1`, `#L1-L-5`).
+fn extract_line_ranges(line: &str) -> Vec<Result<(usize, usize), String>> {
     let mut out = Vec::new();
     let mut rest = line;
     while let Some(pos) = rest.find("#L") {
+        let prev = rest[..pos].chars().next_back();
+        let attached_to_other_file = prev.is_some_and(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | '/' | '\\' | '_' | '-')
+        });
         let after = &rest[pos + 2..];
+        if attached_to_other_file {
+            rest = after;
+            continue;
+        }
+        if after.starts_with('-') {
+            let bad_len = after
+                .bytes()
+                .take_while(|b| b.is_ascii_digit() || matches!(*b, b'-' | b'L'))
+                .count();
+            out.push(Err(format!(
+                "negative or malformed line range `#L{}`",
+                &after[..bad_len]
+            )));
+            rest = &after[bad_len..];
+            continue;
+        }
         let start_len = after.bytes().take_while(u8::is_ascii_digit).count();
         if start_len == 0 {
-            rest = &rest[pos + 2..];
+            rest = after;
             continue;
         }
         let Ok(start) = after[..start_len].parse::<usize>() else {
-            rest = &rest[pos + 2..];
+            out.push(Err(format!(
+                "invalid line number in `#L{}`",
+                &after[..start_len]
+            )));
+            rest = &after[start_len..];
             continue;
         };
         let tail = &after[start_len..];
-        let end = if let Some(after_dash) = tail.strip_prefix("-L") {
-            let end_len = after_dash.bytes().take_while(u8::is_ascii_digit).count();
-            after_dash[..end_len].parse::<usize>().unwrap_or(start)
+        let parsed = if let Some(after_dash) = tail.strip_prefix("-L") {
+            if after_dash.starts_with('-') {
+                let bad_len = after_dash
+                    .bytes()
+                    .take_while(|b| b.is_ascii_digit() || *b == b'-')
+                    .count();
+                Err(format!(
+                    "negative line range `#L{start}-L{}`",
+                    &after_dash[..bad_len]
+                ))
+            } else {
+                let end_len = after_dash.bytes().take_while(u8::is_ascii_digit).count();
+                if end_len == 0 {
+                    Err(format!("malformed line range `#L{start}-L`"))
+                } else {
+                    after_dash[..end_len]
+                        .parse::<usize>()
+                        .map(|end| (start, end))
+                        .map_err(|_| format!("invalid end line in `#L{start}-L{}`", &after_dash[..end_len]))
+                }
+            }
         } else if let Some(after_dash) = tail.strip_prefix('-') {
-            let end_len = after_dash.bytes().take_while(u8::is_ascii_digit).count();
-            after_dash[..end_len].parse::<usize>().unwrap_or(start)
+            if after_dash.starts_with('-') {
+                let bad_len = after_dash
+                    .bytes()
+                    .take_while(|b| b.is_ascii_digit() || *b == b'-')
+                    .count();
+                Err(format!(
+                    "negative line range `#L{start}-{}`",
+                    &after_dash[..bad_len]
+                ))
+            } else {
+                let end_len = after_dash.bytes().take_while(u8::is_ascii_digit).count();
+                if end_len == 0 {
+                    Ok((start, start))
+                } else {
+                    after_dash[..end_len]
+                        .parse::<usize>()
+                        .map(|end| (start, end))
+                        .map_err(|_| format!("invalid end line in `#L{start}-{}`", &after_dash[..end_len]))
+                }
+            }
         } else {
-            start
+            Ok((start, start))
         };
-        out.push((start, end));
+        out.push(parsed);
         rest = tail;
     }
     out
@@ -105,8 +167,15 @@ pub fn verify_handoff_markdown(label: &str, content: &str) -> Vec<String> {
         if !looks_like_index_row {
             continue;
         }
-        for (start, end) in extract_line_ranges(t) {
+        for item in extract_line_ranges(t) {
             index_entries += 1;
+            let (start, end) = match item {
+                Ok(pair) => pair,
+                Err(why) => {
+                    errors.push(format!("{label}: index line {} has {why}", idx + 1));
+                    continue;
+                }
+            };
             if start == 0 || end < start || end > total {
                 errors.push(format!(
                     "{label}: index line {} cites #L{start}-L{end}, outside file bounds 1..={total}",
@@ -151,10 +220,11 @@ pub fn check_brief_handoffs(root: &Path, text: &str) -> Vec<String> {
             .next()
             .unwrap_or(raw)
             .trim_end_matches(['.', ':']);
-        if !clean.ends_with(".md") {
+        let clean_low = clean.to_ascii_lowercase();
+        if !clean_low.ends_with(".md") {
             continue;
         }
-        if !(clean.contains("handoff") || clean.contains(".swarmwork/")) {
+        if !(clean_low.contains("handoff") || clean_low.contains(".swarmwork/")) {
             continue;
         }
         let Some(path) = resolve_confined_path(root, clean) else {

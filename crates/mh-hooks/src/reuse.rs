@@ -102,17 +102,56 @@ fn check_record_resume(cfg: &Config, rec: &RunRecord, target_id: &str) -> Option
     None
 }
 
+fn find_nonempty_str_ci(input: &Value, keys: &[&str]) -> Option<String> {
+    let obj = input.as_object()?;
+    for want in keys {
+        let want_norm = crate::gates::normalize_tool_name(want);
+        for (k, v) in obj {
+            if k.eq_ignore_ascii_case(want)
+                || crate::gates::normalize_tool_name(k) == want_norm
+            {
+                if let Some(s) = v.as_str() {
+                    let val = unquote(s);
+                    if !val.is_empty() {
+                        return Some(val);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn get_arg_ci<'a>(input: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+    let obj = input.as_object()?;
+    for want in keys {
+        let want_norm = crate::gates::normalize_tool_name(want);
+        for (k, v) in obj {
+            if (k.eq_ignore_ascii_case(want)
+                || crate::gates::normalize_tool_name(k) == want_norm)
+                && !matches!(v, Value::Null)
+            {
+                if let Some(s) = v.as_str() {
+                    if unquote(s).is_empty() {
+                        continue;
+                    }
+                }
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
 /// Extract the target session/agent ID from Surface 1 (`SendMessage`/`send_message`)
 /// or Surface 2 (`Agent`/`Task`/`invoke_subagent`/`dispatch_subagent`).
 fn extract_resume_target(tool: &str, input: &Value) -> Option<String> {
-    let low = tool.to_ascii_lowercase();
+    let low = crate::gates::normalize_tool_name(tool);
     let keys: &[&str] = if low == "sendmessage" || low == "send_message" {
         &[
             "recipient",
             "conversation_id",
-            "conversationId",
             "agent_id",
-            "agentId",
             "to",
             "target",
         ]
@@ -123,32 +162,23 @@ fn extract_resume_target(tool: &str, input: &Value) -> Option<String> {
         &[
             "resume",
             "resume_id",
-            "resumeId",
             "conversation_id",
-            "conversationId",
         ]
     } else if low == "swarm" {
-        let act = input
-            .get("action")
-            .and_then(Value::as_str)
-            .map(|s| unquote(s).to_ascii_lowercase())
+        let act = find_nonempty_str_ci(input, &["action"])
+            .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
-        if !act.is_empty() && act != "add" {
+        if act == "model" {
+            &["name", "worker", "target", "fork", "resume", "resume_id"]
+        } else if act.is_empty() || act == "add" {
+            &["fork", "resume", "resume_id"]
+        } else {
             return None;
         }
-        &["fork", "resume", "resume_id", "resumeId"]
     } else {
         return None;
     };
-    for k in keys {
-        if let Some(s) = input.get(k).and_then(Value::as_str) {
-            let val = unquote(s);
-            if !val.is_empty() {
-                return Some(val);
-            }
-        }
-    }
-    None
+    find_nonempty_str_ci(input, keys)
 }
 
 /// `PreToolUse` check for Surfaces 1 & 2 plus generational (`Gen >= 3`) and
@@ -179,16 +209,16 @@ pub fn check_dispatch_resume(cfg: &Config, harness: Option<&Path>, v: &Value) ->
             0
         }
     };
-    // Check explicit generational / surgical round caps on dispatch.
-    let gen_n = input.get("generation").map(parse_u32).unwrap_or(0);
+    // Check explicit generational / surgical round caps on dispatch (case/style-insensitive for AGY PascalCase).
+    let gen_n = get_arg_ci(input, &["generation"])
+        .map(parse_u32)
+        .unwrap_or(0);
     if gen_n > MAX_GENERATION {
         return Some(format!(
             "Generation {gen_n} blocked (max {MAX_GENERATION}): 3-Question Stagnation Breaker requires SPLIT into narrower leaf seams or read-only debugger triage instead of Gen 3."
         ));
     }
-    let surg = input
-        .get("surgical_round")
-        .or_else(|| input.get("surgicalRound"))
+    let surg = get_arg_ci(input, &["surgical_round"])
         .map(parse_u32)
         .unwrap_or(0);
     if surg > MAX_SURGICAL_ROUNDS {
@@ -247,6 +277,9 @@ pub fn extract_shell_resume_id(stem: &str, args: &[String]) -> Option<String> {
             | "cmd"
             | "sh"
             | "bash"
+            | "zsh"
+            | "dash"
+            | "ksh"
     );
     let invokes_agent_arg = args.iter().any(|a| {
         let s = arg_stem(a);

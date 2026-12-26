@@ -305,33 +305,75 @@ struct Named {
     whole: bool,
 }
 
+enum RangeSpec {
+    None,
+    Valid(usize, usize),
+    Invalid(String),
+}
+
 /// Split `token` into a path and an optional line range:
 /// `a.rs:12`, `a.rs:12-40`, `a.rs#L12-L40`, `a.rs:12:5`.
-fn split_range(token: &str) -> (&str, Option<(usize, usize)>) {
-    let num = |s: &str| s.trim_start_matches('L').parse::<usize>().ok();
-    let range = |spec: &str| -> Option<(usize, usize)> {
-        let spec = spec.split(':').next().unwrap_or(spec);
-        match spec.split_once('-') {
-            Some((a, b)) => Some((num(a)?, num(b)?)),
-            None => num(spec).map(|n| (n, n)),
+/// Flags zero, negative (`#L-5-L-1`), or inverted (`#L999-L1`) ranges.
+fn split_range(token: &str) -> (&str, RangeSpec) {
+    let parse_spec = |spec: &str| -> Option<RangeSpec> {
+        let trimmed = spec.split(':').next().unwrap_or(spec);
+        let looks_line = trimmed.starts_with('L')
+            || trimmed
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_digit() || *b == b'-');
+        if !looks_line {
+            return None;
         }
+        let body = trimmed.strip_prefix('L').unwrap_or(trimmed);
+        if body.starts_with('-') {
+            return Some(RangeSpec::Invalid(format!(
+                "negative line range `{token}`"
+            )));
+        }
+        if let Some((a_raw, b_raw)) = body.split_once('-') {
+            let b_clean = b_raw.strip_prefix('L').unwrap_or(b_raw);
+            if b_clean.starts_with('-') {
+                return Some(RangeSpec::Invalid(format!(
+                    "negative line range `{token}`"
+                )));
+            }
+            let a = a_raw.parse::<usize>().ok()?;
+            let b = b_clean.parse::<usize>().ok()?;
+            if a == 0 || b == 0 || a > b {
+                return Some(RangeSpec::Invalid(format!(
+                    "invalid or inverted line range `{token}` (start {a} > end {b} or zero)"
+                )));
+            }
+            return Some(RangeSpec::Valid(a, b));
+        }
+        let n = body.parse::<usize>().ok()?;
+        if n == 0 {
+            return Some(RangeSpec::Invalid(format!("zero line number in `{token}`")));
+        }
+        Some(RangeSpec::Valid(n, n))
     };
     if let Some((p, spec)) = token.split_once('#') {
-        if let Some(r) = range(spec) {
-            return (p, Some(r));
+        if let Some(r) = parse_spec(spec) {
+            return (p, r);
         }
-        return (p, None);
+        return (p, RangeSpec::None);
     }
-    // The first ':' followed by a digit starts the range (not a drive letter).
+    // The first ':' followed by a digit or '-<digit>' starts the range (not a drive letter).
     let bytes = token.as_bytes();
     for (i, b) in bytes.iter().enumerate() {
-        if *b == b':' && i > 1 && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
-            if let Some(r) = range(&token[i + 1..]) {
-                return (&token[..i], Some(r));
+        let starts_range = *b == b':'
+            && i > 1
+            && (bytes.get(i + 1).is_some_and(u8::is_ascii_digit)
+                || (bytes.get(i + 1) == Some(&b'-')
+                    && bytes.get(i + 2).is_some_and(u8::is_ascii_digit)));
+        if starts_range {
+            if let Some(r) = parse_spec(&token[i + 1..]) {
+                return (&token[..i], r);
             }
         }
     }
-    (token, None)
+    (token, RangeSpec::None)
 }
 
 fn looks_like_path(p: &str) -> bool {
@@ -372,14 +414,26 @@ pub fn lint_brief(cfg: &Config, root: &Path, text: &str) -> Value {
     let mut named: Vec<Named> = Vec::new();
     let mut missing: Vec<String> = Vec::new();
     let mut folders: Vec<String> = Vec::new();
+    let mut invalid_ranges: Vec<String> = Vec::new();
     let seps = |c: char| c.is_whitespace() || "`'\"()[]<>,;{}|*".contains(c);
     for raw in text.split(seps) {
         let token = raw.trim_end_matches(['.', ':']);
-        let (p, range) = split_range(token);
+        let (p, range_spec) = split_range(token);
         let p = p.trim_end_matches(['.', ':']);
+        if let RangeSpec::Invalid(msg) = range_spec {
+            if !invalid_ranges.contains(&msg) {
+                invalid_ranges.push(msg);
+            }
+            continue;
+        }
         if !looks_like_path(p) {
             continue;
         }
+        let range = match range_spec {
+            RangeSpec::None => None,
+            RangeSpec::Valid(a, b) => Some((a, b)),
+            RangeSpec::Invalid(_) => unreachable!(),
+        };
         // Confine all brief file lookups strictly under `root` so `harness_lint_brief`
         // never stats or reads arbitrary paths outside `project_root`.
         if !crate::brief_lint::is_lexically_within(root, p) {
@@ -488,7 +542,11 @@ pub fn lint_brief(cfg: &Config, root: &Path, text: &str) -> Value {
             Value::Array(folders.into_iter().take(20).map(Value::str).collect()),
         );
     }
-    let aug = crate::brief_lint::check_brief(root, text);
+    let mut aug = crate::brief_lint::check_brief(root, text);
+    if !invalid_ranges.is_empty() {
+        aug.handoff_index_errors.extend(invalid_ranges);
+        aug.verdict = "block";
+    }
     crate::brief_lint::apply_to_value(&mut v, &aug);
     v
 }

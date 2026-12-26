@@ -321,6 +321,64 @@ pub fn check_claude_pre_tool_matcher(home: Option<&Path>) -> Option<String> {
     ))
 }
 
+/// Check `~/.gemini/config/plugins/mem-harness/hooks.json` (read-only) for an
+/// AGY `PreToolUse` entry whose matcher is missing core edit/shell/dispatch/MCP
+/// gate tools (parity with [`check_claude_pre_tool_matcher`]).
+pub fn check_agy_pre_tool_matcher(home: Option<&Path>) -> Option<String> {
+    let hooks_path = home?
+        .join(".gemini")
+        .join("config")
+        .join("plugins")
+        .join("mem-harness")
+        .join("hooks.json");
+    let text = std::fs::read_to_string(&hooks_path).ok()?;
+    let v = mh_json::parse(text.trim()).ok()?;
+    let pre = v
+        .get("mem-harness")
+        .and_then(|h| h.get("PreToolUse"))
+        .or_else(|| v.get("hooks").and_then(|h| h.get("PreToolUse")))
+        .or_else(|| v.get("PreToolUse"))
+        .and_then(Value::as_array)?;
+    let mut saw_mh = false;
+    let mut all_matchers = String::new();
+    for entry in pre {
+        if !mentions_mem_harness(&entry.to_json()) {
+            continue;
+        }
+        saw_mh = true;
+        if let Some(m) = entry.get("matcher").and_then(Value::as_str) {
+            if !all_matchers.is_empty() {
+                all_matchers.push('|');
+            }
+            all_matchers.push_str(m);
+        }
+    }
+    if !saw_mh {
+        return None;
+    }
+    let parts: Vec<&str> = all_matchers.split('|').map(str::trim).collect();
+    let mut missing: Vec<&str> = Vec::new();
+    for need in [
+        "write_file",
+        "edit_file",
+        "run_command",
+        "invoke_subagent",
+        "call_mcp_tool",
+    ] {
+        if !parts.contains(&need) && !missing.contains(&need) {
+            missing.push(need);
+        }
+    }
+    if missing.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "warn hooks     {} PreToolUse matcher for mem-harness is missing {}; reinstall the AGY plugin with `mem-harness install --host agy`",
+        hooks_path.display(),
+        missing.join(", ")
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -446,6 +504,30 @@ mod tests {
             ToolStatus::Fail,
             "corrupt legatus ledger with local-model=UNSUPPORTED_ENV must map to FAIL: {leg:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_pre_tool_matcher_audits_real_plugin_schema() {
+        let dir = tmp("agy-matcher");
+        let plugin_dir = dir.join(".gemini/config/plugins/mem-harness");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        // Real plugin hooks.json emitted by `mem-harness install --host agy` passes cleanly.
+        let full_hooks = crate::agy_install::agy_hooks_json("/usr/local/bin/mem-harness");
+        std::fs::write(plugin_dir.join("hooks.json"), full_hooks.to_json()).unwrap();
+        assert!(check_agy_pre_tool_matcher(Some(&dir)).is_none());
+
+        // Narrowed matcher under `"mem-harness": {"PreToolUse": [...]}` must warn.
+        std::fs::write(
+            plugin_dir.join("hooks.json"),
+            r#"{"mem-harness":{"PreToolUse":[{"matcher":"write_file","hooks":[{"type":"command","command":"mem-harness hook --host agy pre-tool"}]}]}}"#,
+        )
+        .unwrap();
+        let warn = check_agy_pre_tool_matcher(Some(&dir))
+            .expect("must warn on narrowed AGY plugin matcher");
+        for missing in ["edit_file", "run_command", "invoke_subagent", "call_mcp_tool"] {
+            assert!(warn.contains(missing), "missing {missing} in: {warn}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

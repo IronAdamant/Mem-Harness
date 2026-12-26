@@ -233,6 +233,11 @@ fn lazy_spawn_cold_discovery_emits_list_changed_reaps_probe_and_warms_zero_spawn
     let cache_dir = dir.join("schema-cache");
     let fake_bin = dir.join(if cfg!(windows) { "stele.exe" } else { "stele" });
     std::fs::write(&fake_bin, b"dummy-bin").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
 
     let mut cfg = Config::builtin();
     cfg.backends.retain(|b| b.name == "stele");

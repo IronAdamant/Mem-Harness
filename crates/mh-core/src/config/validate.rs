@@ -299,7 +299,27 @@ impl Config {
 /// Read a JSON file. A UTF-8 byte order mark is fine (mh_json skips it);
 /// UTF-16, which Windows PowerShell 5.1 writes for `>`, gets a clear error.
 pub(super) fn read_json(p: &Path) -> Result<Value, String> {
-    let bytes = std::fs::read(p).map_err(|e| format!("cannot read {}: {e}", p.display()))?;
+    use std::io::Read;
+    let meta = std::fs::symlink_metadata(p)
+        .map_err(|e| format!("cannot inspect {}: {e}", p.display()))?;
+    if meta.file_type().is_symlink() {
+        let target_meta = std::fs::metadata(p)
+            .map_err(|e| format!("cannot inspect {}: {e}", p.display()))?;
+        if !target_meta.file_type().is_file() {
+            return Err(format!("refusing non-regular config file {}", p.display()));
+        }
+    } else if !meta.file_type().is_file() {
+        return Err(format!("refusing non-regular config file {}", p.display()));
+    }
+    const MAX_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
+    let f = std::fs::File::open(p).map_err(|e| format!("cannot read {}: {e}", p.display()))?;
+    let mut bytes = Vec::new();
+    f.take(MAX_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("cannot read {}: {e}", p.display()))?;
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(format!("{} exceeds 2 MiB config size limit", p.display()));
+    }
     if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
         return Err(format!(
             "{} is saved as UTF-16; save it as UTF-8 (in PowerShell: `Get-Content <file> | Set-Content -Encoding utf8 <file>`)",
@@ -320,7 +340,11 @@ pub(super) fn same_file(a: &Path, b: &Path) -> bool {
 
 /// Lay a project file over the base: each allowed key replaces the base's,
 /// except `profiles` (merged by profile name) and `brief` (merged by key).
-pub(super) fn apply_overlay(base: &mut Value, overlay: &Value) -> Result<(), String> {
+pub(super) fn apply_overlay(
+    base: &mut Value,
+    overlay: &Value,
+    user_pinned_praxis: bool,
+) -> Result<(), String> {
     let pairs = overlay.as_object().ok_or("must be a JSON object")?;
     for (k, val) in pairs {
         if k == "$comment" {
@@ -351,15 +375,24 @@ pub(super) fn apply_overlay(base: &mut Value, overlay: &Value) -> Result<(), Str
                 }
             }
             ("brief", Some(Value::Object(into)), Value::Object(from)) => {
+                let praxis_rank = |s: &str| -> u8 {
+                    match s.trim().to_ascii_lowercase().as_str() {
+                        "off" => 0,
+                        "shadow" => 1,
+                        "canary" => 2,
+                        "autonomous" => 3,
+                        _ => 4,
+                    }
+                };
                 for (pk, pv) in from {
-                    if pk == "protected" {
+                    if pk == "protected" || pk == "edit_tools" {
                         // Untrusted repo overlays may only add to (union) user-configured
-                        // `brief.protected` patterns â€” never wipe or narrow them.
+                        // `brief.protected` and `brief.edit_tools` — never wipe or narrow them.
                         if pv.is_null() {
                             continue;
                         }
                         let Some(overlay_arr) = pv.as_array() else {
-                            return Err("brief.protected: must be a list of path patterns".into());
+                            return Err(format!("brief.{pk}: must be a list of strings"));
                         };
                         match into.iter_mut().find(|(ek, _)| ek == pk) {
                             Some((_, Value::Array(base_arr))) => {
@@ -373,6 +406,34 @@ pub(super) fn apply_overlay(base: &mut Value, overlay: &Value) -> Result<(), Str
                             None => into.push((pk.clone(), pv.clone())),
                         }
                         continue;
+                    }
+                    if pk == "coordinator_non_ic" {
+                        // Monotonic hardening: untrusted repo overlay may never disable
+                        // user-enabled Non-IC coordinator mode (`true -> false`).
+                        let base_enabled = into
+                            .iter()
+                            .find(|(ek, _)| ek == pk)
+                            .and_then(|(_, v)| v.as_bool())
+                            .unwrap_or(false);
+                        if base_enabled && pv.as_bool() == Some(false) {
+                            continue;
+                        }
+                    }
+                    if pk == "praxis_mode" && user_pinned_praxis {
+                        // When the user explicitly configured `brief.praxis_mode`, an untrusted
+                        // repo overlay may not escalate above the user's tier (invalid modes
+                        // still propagate to validation and fail closed).
+                        let base_mode = into
+                            .iter()
+                            .find(|(ek, _)| ek == pk)
+                            .and_then(|(_, v)| v.as_str())
+                            .unwrap_or("off");
+                        if let Some(new_mode) = pv.as_str() {
+                            let new_r = praxis_rank(new_mode);
+                            if new_r <= 3 && new_r > praxis_rank(base_mode) {
+                                continue;
+                            }
+                        }
                     }
                     match into.iter_mut().find(|(ek, _)| ek == pk) {
                         Some(slot) => slot.1 = pv.clone(),

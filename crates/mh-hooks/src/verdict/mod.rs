@@ -328,6 +328,40 @@ fn record_for(ctx: &Ctx, diff: &Diff, rep: &Reported) -> Option<Verdict> {
         .ok()
         .and_then(|t| mh_json::parse(t.trim()).ok())
         .and_then(|j| Verdict::from_value(&j));
+    // Never allow a spoofed/empty PostToolUse `chisel_diff_impact` response to downgrade
+    // a standing RED verdict while its confirmed suppression hits remain in `git diff`.
+    if let Some(ref prior) = before {
+        if prior.red() && !v.red() {
+            if diff.base != diff.head {
+                // Committed diff `base..head` is immutable; confirmed suppressions cannot vanish.
+                return Some(prior.clone());
+            }
+            let prior_files: Vec<String> = prior
+                .hits
+                .iter()
+                .map(|h| h.file.clone())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let prior_rep = Reported {
+                red: prior.hits.clone(),
+                ..Reported::default()
+            };
+            let still_present = match added_lines(
+                ctx.run,
+                &diff.worktree,
+                &diff.base,
+                &diff.head,
+                &prior_files,
+            ) {
+                Some(added) => !confirm(&added, &prior_rep).0.is_empty(),
+                None => true,
+            };
+            if still_present {
+                return Some(prior.clone());
+            }
+        }
+    }
     if !save_verdict(&store, &v) {
         return None;
     }
@@ -513,4 +547,22 @@ pub fn for_reviewer(ctx: &Ctx, cfg: &Config, text: &str, cwd: Option<&Path>) -> 
         Some(v) if v.red() => Outcome::Red(v),
         Some(_) => Outcome::Green(diff),
     }
+}
+
+/// Fallback check for an explicit critic/reviewer dispatch whose prompt omits a
+/// literal `base..head` range: returns any standing unwaived RED verdict recorded
+/// against the repository's current `HEAD`.
+pub fn standing_red_for_head(ctx: &Ctx, cwd: Option<&Path>) -> Option<Verdict> {
+    let start = cwd.unwrap_or(ctx.project);
+    let worktree = top_of(start).or_else(|| top_of(ctx.project))?;
+    let head = head_of(ctx.run, &worktree)?;
+    let store = ctx.store_of(&worktree)?;
+    let mut heads = BTreeMap::new();
+    verdicts(&store).into_iter().find(|v| {
+        v.red()
+            && same_path(&v.diff.worktree, &worktree)
+            && v.diff.head == head
+            && stands(ctx.run, &v.diff, &mut heads)
+            && waiver_for_diff(&store, &v.diff).is_none()
+    })
 }

@@ -122,8 +122,31 @@ fn fnv(bytes: &[u8]) -> u64 {
 /// hashed from the full path (lower-cased on Windows, where case does not
 /// matter, and without a `\\?\` prefix, so both spellings of one folder
 /// get one id).
+fn canonicalize_deepest_existing(path: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(path) {
+        return c;
+    }
+    let mut cur = path;
+    let mut tail = Vec::new();
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent().filter(|p| !p.as_os_str().is_empty()) else {
+            break;
+        };
+        if let Ok(mut c) = std::fs::canonicalize(parent) {
+            for seg in tail.into_iter().rev() {
+                c.push(seg);
+            }
+            return c;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
+}
+
 pub fn project_id(root: &Path) -> String {
-    let root = &crate::project::plain(root.to_path_buf());
+    let resolved = canonicalize_deepest_existing(root);
+    let root = &crate::project::plain(resolved);
     let name: String = root
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -233,30 +256,39 @@ pub fn list() -> Vec<Entry> {
     out
 }
 
+fn path_eq_for_platform(a: &str, b: &str) -> bool {
+    if cfg!(any(windows, target_os = "macos")) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
 /// The entries that `what` names: a project id, or a project path (as
-/// given, and canonicalised when it still exists).
+/// given, canonicalised when it still exists, or deepest-existing canonicalised
+/// with case-insensitive matching on macOS APFS / Windows NTFS).
 pub fn find(what: &str) -> Vec<Entry> {
-    let canon = Path::new(what)
-        .canonicalize()
-        .ok()
-        .map(|p| crate::project::plain(p).to_string_lossy().into_owned());
-    let id_of_path = project_id(Path::new(canon.as_deref().unwrap_or(what)));
+    let canon_pb = canonicalize_deepest_existing(Path::new(what));
+    let canon = canon_pb.to_string_lossy().into_owned();
+    let id_of_path = project_id(&canon_pb);
     list()
         .into_iter()
         .filter(|e| {
-            e.id == what || e.id == id_of_path || e.path == what || Some(&e.path) == canon.as_ref()
+            e.id == what
+                || e.id == id_of_path
+                || path_eq_for_platform(&e.path, what)
+                || path_eq_for_platform(&e.path, &canon)
         })
         .collect()
 }
 
 /// Move the stores of the project once at `old` to the project now at
 /// `new` (an existing folder), under both bases. Returns one line per base
-/// moved. Refuses when `new` already has stores, rather than mixing them.
+/// moved. Refuses `$HOME`, filesystem roots, OS system directories, and when
+/// `new` already has stores, rather than mixing them.
 pub fn move_project(old: &str, new: &Path) -> Result<Vec<String>, String> {
-    let new = new
-        .canonicalize()
-        .map_err(|e| format!("{}: {e}", new.display()))?;
-    let new = crate::project::plain(new);
+    let allow_home = crate::project::allow_home_root_env();
+    let new = crate::project::validate_project_root(new, allow_home)?;
     let from = find(old);
     if from.is_empty() {
         return Err(format!("no stores found for {old}"));

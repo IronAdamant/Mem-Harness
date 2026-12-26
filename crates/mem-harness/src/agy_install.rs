@@ -35,7 +35,7 @@ You have the `mem-harness` MCP server connected (`--host agy`), fronting ninetee
 - **Cross-project bitemporal semantic memory, rooms, docs & personal skills**: `mnema_*`
 - **Macro architecture knowledge graph, Leiden communities, Brandes God Nodes & cross-modal SQL/Terraform/COBOL impact**: `atlas_*`
 - **External-RSI lesson lifecycle, reusable verification oracles & survivor-driven minimal test-plan**: `praxis_*`
-- **Optional Phase 5 backends**: `certum_*` (formal verification), `limes_*` (trust-boundary & TCB axiom ledger), `bilanx_*` (performance benchmark gate), `fabrica_*` (build/cache oracle), and `legatus_*` (**strictly lead-only** local-LLM worker delegation; blocked for sub-agents).
+- **Optional Phase 5 backends**: `certum_*` (formal verification & contract guard), `limes_*` (trust-boundary & TCB axiom ledger), `bilanx_*` (differential equivalence & property/fuzz oracle), `fabrica_*` (declarative offline toolchain probe, baseline manager & SecOps/SPDX auditor), and `legatus_*` (**strictly lead-only** stratified cross-model headless dispatcher & Lethal-Trifecta sandbox runner; blocked for sub-agents).
 
 ## AGY Notes
 - Supported AGY lifecycle hooks (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop`) run native `mem-harness hook --host agy` directly, skipping `$HOME` across `workspacePaths[]`, pre-warming installed indexers non-blockingly, and delivering queued hints/news at `PreInvocation` (`mem-harness hook --host agy pre-compact|post-compact|subagent-start|subagent-stop` remain available via CLI for compatibility).

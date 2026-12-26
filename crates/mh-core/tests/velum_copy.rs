@@ -16,7 +16,7 @@ const EXPECTED_FILES: &[(&str, &str)] = &[
     ),
     (
         "fence.rs",
-        "9e4c2ab32c2667f655f986a4ed04cc69516010ecded46063db5dc40496082715",
+        "5f716962f4a8f111ddd35b6e10eb8d26076fd4e54d65d8a9e33ad3ff20b26be0",
     ),
     (
         "git_config.rs",
@@ -40,11 +40,11 @@ const EXPECTED_FILES: &[(&str, &str)] = &[
     ),
     (
         "root.rs",
-        "dfdad08d597fc9a9f80e6bab7831c61f90e4560ecbc3dee182372dff03dd8a7e",
+        "68f079699ed93cf8ae4d88c301e2e746e990a2aaf5822d8ab472df74dfcb7005",
     ),
     (
         "stamp.rs",
-        "ba9ebcf492419381b73f6507bf029915f8c47984eaaf0e8bc5d28bfcd9b5ec65",
+        "2b7ff88d44fb8e6e6cfd7fd8478450de62f144c77416a38579dc011e459f29f6",
     ),
     (
         "unicode.rs",

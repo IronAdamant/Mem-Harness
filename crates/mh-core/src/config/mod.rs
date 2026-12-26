@@ -187,12 +187,16 @@ impl Config {
                 "built-in".to_string(),
             ),
         };
+        let user_pinned_praxis = base_path.is_some()
+            && v.get("brief")
+                .and_then(|b| b.get("praxis_mode"))
+                .is_some();
         let overlay = project.join(".mem-harness").join("harness.json");
         let same = base_path.as_ref().is_some_and(|b| same_file(b, &overlay));
         if overlay.is_file() && !same {
             let o = read_json(&overlay)?;
             let shown = overlay.display().to_string();
-            apply_overlay(&mut v, &o).map_err(|e| format!("{shown}: {e}"))?;
+            apply_overlay(&mut v, &o, user_pinned_praxis).map_err(|e| format!("{shown}: {e}"))?;
             source = format!("{source} + {shown}");
         }
         if let Some(p) = std::env::var("MEM_HARNESS_PROFILE")

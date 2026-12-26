@@ -210,9 +210,11 @@ pub(crate) fn cmd_doctor(rest: &[String]) -> ExitCode {
             omitted_builtins.join(", ")
         )
     });
-    let matcher_warn = (profile.kind == HostKind::Claude)
-        .then(|| doctor_checks::check_claude_pre_tool_matcher(project::home().as_deref()))
-        .flatten();
+    let matcher_warn = match profile.kind {
+        HostKind::Claude => doctor_checks::check_claude_pre_tool_matcher(project::home().as_deref()),
+        HostKind::Agy => doctor_checks::check_agy_pre_tool_matcher(project::home().as_deref()),
+        HostKind::Generic => None,
+    };
     if json {
         let mut warnings: Vec<Value> = Vec::new();
         if let Some(ref w) = omitted_warn {

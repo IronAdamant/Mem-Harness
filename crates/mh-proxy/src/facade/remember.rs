@@ -180,13 +180,73 @@ pub fn run(
     allow_home: bool,
     call: &BackendInvoker<'_>,
 ) -> Result<Value, String> {
-    let scope = args.get("scope").and_then(Value::as_str).unwrap_or("repo");
+    let scope = match args.get("scope") {
+        None | Some(Value::Null) => "repo",
+        Some(Value::Str(s)) => {
+            let trimmed = s.trim();
+            let low = trimmed.to_ascii_lowercase();
+            if !matches!(
+                low.as_str(),
+                "repo"
+                    | "relatum"
+                    | "session"
+                    | "ephemeral"
+                    | "libellus"
+                    | "cross_repo"
+                    | "cross-repo"
+                    | "global"
+                    | "mnema"
+                    | "behavioral"
+                    | "praxis"
+            ) {
+                return Err(format!(
+                    "harness_remember: invalid `scope` '{trimmed}' (expected repo | session | cross_repo | behavioral)"
+                ));
+            }
+            trimmed
+        }
+        Some(_) => return Err("harness_remember: `scope` must be a string.".to_string()),
+    };
     let kind = args
         .get("kind")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or("harness_remember requires non-empty `kind`.")?;
+    let kind_low = kind.to_ascii_lowercase();
+    if !matches!(
+        kind_low.as_str(),
+        "decision"
+            | "constraint"
+            | "convention"
+            | "context"
+            | "format"
+            | "attempt"
+            | "log"
+            | "task"
+            | "question"
+            | "finding"
+            | "state"
+            | "handoff"
+            | "dead-end"
+            | "dead_end"
+            | "lesson"
+            | "semantic"
+            | "insight"
+            | "preference"
+            | "fact"
+            | "reference"
+            | "note"
+            | "procedure"
+            | "event"
+            | "anti_pattern"
+            | "failure_lesson"
+            | "guardrail"
+    ) {
+        return Err(format!(
+            "harness_remember: invalid `kind` '{kind}' (expected decision | constraint | convention | task | question | finding | state | handoff | lesson | anti_pattern)"
+        ));
+    }
     let title = args
         .get("title")
         .and_then(Value::as_str)

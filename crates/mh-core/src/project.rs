@@ -35,6 +35,13 @@ pub fn has_git_marker(dir: &Path) -> bool {
 ///   when inside a repository; falls back to the validated existing non-git
 ///   directory when outside git (still refusing `$HOME`, filesystem roots, and
 ///   OS system directories).
+fn rewrite_home_hint(msg: String) -> String {
+    msg.replace(
+        "(pass allow_home_root: true to override)",
+        "(set MEM_HARNESS_ALLOW_HOME_ROOT=1 or pass --allow-home-root)",
+    )
+}
+
 pub fn validate_project_root(path: &Path, allow_home_root: bool) -> Result<PathBuf, String> {
     let raw = path.to_string_lossy();
     if crate::root_guard::is_windows_drive_relative(&raw) {
@@ -48,7 +55,8 @@ pub fn validate_project_root(path: &Path, allow_home_root: bool) -> Result<PathB
             path.display()
         ));
     }
-    let sanitized = vroot::validate_root_path(path, allow_home_root).map_err(|e| e.to_string())?;
+    let sanitized = vroot::validate_root_path(path, allow_home_root)
+        .map_err(|e| rewrite_home_hint(e.to_string()))?;
     let canon = canonical(&sanitized).map_err(|e| {
         format!(
             "project_root '{}' does not exist or is inaccessible: {e}",
@@ -68,7 +76,7 @@ pub fn validate_project_root(path: &Path, allow_home_root: bool) -> Result<PathB
         ));
     }
     if !allow_home_root && is_refused_root(&canon) {
-        return Err(RootError::HomeDirRefused(canon).to_string());
+        return Err(rewrite_home_hint(RootError::HomeDirRefused(canon).to_string()));
     }
     match vroot::discover_git_root(&canon, allow_home_root) {
         Ok(root) => {
@@ -80,7 +88,7 @@ pub fn validate_project_root(path: &Path, allow_home_root: bool) -> Result<PathB
                 ));
             }
             if !allow_home_root && is_refused_root(&resolved) {
-                return Err(RootError::HomeDirRefused(resolved).to_string());
+                return Err(rewrite_home_hint(RootError::HomeDirRefused(resolved).to_string()));
             }
             Ok(resolved)
         }
@@ -93,11 +101,11 @@ pub fn validate_project_root(path: &Path, allow_home_root: bool) -> Result<PathB
                 ));
             }
             if !allow_home_root && is_refused_root(&clean) {
-                return Err(RootError::HomeDirRefused(clean).to_string());
+                return Err(rewrite_home_hint(RootError::HomeDirRefused(clean).to_string()));
             }
             Ok(clean)
         }
-        Err(e) => Err(e.to_string()),
+        Err(e) => Err(rewrite_home_hint(e.to_string())),
     }
 }
 

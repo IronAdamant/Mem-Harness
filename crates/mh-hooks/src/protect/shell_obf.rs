@@ -61,6 +61,11 @@ pub(super) fn script_forbidden_cli_reason(code: &str, is_subagent: bool) -> Opti
             "adsertio defer is human-only at an interactive terminal and cannot be run from an inline script.".into(),
         );
     }
+    if has_stem("fabrica") && has("provision") {
+        return Some(
+            "fabrica provision is human-only at an interactive terminal and cannot be run from an inline script.".into(),
+        );
+    }
     if is_subagent && (has_stem("legatus") || has_stem("legatus-mcp")) {
         return Some("legatus is strictly lead-only and cannot be invoked by a sub-agent.".into());
     }
@@ -122,6 +127,26 @@ pub(super) fn shell_obfuscation_reason(seg: &Segment) -> Option<String> {
         if stem == "eval" && joined.contains('$') {
             return Some(
                 "dynamic shell `eval` with variable expansion is blocked by built-in protection."
+                    .into(),
+            );
+        }
+        if matches!(stem.as_str(), "base64" | "gbase64")
+            && seg.tokens[ci + 1..].iter().any(|t| {
+                matches!(t.text.trim(), "-d" | "-D" | "--decode")
+            })
+        {
+            return Some(
+                "obfuscated `base64 -d` decoding is blocked by built-in protection; pass plain readable commands."
+                    .into(),
+            );
+        }
+        if stem == "xxd"
+            && seg.tokens[ci + 1..]
+                .iter()
+                .any(|t| matches!(t.text.trim(), "-r" | "-rp" | "-pr"))
+        {
+            return Some(
+                "obfuscated `xxd -r` decoding is blocked by built-in protection; pass plain readable commands."
                     .into(),
             );
         }

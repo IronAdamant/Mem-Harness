@@ -14,7 +14,55 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const WARM_BACKENDS: &[&str] = &["stele", "wikifier", "chisel", "atlas"];
 
 /// Minimum interval (seconds) between automatic background warm triggers per project.
-const COOLDOWN_SECS: u64 = 60;
+const COOLDOWN_SECS: u64 = 300;
+
+/// Returns `true` when `dir` is not inside a git repository and contains one or
+/// more nested `.git` child repositories (or >= 2 child project manifests),
+/// such as a parent workspace folder like `~/Documents/coding_projects`.
+/// Auto-warming such a container would walk multiple unrelated repositories and
+/// their build artifacts.
+pub fn is_multi_project_container(dir: &Path) -> bool {
+    if dir.ancestors().any(|a| a.join(".git").exists()) {
+        return false;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let mut git_children = 0usize;
+    let mut project_children = 0usize;
+    for ent in rd.flatten().take(256) {
+        let name = ent.file_name();
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let Ok(ft) = ent.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() || ft.is_symlink() {
+            continue;
+        }
+        let child = ent.path();
+        if child.join(".git").exists() {
+            git_children += 1;
+            project_children += 1;
+        } else if [
+            "Cargo.toml",
+            "package.json",
+            "pyproject.toml",
+            "go.mod",
+            "pom.xml",
+        ]
+        .iter()
+        .any(|m| child.join(m).is_file())
+        {
+            project_children += 1;
+        }
+        if git_children >= 1 || project_children >= 2 {
+            return true;
+        }
+    }
+    false
+}
 
 /// One planned background warm command ready to spawn detached.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,10 +76,13 @@ pub struct WarmPlan {
 /// Compute the detached `--warm` commands for every installed indexer configured
 /// in `cfg` for `project_root`.
 ///
-/// Returns an empty list if `project_root` is `$HOME`, a filesystem root, or
-/// does not exist on disk.
+/// Returns an empty list if `project_root` is `$HOME`, a filesystem root, a
+/// multi-project container directory, or does not exist on disk.
 pub fn plan_warm(cfg: &Config, project_root: &Path) -> Vec<WarmPlan> {
-    if project::is_refused_root(project_root) || !project_root.is_dir() {
+    if project::is_refused_root(project_root)
+        || !project_root.is_dir()
+        || is_multi_project_container(project_root)
+    {
         return Vec::new();
     }
     let root_str = project_root.to_string_lossy().into_owned();
@@ -81,11 +132,36 @@ fn now_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// Atomically claim the cooldown window for `stamp` using `create_new(true)`
+/// so parallel `SessionStart` hooks launched in the same millisecond never race
+/// to spawn duplicate background warmers.
+fn claim_cooldown_slot(stamp: &Path, now: u64) -> bool {
+    use std::io::Write;
+    if let Some(parent) = stamp.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if within_cooldown(stamp, now) {
+        return false;
+    }
+    // Reclaim an expired stamp atomically via remove + create_new.
+    let _ = std::fs::remove_file(stamp);
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(stamp)
+    else {
+        return false;
+    };
+    let _ = writeln!(file, "{now}");
+    true
+}
+
 /// Fire detached, non-blocking background `--warm` processes for every installed
 /// indexer scoped to `project_root`.
 ///
 /// Never blocks the hook, never holds inherited stdio handles open, and never
-/// runs against `$HOME` or a filesystem root. Skipped when `MEM_HARNESS_NO_WARM=1`.
+/// runs against `$HOME`, a filesystem root, or a multi-project container folder.
+/// Skipped when `MEM_HARNESS_NO_WARM=1`.
 pub fn trigger_background_warm(cfg: &Config, project_root: &Path, state: &Path) -> usize {
     if std::env::var("MEM_HARNESS_NO_WARM")
         .ok()
@@ -93,22 +169,21 @@ pub fn trigger_background_warm(cfg: &Config, project_root: &Path, state: &Path) 
     {
         return 0;
     }
-    if project::is_refused_root(project_root) || !project_root.is_dir() {
-        return 0;
-    }
-    let now = now_secs();
-    let stamp = stamp_path(state, project_root);
-    if within_cooldown(&stamp, now) {
+    if project::is_refused_root(project_root)
+        || !project_root.is_dir()
+        || is_multi_project_container(project_root)
+    {
         return 0;
     }
     let plans = plan_warm(cfg, project_root);
     if plans.is_empty() {
         return 0;
     }
-    if let Some(parent) = stamp.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    let now = now_secs();
+    let stamp = stamp_path(state, project_root);
+    if !claim_cooldown_slot(&stamp, now) {
+        return 0;
     }
-    let _ = std::fs::write(&stamp, format!("{now}\n"));
 
     let mut launched = 0usize;
     for plan in plans {

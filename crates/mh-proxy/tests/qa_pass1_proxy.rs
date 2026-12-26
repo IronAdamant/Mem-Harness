@@ -223,6 +223,11 @@ fn mh_p0_1_home_launch_does_zero_spawns_and_refuses_omitted_project_root() {
     let dir = tmp_dir("p0-1");
     let fake_bin = dir.join(if cfg!(windows) { "stele.exe" } else { "stele" });
     std::fs::write(&fake_bin, b"dummy").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
 
     let mut cfg = Config::builtin();
     cfg.backends.retain(|b| b.name == "stele");

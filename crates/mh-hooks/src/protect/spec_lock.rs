@@ -120,9 +120,37 @@ pub fn parse_spec_lock_manifest_checked(text: &str) -> (Vec<String>, Option<Stri
 /// sha256-c1:<64 hex>  specs/auth.spec.md
 /// ```
 /// Rejects path escapes (`..`) and absolute paths fail-closed.
+fn read_manifest_regular_bounded(manifest: &Path) -> Result<Option<String>, String> {
+    use std::io::Read;
+    let meta = match std::fs::symlink_metadata(manifest) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot stat `.sigillum/spec-lock.manifest`: {e}")),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(
+            "`.sigillum/spec-lock.manifest` is a symlink or non-regular file (FIFO/device); refusing fail-closed"
+                .into(),
+        );
+    }
+    const MAX_BYTES: u64 = 1024 * 1024;
+    let f = std::fs::File::open(manifest)
+        .map_err(|e| format!("unreadable `.sigillum/spec-lock.manifest`: {e}"))?;
+    let mut buf = Vec::new();
+    f.take(MAX_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("unreadable `.sigillum/spec-lock.manifest`: {e}"))?;
+    if buf.len() as u64 > MAX_BYTES {
+        return Err("`.sigillum/spec-lock.manifest` exceeds 1 MiB limit".into());
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|e| format!("`.sigillum/spec-lock.manifest` is not valid UTF-8: {e}"))
+}
+
 pub fn load_spec_lock_paths(project: &Path) -> Vec<String> {
     let manifest = project.join(SPEC_LOCK_MANIFEST);
-    let Ok(text) = std::fs::read_to_string(&manifest) else {
+    let Ok(Some(text)) = read_manifest_regular_bounded(&manifest) else {
         return Vec::new();
     };
     parse_spec_lock_manifest(&text)
@@ -137,21 +165,13 @@ pub fn parse_spec_lock_manifest(text: &str) -> Vec<String> {
 pub fn summary(project: &Path) -> SpecLockSummary {
     let manifest = project.join(SPEC_LOCK_MANIFEST);
     let allowlist = project.join(ALLOWLIST_JSON);
-    let configured = manifest.is_file();
-    let (locked_count, damaged, error) = if configured {
-        match std::fs::read_to_string(&manifest) {
-            Ok(text) => {
-                let (paths, err) = parse_spec_lock_manifest_checked(&text);
-                (paths.len(), err.is_some(), err)
-            }
-            Err(e) => (
-                0,
-                true,
-                Some(format!("unreadable `.sigillum/spec-lock.manifest`: {e}")),
-            ),
+    let (configured, locked_count, damaged, error) = match read_manifest_regular_bounded(&manifest) {
+        Ok(None) => (false, 0, false, None),
+        Ok(Some(text)) => {
+            let (paths, err) = parse_spec_lock_manifest_checked(&text);
+            (true, paths.len(), err.is_some(), err)
         }
-    } else {
-        (0, false, None)
+        Err(e) => (true, 0, true, Some(e)),
     };
     SpecLockSummary {
         configured,
@@ -435,6 +455,13 @@ pub fn forbidden_cli_reason(
                 "adsertio defer is human-only at an interactive terminal and cannot be run by an agent.".into(),
             );
         }
+        if !super::shell_guards::cargo_targets_other_crate(before, "fabrica")
+            && is_fabrica_provision(after)
+        {
+            return Some(
+                "fabrica provision is human-only at an interactive terminal and cannot be run by an agent.".into(),
+            );
+        }
         return None;
     }
 
@@ -446,6 +473,11 @@ pub fn forbidden_cli_reason(
     if stem == "adsertio" && is_adsertio_defer(rest_lower) {
         return Some(
             "adsertio defer is human-only at an interactive terminal and cannot be run by an agent.".into(),
+        );
+    }
+    if stem == "fabrica" && is_fabrica_provision(rest_lower) {
+        return Some(
+            "fabrica provision is human-only at an interactive terminal and cannot be run by an agent.".into(),
         );
     }
     if is_subagent && (stem == "legatus" || stem == "legatus-mcp") {
@@ -522,6 +554,25 @@ fn is_adsertio_defer(args: &[String]) -> bool {
         Some("defer") => true,
         Some(sub) if NON_DEFER_SUBS.contains(&sub) => false,
         _ => args.iter().any(|a| a == "defer"),
+    }
+}
+
+fn is_fabrica_provision(args: &[String]) -> bool {
+    const VALUE_FLAGS: &[&str] = &[
+        "--project-root",
+        "--project",
+        "-p",
+        "--repo",
+        "-r",
+        "--category",
+        "--channel",
+        "--wait-ms",
+    ];
+    const READONLY_SUBS: &[&str] = &["ready", "probe", "audit", "baseline", "help"];
+    match first_subcommand(args, VALUE_FLAGS) {
+        Some("provision") => true,
+        Some(sub) if READONLY_SUBS.contains(&sub) => false,
+        _ => args.iter().any(|a| a == "provision"),
     }
 }
 
