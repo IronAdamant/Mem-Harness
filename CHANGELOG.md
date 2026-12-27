@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased (2026-12-28)
+
+### Legatus Sandbox Awareness, Wave-1/2 & Meta-1/2 Hardening & `Velum v0.3.7` (`79918b8`)
+- **Legatus Kernel Sandbox Awareness & AGY Plugin Parity (`mh-core/src/host_profile.rs`, `cmd_doctor.rs`, `agy_install.rs`, `cmd_install.rs`, `doctor_checks.rs`, `mh-hooks/src/agy.rs`):** Added `HostKind::wrapped_sandbox_tier()`, `doctor` wrapped-sandbox status and AGY `hooks.json` matcher drift checks, expanded AGY `PreToolUse` matchers (`run_workflow`, `manage_task`, `.*harness_verify_diff`), and updated AGY `rules/AGENTS.md` with `legatus wrap` and `fabrica_preflight` guidance.
+- **Wave-1/2 & Meta-1/2 Security Hardening (`mh-hooks`, `mh-proxy`, `mh-core`, `mh-backend`, `mh-sys`):** Closed shell obfuscation/bulk/git/script/spec-lock and hub bypasses across `mh-hooks/src/protect/shell*.rs`, `spec_lock.rs`, and `hub.rs`; hardened `mh-core/src/storage.rs`, `contract.rs`, and `config/validate.rs`; tightened schema cache and `verify_diff` facade validation in `mh-proxy`; added cross-OS shutdown signal handling in `mh-sys/src/lib.rs`; and added `meta2_regressions.rs` and `wave2_regressions.rs`.
+- **Embedded `Velum v0.3.7` Subset (`crates/mh-core/src/velum/`, 14 files, `stamp=866fcbad...`):** Synced `root.rs` Unix POSIX path handling verified via `velum embed-check` (**676/676** tests).
+- **Cross-OS CI & Doc Parity (`8fa02a0`, `7f09e86`, `1ac2c5a`, `ef7cbeb`, `21db226`):** Hardened macOS hooks/symlink trust/container-warm guard/facades, fixed Windows verbatim paths in `host_envelopes`, aligned `c2_rt9` and `c1_cb10` for clean CI runners, added `hub_register_agent`/`hub_deregister_agent` to `AGY_NATIVE_OVERLAP_EXACT`, classified non-git roots as `UNSUPPORTED_ENV`, and expanded `tests/doc_parity.rs`.
+
 ## Unreleased (2026-12-26)
 
 ### Suite Evolution, Phase 5 Backends & Velum v0.3.6
