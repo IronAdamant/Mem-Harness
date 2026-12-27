@@ -340,11 +340,7 @@ pub(super) fn same_file(a: &Path, b: &Path) -> bool {
 
 /// Lay a project file over the base: each allowed key replaces the base's,
 /// except `profiles` (merged by profile name) and `brief` (merged by key).
-pub(super) fn apply_overlay(
-    base: &mut Value,
-    overlay: &Value,
-    user_pinned_praxis: bool,
-) -> Result<(), String> {
+pub(super) fn apply_overlay(base: &mut Value, overlay: &Value) -> Result<(), String> {
     let pairs = overlay.as_object().ok_or("must be a JSON object")?;
     for (k, val) in pairs {
         if k == "$comment" {
@@ -419,18 +415,34 @@ pub(super) fn apply_overlay(
                             continue;
                         }
                     }
-                    if pk == "praxis_mode" && user_pinned_praxis {
-                        // When the user explicitly configured `brief.praxis_mode`, an untrusted
-                        // repo overlay may not escalate above the user's tier (invalid modes
+                    if pk == "praxis_mode" {
+                        // Monotonic clamping against the effective base tier even on
+                        // built-in defaults (`"shadow"` cannot be escalated to `"canary"`
+                        // or `"autonomous"` by an untrusted repo overlay; invalid modes
                         // still propagate to validation and fail closed).
                         let base_mode = into
                             .iter()
                             .find(|(ek, _)| ek == pk)
                             .and_then(|(_, v)| v.as_str())
-                            .unwrap_or("off");
+                            .unwrap_or("shadow");
                         if let Some(new_mode) = pv.as_str() {
                             let new_r = praxis_rank(new_mode);
                             if new_r <= 3 && new_r > praxis_rank(base_mode) {
+                                continue;
+                            }
+                        }
+                    }
+                    if pk == "command_timeout_s" {
+                        // Prevent untrusted repo overlays from starving hook commands
+                        // with a sub-5s timeout; invalid/out-of-range values (<=0, >120,
+                        // non-integer) still propagate to parse validation and fail closed.
+                        if let Some(n) = pv.as_i64() {
+                            if (1..5).contains(&n) {
+                                let clamped = Value::int(5);
+                                match into.iter_mut().find(|(ek, _)| ek == pk) {
+                                    Some(slot) => slot.1 = clamped,
+                                    None => into.push((pk.clone(), clamped)),
+                                }
                                 continue;
                             }
                         }

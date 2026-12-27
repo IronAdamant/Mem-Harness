@@ -42,10 +42,18 @@ pub(super) fn read_line_capped<R: BufRead>(
         }
     };
     loop {
+        if mh_backend::shutdown_requested() {
+            return Ok(Line::Eof);
+        }
         let (used, done) = {
             let avail = match r.fill_buf() {
                 Ok(b) => b,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                    if mh_backend::shutdown_requested() {
+                        return Ok(Line::Eof);
+                    }
+                    continue;
+                }
                 Err(e) => return Err(e),
             };
             if avail.is_empty() {

@@ -49,19 +49,25 @@ pub fn is_valid_pre_tool_json(stdin: &str) -> bool {
     is_valid_pre_tool_json_for(stdin, crate::agy::is_agy_payload(stdin))
 }
 
-pub(super) fn find_arg_ci<'a>(input: Option<&'a Value>, wanted_lower: &[&str]) -> Option<&'a str> {
-    let pairs = input?.as_object()?;
-    for wanted in wanted_lower {
-        let want_norm = crate::gates::normalize_tool_name(wanted);
-        for (k, val) in pairs {
-            if k.eq_ignore_ascii_case(wanted) || crate::gates::normalize_tool_name(k) == want_norm {
-                if let Some(s) = val.as_str().filter(|s| !s.trim().is_empty()) {
-                    return Some(s);
-                }
+pub(super) fn find_all_args_ci<'a>(
+    input: Option<&'a Value>,
+    wanted_lower: &[&str],
+) -> Vec<&'a str> {
+    let Some(pairs) = input.and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (k, val) in pairs {
+        let kn = crate::gates::normalize_tool_name(k);
+        if wanted_lower.iter().any(|wanted| {
+            k.eq_ignore_ascii_case(wanted) || kn == crate::gates::normalize_tool_name(wanted)
+        }) {
+            if let Some(s) = val.as_str().filter(|s| !s.trim().is_empty()) {
+                out.push(s);
             }
         }
     }
-    None
+    out
 }
 
 fn push_unique_path(raw: &str, out: &mut Vec<String>) {

@@ -241,7 +241,13 @@ impl Shared {
         };
         drop(dyn_lease);
         match res {
-            Ok(tools) => {
+            Ok(mut tools) => {
+                // Sanitize every string leaf (`title`, `description`, `inputSchema`, etc.)
+                // in live backend `tools/list` definitions against 14-tag prompt sentinels
+                // and `<stored-data>` breakouts before caching or publishing.
+                for tool in &mut tools {
+                    schema_cache::sanitize_json_strings(tool);
+                }
                 // Persist offered tools & disk schema cache before publishing
                 // `list_changed`, with no state lock held during disk I/O.
                 if let Some(dir) = &self.data_dir {

@@ -103,16 +103,25 @@ fn age_words(age: u64) -> String {
 /// (which shows it whole).
 pub const BRIEF_TEXT: usize = 200;
 
+/// Neutralize prompt-injection sentinels and `<stored-data>` breakout tags
+/// inside backend readiness text before rendering into `## Setup`.
+fn defang_brief_text(s: &str) -> String {
+    mh_core::velum::fence::defang_prompt_sentinels(&mh_core::velum::fence::defang_stored_data(s))
+}
+
 /// `r` with its summary and fix as the brief shows them.
 fn for_brief(r: &Readiness) -> Readiness {
     let mut r = r.clone();
-    r.summary = mh_core::text::shown(&r.summary, BRIEF_TEXT, "harness_status");
+    let clean_summary = defang_brief_text(&r.summary);
+    r.summary = mh_core::text::shown(&clean_summary, BRIEF_TEXT, "harness_status");
     // A call is never cut: one too long is named, not shown.
-    if r.fix
-        .as_ref()
-        .is_some_and(|f| f.chars().count() > BRIEF_TEXT)
-    {
-        r.fix = Some("harness_status gives it".to_string());
+    if let Some(f) = r.fix.take() {
+        let clean_fix = defang_brief_text(&f);
+        r.fix = Some(if clean_fix.chars().count() > BRIEF_TEXT {
+            "harness_status gives it".to_string()
+        } else {
+            clean_fix
+        });
     }
     r
 }
@@ -163,8 +172,9 @@ pub fn catching_up(summary: &str) -> Option<String> {
             _ => break,
         }
     }
+    let clean_tail = defang_brief_text(tail.trim());
     Some(mh_core::text::shown(
-        tail.trim(),
+        &clean_tail,
         BRIEF_TEXT,
         "harness_status",
     ))
@@ -469,6 +479,16 @@ pub fn place_lines(cfg: &Config) -> Vec<String> {
     }
     if on("hub") && !cfg.disabled_in("hub").iter().any(|g| g == "locks") {
         out.push("- Hub locks matter when several agents share one working tree; with a worktree each, skip them.".to_string());
+    }
+    if let Some(tier) = mh_core::HostKind::wrapped_sandbox_tier() {
+        let label = if tier.eq_ignore_ascii_case("wrapped") {
+            "wrapped via Legatus".to_string()
+        } else {
+            format!("wrapped ({tier}) via Legatus")
+        };
+        out.push(format!(
+            "- Sandbox: {label} (kernel write-fence active; .git/.sigillum write-locked and credential paths read-denied)."
+        ));
     }
     out
 }

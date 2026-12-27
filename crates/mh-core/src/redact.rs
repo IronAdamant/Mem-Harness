@@ -197,14 +197,14 @@ pub fn sanitize_passthrough_text(input: &str) -> String {
                 .and_then(|s| s.strip_suffix("\r\n</stored-data>"))
         });
     if let Some(inner) = fenced_inner {
-        let clean = crate::velum::fence::defang_stored_data(&crate::text::defang_prompt_sentinels(
-            &redact_secrets(inner),
-        ));
+        let clean = crate::velum::fence::defang_stored_data(
+            &crate::velum::fence::defang_prompt_sentinels(&redact_secrets(inner)),
+        );
         return format!("<stored-data>\n{clean}\n</stored-data>{trailing}");
     }
-    crate::velum::fence::defang_stored_data(&crate::text::defang_prompt_sentinels(&redact_secrets(
-        input,
-    )))
+    crate::velum::fence::defang_stored_data(&crate::velum::fence::defang_prompt_sentinels(
+        &redact_secrets(input),
+    ))
 }
 
 /// Recursively apply [`sanitize_passthrough_text`] to every string inside a

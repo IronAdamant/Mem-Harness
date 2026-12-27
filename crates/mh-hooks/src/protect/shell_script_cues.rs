@@ -8,8 +8,28 @@
 pub(super) fn python_dynamic_or_from_import(low: &str) -> (bool, bool) {
     let mut is_write = false;
     let mut is_dir_mut = false;
+    let mut os_aliases: Vec<String> = Vec::new();
+    let mut shutil_aliases: Vec<String> = Vec::new();
+    let mut subprocess_aliases: Vec<String> = Vec::new();
     for stmt in low.split([';', '\n', '\r']) {
         let s = stmt.trim();
+        if let Some(rest) = s.strip_prefix("import ") {
+            for item in rest.split(',') {
+                let parts: Vec<&str> = item.split_whitespace().collect();
+                if parts.len() >= 3 && parts[1] == "as" {
+                    let mod_name = parts[0];
+                    let alias = parts[2];
+                    if matches!(mod_name, "os" | "posix" | "nt") {
+                        os_aliases.push(alias.to_string());
+                    } else if mod_name == "shutil" {
+                        shutil_aliases.push(alias.to_string());
+                    } else if mod_name == "subprocess" {
+                        subprocess_aliases.push(alias.to_string());
+                    }
+                }
+            }
+            continue;
+        }
         if let Some(rest) = s.strip_prefix("from ") {
             if let Some((mod_raw, imp_raw)) = rest.split_once(" import ") {
                 let m = mod_raw.trim();
@@ -54,6 +74,56 @@ pub(super) fn python_dynamic_or_from_import(low: &str) -> (bool, bool) {
             }
         }
     }
+    for alias in &os_aliases {
+        for m in [
+            ".remove",
+            ".unlink",
+            ".replace",
+            ".rename",
+            ".rmdir",
+            ".removedirs",
+            ".system",
+            ".popen",
+            ".exec",
+            ".spawn",
+        ] {
+            if low.contains(&format!("{alias}{m}")) {
+                is_write = true;
+                is_dir_mut = true;
+            }
+        }
+        for m in [
+            ".open",
+            ".truncate",
+            ".chmod",
+            ".chown",
+            ".link",
+            ".symlink",
+        ] {
+            if low.contains(&format!("{alias}{m}")) {
+                is_write = true;
+            }
+        }
+    }
+    for alias in &shutil_aliases {
+        for m in [".move", ".rmtree"] {
+            if low.contains(&format!("{alias}{m}")) {
+                is_write = true;
+                is_dir_mut = true;
+            }
+        }
+        for m in [".copy", ".copy2", ".copyfile", ".copytree"] {
+            if low.contains(&format!("{alias}{m}")) {
+                is_write = true;
+            }
+        }
+    }
+    for alias in &subprocess_aliases {
+        if low.contains(&format!("{alias}.")) {
+            is_write = true;
+            is_dir_mut = true;
+        }
+    }
     if low.contains("getattr(")
         && (low.contains("os")
             || low.contains("shutil")
@@ -95,6 +165,10 @@ pub(super) fn js_fs_mutating(low: &str) -> (bool, bool) {
         || low.contains("require(\"fs")
         || low.contains("require('node:fs")
         || low.contains("require(\"node:fs")
+        || low.contains("import('fs")
+        || low.contains("import(\"fs")
+        || low.contains("import('node:fs")
+        || low.contains("import(\"node:fs")
         || low.contains("from 'fs")
         || low.contains("from \"fs")
         || low.contains("from 'node:fs")

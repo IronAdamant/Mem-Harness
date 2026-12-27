@@ -246,6 +246,10 @@ struct Conn {
     wake_cv: Condvar,
     /// The process group has been stopped.
     group: Mutex<bool>,
+    /// Live Unix descendants captured before signalling the leader/group so
+    /// detached-pgid grandchildren (e.g. `bilanx-mcp` subprocesses) are also
+    /// terminated cleanly on `stdin_eof` or `SIGTERM`.
+    extra_descendants: Mutex<Vec<u32>>,
 }
 
 impl Conn {
@@ -335,17 +339,58 @@ impl Conn {
         self.wake();
     }
 
+    /// Snapshot live Unix descendants of `pid` while `pgid` is active
+    /// (i.e. `keep_children` is false) and remember them for `stop_group`.
+    fn snapshot_descendants(&self, pid: u32) -> Vec<u32> {
+        if self.pgid.is_none() {
+            return Vec::new();
+        }
+        let desc = mh_sys::ProcessTable::read().descendants(pid);
+        if !desc.is_empty() {
+            let mut saved = lock(&self.extra_descendants);
+            for &d in &desc {
+                if !saved.contains(&d) {
+                    saved.push(d);
+                }
+            }
+        }
+        desc
+    }
+
+    /// Snapshot descendants while the child process is still alive (called
+    /// before closing stdin on shutdown so detached-pgid grandchildren are
+    /// captured even if the child exits immediately on stdin EOF).
+    pub(super) fn snapshot_live_descendants(&self) {
+        if self.pgid.is_none() {
+            return;
+        }
+        let pid = {
+            let mut child = lock(&self.child);
+            match child.try_wait() {
+                Ok(None) => Some(child.id()),
+                _ => None,
+            }
+        };
+        if let Some(pid) = pid {
+            let _ = self.snapshot_descendants(pid);
+        }
+    }
+
     /// Kill the child unless it has already exited, and send the rest of
-    /// its group TERM (the waiter finishes stopping the group). Does not
-    /// wait.
+    /// its group (plus any detached-pgid descendants) TERM (the waiter finishes
+    /// stopping the group). Does not wait.
     fn kill(&self) {
         {
             let mut child = lock(&self.child);
             if let Ok(None) = child.try_wait() {
                 self.killed.store(true, Ordering::SeqCst);
+                let desc = self.snapshot_descendants(child.id());
                 // Not reaped yet, so its pid still names the group.
                 if let Some(g) = self.pgid {
                     mh_sys::signal_group(g, mh_sys::SIGTERM);
+                }
+                for &pid in &desc {
+                    mh_sys::signal(pid, mh_sys::SIGTERM);
                 }
                 // Windows has no TERM: end the whole job now.
                 if let Some(j) = &self.job {
@@ -357,12 +402,12 @@ impl Conn {
         self.wake();
     }
 
-    /// Stop what is left of the process group: TERM, up to
-    /// [`GROUP_GRACE`], then KILL. Runs once (a second caller waits for the
-    /// first). Called once the leader is reaped: its pid stays reserved as
-    /// the group id for as long as any member lives, and the wait stops at
-    /// the first check that finds the group empty, so a KILL is never sent
-    /// to an id that has been given to someone else.
+    /// Stop what is left of the process group and any captured detached-pgid
+    /// descendants: TERM, up to [`GROUP_GRACE`], then KILL. Runs once (a second
+    /// caller waits for the first). Called once the leader is reaped: its pid
+    /// stays reserved as the group id for as long as any member lives, and the
+    /// wait stops at the first check that finds the group and descendants empty,
+    /// so a KILL is never sent to an id that has been given to someone else.
     fn stop_group(&self) {
         if let Some(j) = &self.job {
             j.terminate();
@@ -374,17 +419,34 @@ impl Conn {
         if std::mem::replace(&mut *done, true) {
             return;
         }
-        if !mh_sys::signal_group(pgid, mh_sys::SIGTERM) {
+        let extra = lock(&self.extra_descendants).clone();
+        let mut group_alive = mh_sys::signal_group(pgid, mh_sys::SIGTERM);
+        let mut live_extra: Vec<u32> = extra
+            .into_iter()
+            .filter(|&pid| mh_sys::signal(pid, mh_sys::SIGTERM))
+            .collect();
+        if !group_alive && live_extra.is_empty() {
             return;
         }
         let until = Instant::now() + GROUP_GRACE;
         while Instant::now() < until {
             thread::sleep(GROUP_POLL);
-            if !mh_sys::signal_group(pgid, 0) {
+            if group_alive {
+                group_alive = mh_sys::signal_group(pgid, 0);
+            }
+            live_extra.retain(|&pid| mh_sys::alive(pid));
+            if !group_alive && live_extra.is_empty() {
                 return;
             }
         }
-        mh_sys::signal_group(pgid, mh_sys::SIGKILL);
+        if group_alive {
+            mh_sys::signal_group(pgid, mh_sys::SIGKILL);
+        }
+        for pid in live_extra {
+            if mh_sys::alive(pid) {
+                mh_sys::signal(pid, mh_sys::SIGKILL);
+            }
+        }
     }
 
     /// `; last stderr lines:\n  ...` or `; no stderr output`.
@@ -399,9 +461,10 @@ impl Conn {
     }
 
     /// Wait up to `grace` for the process to exit, then kill it (with its
-    /// group, while the leader is not yet reaped). Holds the child lock
-    /// only for each `try_wait` (and the kill).
+    /// group and captured detached descendants, while the leader is not yet
+    /// reaped). Holds the child lock only for each `try_wait` (and the kill).
     fn reap(&self, grace: Duration) -> String {
+        self.snapshot_live_descendants();
         let deadline = Instant::now() + grace;
         loop {
             {
@@ -410,8 +473,12 @@ impl Conn {
                     Ok(Some(st)) => return st.to_string(),
                     Ok(None) if Instant::now() >= deadline => {
                         self.killed.store(true, Ordering::SeqCst);
+                        let desc = self.snapshot_descendants(child.id());
                         if let Some(g) = self.pgid {
                             mh_sys::signal_group(g, mh_sys::SIGKILL);
+                        }
+                        for &pid in &desc {
+                            mh_sys::signal(pid, mh_sys::SIGKILL);
                         }
                         if let Some(j) = &self.job {
                             j.terminate();

@@ -415,6 +415,10 @@ pub fn build_status(inp: StatusInput<'_>) -> Value {
             ("failures_count", Value::int(inp.failures_total as i64)),
             ("spec_lock", spec_lock_val),
         ]);
+        if let Some(tier) = mh_core::HostKind::wrapped_sandbox_tier() {
+            compact.set("wrapped_sandbox", Value::str(tier));
+        }
+        let mut compact = mh_core::redact::sanitize_json_strings(compact);
         let hint = "Pass verbose: true for full backend diagnostics, allow_list, ownership, failures, and tool_ledger.";
         if let Ok(jv) = mh_core::velum::json::JsonValue::parse(&compact.to_json()) {
             let shaped = shape_json_object(
@@ -512,5 +516,8 @@ pub fn build_status(inp: StatusInput<'_>) -> Value {
     if let Some(line) = inp.read_only.not_listed_line() {
         out.set("read_only_not_listed", Value::str(line));
     }
-    out
+    if let Some(tier) = mh_core::HostKind::wrapped_sandbox_tier() {
+        out.set("wrapped_sandbox", Value::str(tier));
+    }
+    mh_core::redact::sanitize_json_strings(out)
 }

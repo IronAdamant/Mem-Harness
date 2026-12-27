@@ -49,12 +49,14 @@ fn spec_lock_manifest_ancestor_dir_and_human_cli_gates_are_blocked() {
     let dir = tmp_dir("speclock");
     std::fs::create_dir_all(dir.join(".sigillum")).unwrap();
     std::fs::create_dir_all(dir.join("specs/auth")).unwrap();
+    let spec_bytes = b"# Locked Spec\n";
+    std::fs::write(dir.join("specs/auth/jwt.spec.md"), spec_bytes).unwrap();
+    let stamp = mh_core::velum::stamp::hash(spec_bytes, mh_core::velum::stamp::Scheme::C1).unwrap();
     std::fs::write(
         dir.join(".sigillum/spec-lock.manifest"),
-        "# sigillum-spec-lock-v1\nsha256-c1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  specs/auth/jwt.spec.md\n",
+        format!("# sigillum-spec-lock-v1\n{stamp}  specs/auth/jwt.spec.md\n"),
     )
     .unwrap();
-    std::fs::write(dir.join("specs/auth/jwt.spec.md"), "# Locked Spec\n").unwrap();
 
     let mut cfg = Config::builtin();
     cfg.backends.retain(|b| b.name != "hub");

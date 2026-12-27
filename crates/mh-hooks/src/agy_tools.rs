@@ -118,9 +118,10 @@ pub(super) fn run_agy_pre_tool(
         || crate::gates::is_shell_tool(&norm_name)
         || crate::gates::is_shell_tool(&mapped);
     let is_measure_or_wrap = is_measure_or_mcp_wrapper(raw_name);
+    let is_workflow_or_task = matches!(norm_name.as_str(), "run_workflow" | "manage_task");
     let mut fields = base_claude_stdin(v, project);
-    if is_dispatch || is_shell || is_measure_or_wrap {
-        let forwarded = if is_shell {
+    if is_dispatch || is_shell || is_measure_or_wrap || is_workflow_or_task {
+        let forwarded = if is_shell || is_workflow_or_task {
             norm_name.as_str()
         } else {
             raw_name

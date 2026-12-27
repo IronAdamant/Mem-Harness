@@ -75,28 +75,394 @@ pub(super) fn is_inplace_editor_write(stem: &str, args: &[Tok]) -> bool {
     }
 }
 
-fn tar_is_extract(args: &[Tok]) -> bool {
-    for tok in args {
-        let s = tok.text.as_str();
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TarMode {
+    ReadOnly,
+    Extract,
+    ArchiveWrite { remove_files: bool },
+}
+
+fn tar_mode(args: &[Tok]) -> TarMode {
+    if args.is_empty() {
+        return TarMode::ReadOnly;
+    }
+    let mut saw_list = false;
+    let mut saw_extract = false;
+    let mut saw_to_stdout = false;
+    let mut saw_write = false;
+    let mut remove_files = false;
+    let mut saw_help_or_ver = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        if args[i].after_redir || args[i].after_stdin_redir {
+            i += 1;
+            continue;
+        }
+        let s = args[i].text.trim();
         if s == "--" {
             break;
         }
         let low = s.to_ascii_lowercase();
-        if low == "--extract" || low == "--get" {
-            return true;
+        if matches!(low.as_str(), "--help" | "--version" | "-?") {
+            saw_help_or_ver = true;
+            i += 1;
+            continue;
         }
-        if s.starts_with('-') && !s.starts_with("--") && s[1..].contains('x') {
-            return true;
+        if low == "--remove-files" {
+            remove_files = true;
+            saw_write = true;
+            i += 1;
+            continue;
         }
-    }
-    // Traditional bundled tar mode without leading dash (`tar xf evil.tar`).
-    args.first().is_some_and(|t| {
-        let s = t.text.as_str();
-        !s.starts_with('-')
-            && s.len() <= 8
-            && s.contains('x')
+        if low == "--to-stdout" {
+            saw_to_stdout = true;
+            i += 1;
+            continue;
+        }
+        if matches!(low.as_str(), "--extract" | "--get") {
+            saw_extract = true;
+            i += 1;
+            continue;
+        }
+        if matches!(low.as_str(), "--list") {
+            saw_list = true;
+            i += 1;
+            continue;
+        }
+        if matches!(
+            low.as_str(),
+            "--create" | "--append" | "--update" | "--delete" | "--concatenate" | "--catenate"
+        ) {
+            saw_write = true;
+            i += 1;
+            continue;
+        }
+        if s == "-C" || matches!(low.as_str(), "--file" | "--directory") {
+            i += 2;
+            continue;
+        }
+        if low.starts_with("--") {
+            i += 1;
+            continue;
+        }
+        if s.starts_with('-') && s.len() > 1 {
+            // Inspect short-option letters up to `f` or `C` (whose remaining chars are its argument).
+            let mut consumes_next = false;
+            for (idx, ch) in s[1..].char_indices() {
+                match ch {
+                    'x' => saw_extract = true,
+                    'O' => saw_to_stdout = true,
+                    't' => saw_list = true,
+                    'c' | 'r' | 'u' | 'A' => saw_write = true,
+                    'f' | 'C' => {
+                        if idx + ch.len_utf8() == s.len() - 1 {
+                            consumes_next = true;
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            i += if consumes_next { 2 } else { 1 };
+            continue;
+        }
+        // Traditional bundled tar mode without leading dash (`tar xf evil.tar`, `tar cf out.tar ...`).
+        if i == 0
+            && !s.starts_with('-')
+            && s.len() <= 10
             && s.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            if s.contains('x') {
+                saw_extract = true;
+            }
+            if s.contains('O') {
+                saw_to_stdout = true;
+            }
+            if s.contains('t') {
+                saw_list = true;
+            }
+            if s.contains(['c', 'r', 'u', 'A']) {
+                saw_write = true;
+            }
+            // Skip any immediate argument consumed by bundled option letters (`f`, `C`, `b`).
+            let arg_takers = s
+                .chars()
+                .filter(|c| matches!(c, 'f' | 'C' | 'b' | 'T' | 'X'))
+                .count();
+            i += 1 + arg_takers;
+            continue;
+        }
+        i += 1;
+    }
+    if saw_extract {
+        if saw_to_stdout {
+            TarMode::ReadOnly
+        } else {
+            TarMode::Extract
+        }
+    } else if saw_write {
+        TarMode::ArchiveWrite { remove_files }
+    } else if saw_list || saw_help_or_ver {
+        TarMode::ReadOnly
+    } else {
+        // Unknown non-list tar invocation fails closed as an archive write.
+        TarMode::ArchiveWrite { remove_files }
+    }
+}
+
+fn tar_archive_output_targets(args: &[Tok], remove_files: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut positional = Vec::new();
+    let mut dir: Option<String> = None;
+    let mut i = 0usize;
+    let mut after_dd = false;
+    while i < args.len() {
+        if args[i].after_redir || args[i].after_stdin_redir {
+            i += 1;
+            continue;
+        }
+        let s = args[i].text.trim();
+        if s.is_empty() {
+            i += 1;
+            continue;
+        }
+        if !after_dd && s == "--" {
+            after_dd = true;
+            i += 1;
+            continue;
+        }
+        if !after_dd {
+            let low = s.to_ascii_lowercase();
+            if low == "--file" {
+                if let Some(next) = args.get(i + 1) {
+                    let v = next.text.trim();
+                    if !v.is_empty() {
+                        out.push(expand_home_prefix(v));
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(v) = low
+                .starts_with("--file=")
+                .then(|| s["--file=".len()..].trim())
+                .filter(|v| !v.is_empty())
+            {
+                out.push(expand_home_prefix(v));
+                i += 1;
+                continue;
+            }
+            if s == "-C" || low == "--directory" {
+                if let Some(next) = args.get(i + 1) {
+                    dir = Some(expand_home_prefix(next.text.trim()));
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(v) = low
+                .starts_with("--directory=")
+                .then(|| s["--directory=".len()..].trim())
+                .filter(|v| !v.is_empty())
+            {
+                dir = Some(expand_home_prefix(v));
+                i += 1;
+                continue;
+            }
+            if s.starts_with("--") {
+                i += 1;
+                continue;
+            }
+            if s.starts_with('-') && s.len() > 1 {
+                let flags = &s[1..];
+                if let Some(f_pos) = flags.find('f') {
+                    let after_f = &flags[f_pos + 1..];
+                    if !after_f.is_empty() {
+                        out.push(expand_home_prefix(after_f));
+                        // If someone wrote `-cfv archive.tar` treating `v` as flag, inspect next too.
+                        if after_f.len() <= 3 && after_f.bytes().all(|b| b.is_ascii_alphabetic()) {
+                            if let Some(next) = args.get(i + 1) {
+                                let v = next.text.trim();
+                                if !v.is_empty() && !v.starts_with('-') {
+                                    out.push(expand_home_prefix(v));
+                                }
+                            }
+                        }
+                        i += 1;
+                    } else {
+                        if let Some(next) = args.get(i + 1) {
+                            let v = next.text.trim();
+                            if !v.is_empty() {
+                                out.push(expand_home_prefix(v));
+                            }
+                        }
+                        i += 2;
+                    }
+                    continue;
+                }
+                if let Some(c_pos) = flags.find('C') {
+                    let after_c = &flags[c_pos + 1..];
+                    if !after_c.is_empty() {
+                        dir = Some(expand_home_prefix(after_c));
+                        i += 1;
+                    } else {
+                        if let Some(next) = args.get(i + 1) {
+                            dir = Some(expand_home_prefix(next.text.trim()));
+                        }
+                        i += 2;
+                    }
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            // Traditional dashless mode bundle (`tar cf archive.tar ...`, `tar czvf archive.tar ...`).
+            if i == 0 && s.len() <= 10 && s.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                let mut arg_idx = 1usize;
+                for ch in s.chars() {
+                    if ch == 'f' {
+                        if let Some(tok) = args.get(arg_idx) {
+                            let v = tok.text.trim();
+                            if !v.is_empty() {
+                                out.push(expand_home_prefix(v));
+                            }
+                        }
+                        arg_idx += 1;
+                    } else if ch == 'C' {
+                        if let Some(tok) = args.get(arg_idx) {
+                            dir = Some(expand_home_prefix(tok.text.trim()));
+                        }
+                        arg_idx += 1;
+                    } else if matches!(ch, 'b' | 'T' | 'X') {
+                        arg_idx += 1;
+                    }
+                }
+                i = arg_idx;
+                continue;
+            }
+        }
+        positional.push(expand_home_prefix(s));
+        i += 1;
+    }
+    if remove_files {
+        if let Some(d) = dir {
+            out.push(d);
+        }
+        out.extend(positional);
+    }
+    out
+}
+
+fn zip_is_readonly(args: &[Tok]) -> bool {
+    if args.is_empty() {
+        return true;
+    }
+    // Note: `-T` / `--test` is NOT read-only in Info-ZIP `zip` — it writes/updates
+    // the archive first and then tests it (and accepts `-TT <cmd>`).
+    args.iter().take_while(|t| t.text != "--").any(|t| {
+        matches!(
+            t.text.trim(),
+            "-sf" | "--show-files" | "-h" | "-h2" | "--help" | "--version" | "-L"
+        )
     })
+}
+
+fn zip_moves_inputs(args: &[Tok]) -> bool {
+    args.iter().take_while(|t| t.text != "--").any(|t| {
+        let s = t.text.trim();
+        s == "-m"
+            || s == "--move"
+            || (s.starts_with('-') && !s.starts_with("--") && s[1..].contains('m'))
+    })
+}
+
+fn zip_targets(args: &[Tok]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut positional = Vec::new();
+    let mut after_dd = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        if args[i].after_redir || args[i].after_stdin_redir {
+            i += 1;
+            continue;
+        }
+        let s = args[i].text.trim();
+        if s.is_empty() {
+            i += 1;
+            continue;
+        }
+        if !after_dd && s == "--" {
+            after_dd = true;
+            i += 1;
+            continue;
+        }
+        if !after_dd {
+            let low = s.to_ascii_lowercase();
+            if matches!(low.as_str(), "-o" | "--out" | "--output-file") && s != "-o" {
+                if let Some(next) = args.get(i + 1) {
+                    let v = next.text.trim();
+                    if !v.is_empty() {
+                        out.push(expand_home_prefix(v));
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(v) = s
+                .strip_prefix("-O")
+                .filter(|v| !v.is_empty())
+                .or_else(|| {
+                    low.starts_with("--out=")
+                        .then(|| &s["--out=".len()..])
+                        .filter(|v| !v.is_empty())
+                })
+                .or_else(|| {
+                    low.starts_with("--output-file=")
+                        .then(|| &s["--output-file=".len()..])
+                        .filter(|v| !v.is_empty())
+                })
+            {
+                out.push(expand_home_prefix(v.trim()));
+                i += 1;
+                continue;
+            }
+            if matches!(
+                s,
+                "-b" | "-t"
+                    | "-tt"
+                    | "-x"
+                    | "-i"
+                    | "-P"
+                    | "-s"
+                    | "-n"
+                    | "-Z"
+                    | "--temp-path"
+                    | "--from-date"
+                    | "--before-date"
+                    | "--exclude"
+                    | "--include"
+                    | "--password"
+                    | "--split-size"
+                    | "--suffixes"
+                    | "--compression-method"
+            ) {
+                i += 2;
+                continue;
+            }
+            if s.starts_with('-') && s != "-" {
+                i += 1;
+                continue;
+            }
+        }
+        positional.push(expand_home_prefix(s));
+        i += 1;
+    }
+    if let Some(archive) = positional.first() {
+        out.push(archive.clone());
+    }
+    if zip_moves_inputs(args) && positional.len() > 1 {
+        out.extend(positional.into_iter().skip(1));
+    }
+    out
 }
 
 fn unzip_is_readonly(args: &[Tok]) -> bool {
@@ -191,46 +557,134 @@ pub(super) fn sed_write_targets(args: &[Tok]) -> Vec<String> {
     out
 }
 
-/// Detect archive extraction or patch commands that overwrite files on disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArMode {
+    ReadOnly,
+    Extract,
+    ArchiveWrite,
+}
+
+fn ar_mode(args: &[Tok]) -> ArMode {
+    let Some(first) = args
+        .iter()
+        .find(|t| !t.after_redir && !t.after_stdin_redir && !t.text.trim().is_empty())
+    else {
+        return ArMode::ReadOnly;
+    };
+    let flags = first.text.trim().trim_start_matches('-');
+    if flags.contains('x') {
+        ArMode::Extract
+    } else if flags.contains(['r', 'q', 'd', 'm', 'a', 'b', 'c', 's']) {
+        ArMode::ArchiveWrite
+    } else if flags.contains(['t', 'p'])
+        || matches!(first.text.trim(), "--help" | "--version" | "-V")
+    {
+        ArMode::ReadOnly
+    } else {
+        ArMode::ArchiveWrite
+    }
+}
+
+fn ar_targets(args: &[Tok]) -> Vec<String> {
+    if matches!(ar_mode(args), ArMode::Extract) {
+        return vec![".".to_string()];
+    }
+    let mut out = Vec::new();
+    let mut skipped_key = false;
+    for tok in args {
+        if tok.after_redir || tok.after_stdin_redir {
+            continue;
+        }
+        let s = tok.text.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if !skipped_key {
+            skipped_key = true;
+            continue;
+        }
+        if !s.starts_with('-') {
+            out.push(expand_home_prefix(s));
+        }
+    }
+    out
+}
+
+/// Detect archive extraction/creation/update or patch commands that write files on disk.
 pub(super) fn is_archive_or_patch_write(stem: &str, args: &[Tok]) -> bool {
     match stem {
-        "tar" | "bsdtar" | "gtar" => tar_is_extract(args),
+        "tar" | "bsdtar" | "gtar" => !matches!(tar_mode(args), TarMode::ReadOnly),
+        "zip" => !zip_is_readonly(args),
+        "ar" => !matches!(ar_mode(args), ArMode::ReadOnly),
         "cpio" => cpio_is_extract(args),
         "pax" => pax_is_write(args),
         "unzip" => !unzip_is_readonly(args),
         "expand-archive" => true,
         "7z" | "7za" | "7zz" | "7zr" => sevenzip_is_extract(args),
-        "patch" => !patch_is_dry_run(args),
+        "patch" | "gpatch" => !patch_is_dry_run(args),
         _ => false,
     }
 }
 
-/// Extract target directories/files for archive/patch commands (always checked as
-/// directory mutations so locked/protected paths under the target dir or `.` block).
+/// Detect archive/patch writes that mutate directories or delete input trees
+/// (extractors, `tar --remove-files`, `zip -m`, `patch`) as opposed to pure
+/// archive creation (`tar -cf out.tar`, `zip out.zip`) which writes only its
+/// archive output file.
+pub(super) fn is_archive_or_patch_dir_mutation(stem: &str, args: &[Tok]) -> bool {
+    match stem {
+        "tar" | "bsdtar" | "gtar" => matches!(
+            tar_mode(args),
+            TarMode::Extract | TarMode::ArchiveWrite { remove_files: true }
+        ),
+        "zip" => !zip_is_readonly(args) && zip_moves_inputs(args),
+        "ar" => matches!(ar_mode(args), ArMode::Extract),
+        "cpio" => cpio_is_extract(args),
+        "pax" => pax_is_write(args),
+        "unzip" => !unzip_is_readonly(args),
+        "expand-archive" => true,
+        "7z" | "7za" | "7zz" | "7zr" => sevenzip_is_extract(args),
+        "patch" | "gpatch" => !patch_is_dry_run(args),
+        _ => false,
+    }
+}
+
+/// Extract target directories/files for archive/patch commands.
 pub(super) fn archive_or_patch_targets(stem: &str, args: &[Tok]) -> Vec<String> {
     let mut out = Vec::new();
     match stem {
-        "tar" | "bsdtar" | "gtar" => {
-            let mut dir: Option<String> = None;
-            let mut i = 0;
-            while i < args.len() {
-                let t = args[i].text.trim();
-                if matches!(t, "-C" | "--directory") {
-                    if let Some(next) = args.get(i + 1) {
-                        dir = Some(expand_home_prefix(next.text.trim()));
+        "tar" | "bsdtar" | "gtar" => match tar_mode(args) {
+            TarMode::Extract => {
+                let mut dir: Option<String> = None;
+                let mut i = 0;
+                while i < args.len() {
+                    let t = args[i].text.trim();
+                    if matches!(t, "-C" | "--directory") {
+                        if let Some(next) = args.get(i + 1) {
+                            dir = Some(expand_home_prefix(next.text.trim()));
+                        }
+                        i += 2;
+                        continue;
                     }
-                    i += 2;
-                    continue;
+                    if let Some(v) = t
+                        .strip_prefix("--directory=")
+                        .or_else(|| t.strip_prefix("-C").filter(|s| !s.is_empty()))
+                    {
+                        dir = Some(expand_home_prefix(v.trim()));
+                    }
+                    i += 1;
                 }
-                if let Some(v) = t
-                    .strip_prefix("--directory=")
-                    .or_else(|| t.strip_prefix("-C").filter(|s| !s.is_empty()))
-                {
-                    dir = Some(expand_home_prefix(v.trim()));
-                }
-                i += 1;
+                out.push(dir.unwrap_or_else(|| ".".to_string()));
             }
-            out.push(dir.unwrap_or_else(|| ".".to_string()));
+            TarMode::ArchiveWrite { remove_files } => {
+                out.extend(tar_archive_output_targets(args, remove_files));
+            }
+            TarMode::ReadOnly => {}
+        },
+        "zip" => {
+            out.extend(zip_targets(args));
+        }
+        "ar" => {
+            out.extend(ar_targets(args));
         }
         "unzip" => {
             let mut dir: Option<String> = None;
@@ -303,7 +757,7 @@ pub(super) fn archive_or_patch_targets(stem: &str, args: &[Tok]) -> Vec<String> 
             }
             out.push(dir.unwrap_or_else(|| ".".to_string()));
         }
-        "patch" => {
+        "patch" | "gpatch" => {
             let mut dir: Option<String> = None;
             let mut i = 0;
             while i < args.len() {
@@ -358,6 +812,7 @@ pub(super) fn git_is_write_subcommand(sub: &str, tail: &[Tok]) -> bool {
             .is_some_and(|t| matches!(t.text.to_ascii_lowercase().as_str(), "list" | "show")),
         "branch" => git_branch_is_destructive(tail),
         "switch" => git_switch_is_force(tail),
+        "config" => super::shell_guards::git_config_is_write(tail),
         _ => false,
     }
 }

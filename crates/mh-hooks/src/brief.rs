@@ -93,21 +93,29 @@ impl Section {
     }
 }
 
+fn defang_heading(line: &str) -> String {
+    mh_core::velum::fence::defang_prompt_sentinels(&mh_core::velum::fence::defang_stored_data(
+        &mh_core::redact::redact_secrets(line),
+    ))
+}
+
 /// Wrap stored/untrusted lines in Velum `<stored-data>` fences with prompt
 /// sentinels defanged; keeps an outer section heading (`lines[0]`) outside the
-/// fence when present, or wraps all lines for headingless error sections (`MH2-11`).
+/// fence when present (defanged against prompt-injection/stored-data tags),
+/// or wraps all lines for headingless error sections (`MH2-11`).
 fn fence_section_lines(lines: &[String]) -> Vec<String> {
     if lines.is_empty() {
         return Vec::new();
     }
     if is_heading(&lines[0]) {
+        let safe_heading = defang_heading(&lines[0]);
         if lines.len() <= 1 {
-            return lines.to_vec();
+            return vec![safe_heading];
         }
         let body = mh_core::redact::redact_secrets(&lines[1..].join("\n"));
         let fenced = mh_core::text::fence_stored_data_defanged(&body);
         let mut out = Vec::with_capacity(lines.len() + 2);
-        out.push(lines[0].clone());
+        out.push(safe_heading);
         out.extend(fenced.lines().map(str::to_string));
         return out;
     }
@@ -123,13 +131,14 @@ fn marker(tool: &str) -> String {
 }
 
 fn is_heading(line: &str) -> bool {
-    line.starts_with("# ") || line.starts_with("## ")
+    line.starts_with("# ") || line.starts_with("## ") || line.starts_with("### ")
 }
 
 fn named_marker(sec: &Section) -> String {
     let name = match sec.lines.first() {
         Some(l) if is_heading(l) => {
-            let t = l.trim_start_matches('#').trim();
+            let safe = defang_heading(l);
+            let t = safe.trim_start_matches('#').trim();
             let cut: String = t.chars().take(40).collect();
             format!("\"{cut}\"")
         }
@@ -142,6 +151,17 @@ fn trim(sec: &Section, alloc: usize) -> Option<Vec<String>> {
     if sec.chars() <= alloc {
         return Some(if sec.needs_fence() {
             fence_section_lines(&sec.lines)
+        } else if sec.fenced {
+            sec.lines
+                .iter()
+                .map(|l| {
+                    if is_heading(l) {
+                        defang_heading(l)
+                    } else {
+                        l.clone()
+                    }
+                })
+                .collect()
         } else {
             sec.lines.clone()
         });
@@ -174,6 +194,12 @@ fn trim(sec: &Section, alloc: usize) -> Option<Vec<String>> {
                 sec.fenced && (kept.len() > 1 || kept.first().is_some_and(|l| !is_heading(l)));
             if should_fence {
                 kept = fence_section_lines(&kept);
+            } else if sec.fenced {
+                for line in &mut kept {
+                    if is_heading(line) {
+                        *line = defang_heading(line);
+                    }
+                }
             }
             kept.push(m);
             return Some(kept);

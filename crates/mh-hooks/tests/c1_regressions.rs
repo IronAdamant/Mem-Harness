@@ -83,10 +83,13 @@ fn c1_cb1_pre_tool_never_fails_open_on_malformed_or_overdepth_json() {
 fn c1_rt8_camelcase_delete_apply_patch_and_suffix_mcp_call_denied() {
     let repo = tmp_repo("rt8");
     std::fs::create_dir_all(repo.join(".sigillum")).unwrap();
-    let hash = "a".repeat(64);
+    std::fs::create_dir_all(repo.join("specs")).unwrap();
+    let spec_bytes = b"# Auth spec\n";
+    std::fs::write(repo.join("specs/auth.spec.md"), spec_bytes).unwrap();
+    let stamp = mh_core::velum::stamp::hash(spec_bytes, mh_core::velum::stamp::Scheme::C1).unwrap();
     std::fs::write(
         repo.join(".sigillum/spec-lock.manifest"),
-        format!("# sigillum-spec-lock-v1\nsha256-c1:{hash}  specs/auth.spec.md\n"),
+        format!("# sigillum-spec-lock-v1\n{stamp}  specs/auth.spec.md\n"),
     )
     .unwrap();
     let cfg = Config::builtin();
@@ -144,10 +147,13 @@ fn c1_rt8_camelcase_delete_apply_patch_and_suffix_mcp_call_denied() {
 fn c1_rt9_inline_scripts_ps_pipe_unlink_and_obfuscation_denied() {
     let repo = tmp_repo("rt9");
     std::fs::create_dir_all(repo.join(".sigillum")).unwrap();
-    let hash = "b".repeat(64);
+    std::fs::create_dir_all(repo.join("specs")).unwrap();
+    let spec_bytes = b"# Auth spec\n";
+    std::fs::write(repo.join("specs/auth.spec.md"), spec_bytes).unwrap();
+    let stamp = mh_core::velum::stamp::hash(spec_bytes, mh_core::velum::stamp::Scheme::C1).unwrap();
     std::fs::write(
         repo.join(".sigillum/spec-lock.manifest"),
-        format!("# sigillum-spec-lock-v1\nsha256-c1:{hash}  specs/auth.spec.md\n"),
+        format!("# sigillum-spec-lock-v1\n{stamp}  specs/auth.spec.md\n"),
     )
     .unwrap();
     let cfg = Config::builtin();

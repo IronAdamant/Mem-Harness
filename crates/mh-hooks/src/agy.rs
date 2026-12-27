@@ -24,9 +24,10 @@ use mh_core::Config;
 use mh_json::Value;
 use std::path::{Path, PathBuf};
 
-/// PreToolUse matcher for AGY file-editing tools, deletion/patch tools, shell
-/// commands (`run_command`), and `harness_measure`/`harness_call`/`legatus_*`/`bilanx_*` wrappers.
-pub const AGY_GATE_MATCHER: &str = "write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|delete_file|remove_file|move_file|rename_file|copy_file|apply_patch|run_command|.*harness_measure|.*harness_call|.*legatus_.*|.*bilanx_(run|replay)|.*praxis_oracle|call_mcp_tool";
+/// PreToolUse matcher for AGY file-editing tools, deletion/patch tools, shell/workflow/task
+/// commands (`run_command`, `run_workflow`, `manage_task`), and
+/// `harness_measure`/`harness_call`/`legatus_*`/`bilanx_*` wrappers.
+pub const AGY_GATE_MATCHER: &str = "write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|delete_file|remove_file|move_file|rename_file|copy_file|apply_patch|run_command|run_workflow|manage_task|.*harness_measure|.*harness_call|.*harness_verify_diff|.*legatus_.*|.*bilanx_(run|replay)|.*praxis_oracle|call_mcp_tool";
 
 /// PreToolUse matcher for AGY subagent dispatch/message tools (omits Claude-only `Task`, `C1-E2E-7`).
 pub const AGY_DISPATCH_MATCHER: &str =
@@ -157,6 +158,12 @@ pub(super) fn base_claude_stdin(v: &Value, project: &Path) -> Vec<(&'static str,
     if !transcript.is_empty() {
         fields.push(("transcript_path", Value::str(transcript)));
     }
+    let conv_id = field_str(v, "conversationId");
+    let root_conv_id = ["rootConversationId", "root_conversation_id"]
+        .iter()
+        .map(|k| field_str(v, k))
+        .find(|s| !s.is_empty())
+        .unwrap_or("");
     let agent_id = ["agentId", "subagentId", "agent_id"]
         .iter()
         .map(|k| field_str(v, k))
@@ -164,6 +171,11 @@ pub(super) fn base_claude_stdin(v: &Value, project: &Path) -> Vec<(&'static str,
         .unwrap_or("");
     if !agent_id.is_empty() {
         fields.push(("agent_id", Value::str(agent_id)));
+    } else if !conv_id.is_empty()
+        && !root_conv_id.is_empty()
+        && !conv_id.eq_ignore_ascii_case(root_conv_id)
+    {
+        fields.push(("agent_id", Value::str(conv_id)));
     }
     let agent_type = ["agentType", "subagentType", "agent_type"]
         .iter()

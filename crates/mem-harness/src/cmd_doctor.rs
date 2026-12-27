@@ -49,11 +49,19 @@ pub(crate) fn cmd_doctor(rest: &[String]) -> ExitCode {
         }
     };
     let profile = cfg.host_profile(host_flag);
+    let wrapped_sandbox = HostKind::wrapped_sandbox_tier();
     let mut ok = true;
     let mut missing_bins: Vec<String> = Vec::new();
     if !json {
         println!("project: {}", root.display());
         println!("ok   host      {}", profile.kind.as_str());
+        if let Some(ref tier) = wrapped_sandbox {
+            if tier.eq_ignore_ascii_case("wrapped") {
+                println!("ok   sandbox   wrapped via Legatus");
+            } else {
+                println!("ok   sandbox   wrapped ({tier}) via Legatus");
+            }
+        }
         println!("ok   config: {}", cfg.source);
         if !root.join(".git").exists() {
             println!("warn project: no .git here; Chisel, Probatio and Trammel's ref checks need a git repository");
@@ -266,6 +274,15 @@ pub(crate) fn cmd_doctor(rest: &[String]) -> ExitCode {
         ]);
         if let Some(ref w) = matcher_warn {
             out.set("pre_tool_matcher_warning", Value::str(w.clone()));
+        }
+        if let Some(ref tier) = wrapped_sandbox {
+            out.set(
+                "sandbox",
+                Value::obj(vec![
+                    ("wrapped", Value::Bool(true)),
+                    ("isolation_tier", Value::str(tier.clone())),
+                ]),
+            );
         }
         println!("{}", out.to_json());
     } else {

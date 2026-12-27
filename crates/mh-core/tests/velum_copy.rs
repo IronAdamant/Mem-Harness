@@ -1,4 +1,4 @@
-//! Cryptographic drift guard verifying that every embedded `Velum v0.3.6`
+//! Cryptographic drift guard verifying that every embedded `Velum v0.3.7`
 //! module under `crates/mh-core/src/velum/` matches its published SHA-256 stamp.
 
 use mh_core::velum::crypto::sha256_hex;
@@ -40,7 +40,7 @@ const EXPECTED_FILES: &[(&str, &str)] = &[
     ),
     (
         "root.rs",
-        "68f079699ed93cf8ae4d88c301e2e746e990a2aaf5822d8ab472df74dfcb7005",
+        "ebdcda4c99278045fa92a9e3bb2ef85baf5fdcb4977de1622b775f39841ce6d1",
     ),
     (
         "stamp.rs",
@@ -82,7 +82,7 @@ fn velum_v03_subset_matches_pinned_hashes() {
         let actual = sha256_hex(&normalize_crlf(&raw));
         assert_eq!(
             actual, expected,
-            "crates/mh-core/src/velum/{name} drifted from Velum v0.3.6"
+            "crates/mh-core/src/velum/{name} drifted from Velum v0.3.7"
         );
     }
 }

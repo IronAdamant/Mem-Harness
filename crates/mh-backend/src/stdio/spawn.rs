@@ -179,6 +179,7 @@ impl Launch {
             wake: Mutex::new(false),
             wake_cv: Condvar::new(),
             group: Mutex::new(false),
+            extra_descendants: Mutex::new(Vec::new()),
         });
         let thread = |role: &str| thread::Builder::new().name(format!("mh-{name}-{role}"));
         let c = conn.clone();
@@ -483,6 +484,7 @@ impl Backend for StdioBackend {
         };
         if let Some(conn) = conn {
             conn.closing.store(true, Ordering::SeqCst);
+            conn.snapshot_live_descendants();
             conn.close_stdin();
             conn.reap(self.launch.limits.shutdown_grace);
             conn.stop_group();

@@ -27,12 +27,16 @@ pub fn build_post_compact_brief(
     let mut setup_extra = Vec::new();
     let sl = crate::protect::spec_lock::summary(project);
     if sl.damaged {
-        setup_extra.push(format!(
-            "- Spec-Lock ERROR (damaged): {}",
-            sl.error
-                .as_deref()
-                .unwrap_or("corrupt `.sigillum/spec-lock.manifest`")
-        ));
+        let raw_err = sl
+            .error
+            .as_deref()
+            .unwrap_or("corrupt `.sigillum/spec-lock.manifest`");
+        let safe_err = mh_core::text::shown(
+            &mh_core::text::neutralize_untrusted_inline(raw_err),
+            300,
+            "harness_status",
+        );
+        setup_extra.push(format!("- Spec-Lock ERROR (damaged): {safe_err}"));
     } else if sl.configured {
         setup_extra.push(format!(
             "- Spec-Lock active: {} locked path(s) in `.sigillum/spec-lock.manifest`.",
@@ -74,7 +78,7 @@ pub fn build_post_compact_brief(
         }
     }
     let sanitized =
-        mh_core::text::defang_prompt_sentinels(&mh_core::redact::redact_secrets(&brief));
+        mh_core::velum::fence::defang_prompt_sentinels(&mh_core::redact::redact_secrets(&brief));
     mh_core::text::shape_text_fenced(
         &sanitized,
         POST_COMPACT_MAX_CHARS,
@@ -137,12 +141,16 @@ pub fn build_portable_markdown_brief(
 
     let sl = crate::protect::spec_lock::summary(project);
     if sl.damaged {
-        out.push_str(&format!(
-            "- **Spec-Lock ERROR (damaged):** {}\n",
-            sl.error
-                .as_deref()
-                .unwrap_or("corrupt `.sigillum/spec-lock.manifest`")
-        ));
+        let raw_err = sl
+            .error
+            .as_deref()
+            .unwrap_or("corrupt `.sigillum/spec-lock.manifest`");
+        let safe_err = mh_core::text::shown(
+            &mh_core::text::neutralize_untrusted_inline(raw_err),
+            300,
+            "harness_status",
+        );
+        out.push_str(&format!("- **Spec-Lock ERROR (damaged):** {safe_err}\n"));
     } else if sl.configured {
         out.push_str(&format!(
             "- **Spec-Lock:** {} locked path(s) in `.sigillum/spec-lock.manifest`\n",
@@ -184,7 +192,8 @@ pub fn build_portable_markdown_brief(
             out.push_str(&gate_lines.join("\n"));
         }
     }
-    let sanitized = mh_core::text::defang_prompt_sentinels(&mh_core::redact::redact_secrets(&out));
+    let sanitized =
+        mh_core::velum::fence::defang_prompt_sentinels(&mh_core::redact::redact_secrets(&out));
     mh_core::text::shape_text_fenced(
         &sanitized,
         PORTABLE_MARKDOWN_MAX_CHARS,

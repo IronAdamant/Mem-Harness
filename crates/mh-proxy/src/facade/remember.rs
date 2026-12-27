@@ -200,7 +200,8 @@ pub fn run(
                     | "praxis"
             ) {
                 return Err(format!(
-                    "harness_remember: invalid `scope` '{trimmed}' (expected repo | session | cross_repo | behavioral)"
+                    "harness_remember: invalid `scope` '{}' (expected repo | session | cross_repo | behavioral)",
+                    mh_core::text::summary(trimmed, 256)
                 ));
             }
             trimmed
@@ -244,7 +245,8 @@ pub fn run(
             | "guardrail"
     ) {
         return Err(format!(
-            "harness_remember: invalid `kind` '{kind}' (expected decision | constraint | convention | task | question | finding | state | handoff | lesson | anti_pattern)"
+            "harness_remember: invalid `kind` '{}' (expected decision | constraint | convention | task | question | finding | state | handoff | lesson | anti_pattern)",
+            mh_core::text::summary(kind, 256)
         ));
     }
     let title = args

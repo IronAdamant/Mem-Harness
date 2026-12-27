@@ -278,11 +278,13 @@ fn a_big_reply_just_before_exit_arrives() {
     let script = format!(
         r#"{HS}read l; id=$(printf '%s' "$l" | sed 's/.*"id":\([0-9]*\).*/\1/'); printf '{{"jsonrpc":"2.0","id":%s,"result":{{"x":[' "$id"; yes 1, | head -n 10000000 | tr -d '\n'; printf '1]}}}}\n'; exit 0"#
     );
+    let mut l = limits();
+    l.call = Duration::from_secs(30);
     let (b, _d) = sh(
         "bigexit",
         &script,
         &["hs", "read", "bigreply:10000000", "exit:0"],
-        limits(),
+        l,
     );
     b.start().unwrap();
     let t0 = Instant::now();

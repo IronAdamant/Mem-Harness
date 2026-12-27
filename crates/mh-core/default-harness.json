@@ -299,7 +299,7 @@
       "disable_env": "",
       "strip_prefix": "legatus_",
       "disable": [],
-      "role": "lead-only stratified 3-tier cross-model headless dispatcher and Lethal-Trifecta sandbox runner"
+      "role": "lead-only stratified 3-tier cross-model headless dispatcher and OS-native kernel write-fence / Lethal-Trifecta sandbox runner"
     }
   ],
   "ownership": [
@@ -495,7 +495,7 @@
     { "question": "who holds a file, or message another agent", "tool": "hub_who", "also": ["hub_send_message"],
       "phrases": ["file lock", "lock a file", "send a message", "several agents in one working tree"] },
     { "question": "recall cross-project memory, docs, or personal skills", "tool": "mnema_recall", "also": ["mnema_remember"],
-      "phrases": ["cross-project semantic memory", "semantic recall across repos", "bitemporal memory", "mnema rooms", "personal skills", "remember across projects"],
+      "phrases": ["cross-project semantic memory", "cross-repo", "semantic recall across repos", "bitemporal memory", "mnema rooms", "personal skills", "remember across projects"],
       "do_not_use_for": [
         { "pattern": "private note task board or spend", "route_to": "libellus_note" },
         { "pattern": "project rule or convention", "route_to": "relatum_new" },
@@ -524,10 +524,12 @@
       "phrases": ["unsafe audit", "tcb axioms", "transmute", "ffi boundary", "build.rs proc-macro audit", "taint graph"] },
     { "question": "differential binary equivalence or fuzz replay", "tool": "bilanx_run", "also": ["bilanx_replay", "bilanx_fuzz"],
       "phrases": ["differential testing", "compare two binaries", "delta debugging shrinker", "proptest", "cargo-fuzz"] },
-    { "question": "probe installed toolchain or SPDX SecOps audit", "tool": "fabrica_probe", "also": ["fabrica_audit"],
+    { "question": "probe installed toolchain or run SPDX SecOps audit", "tool": "fabrica_probe", "also": ["fabrica_preflight", "fabrica_audit"],
       "phrases": ["toolchain probe", "path shadowing", "spdx compliance", "secops audit", "greenfield baseline"] },
-    { "question": "lead-only cross-model sandboxed dispatch", "tool": "legatus_dispatch", "also": ["legatus_status"],
-      "phrases": ["cross-model dispatch", "headless specialist", "lethal trifecta sandbox", "web-ro envelope"] }
+    { "question": "cross-OS CI preflight or local CI check", "tool": "fabrica_preflight", "also": ["fabrica_probe", "fabrica_audit"],
+      "phrases": ["cross-os ci preflight", "preflight", "local ci check", "cross-os ci", "ci preflight check"] },
+    { "question": "lead-only cross-model sandboxed dispatch", "tool": "legatus_dispatch", "also": ["legatus_status", "legatus_envelope_inspect"],
+      "phrases": ["cross-model dispatch", "headless specialist", "lethal trifecta sandbox", "web-ro envelope", "kernel sandbox", "macos seatbelt", "legatus wrap", "sandboxed worker"] }
   ],
   "templates": {
     "plan_tokens": 300000,

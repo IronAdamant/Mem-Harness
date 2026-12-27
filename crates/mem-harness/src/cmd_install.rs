@@ -129,6 +129,11 @@ pub(crate) fn cmd_install(rest: &[String]) -> Result<(), String> {
         println!("agy plugin validate {q_dir} --strict");
         println!("agy plugin install {q_dir}\n");
         println!("# 3. Restart AGY; the mem-harness MCP server, native hooks and rules load automatically.");
+        println!("# 4. (Optional) Launch AGY inside a Legatus OS-kernel write-fence:");
+        println!("legatus wrap --rw <project> --preset agy,mem-harness -- agy --no-server");
+        println!(
+            "#    Tip: add `--allow-git-write` to enable `git commit` and `probatio_mutate_diff` (`git worktree add`) while keeping `.git/hooks`, `.git/config`, `.git/config.worktree`, and `.sigillum` kernel-locked."
+        );
         return Ok(());
     }
     if host != "claude" {

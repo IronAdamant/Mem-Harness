@@ -238,39 +238,46 @@ impl VerificationContract {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|t| !t.is_empty())?;
+        let sanitize_field = |raw: &str, max_chars: usize| -> String {
+            let single = single_line(raw, max_chars, "");
+            crate::velum::fence::defang_prompt_sentinels(&crate::velum::fence::defang_stored_data(
+                &single,
+            ))
+        };
         let upper = raw_tier.to_ascii_uppercase();
         let (tier, clamp_note) = match upper.as_str() {
             "R0" | "R1" | "R2" | "R3" => (upper, None),
             _ => (
                 "R3".to_string(),
                 Some(format!(
-                    "unrecognized risk_tier '{raw_tier}' clamped upward fail-closed to R3"
+                    "unrecognized risk_tier '{}' clamped upward fail-closed to R3",
+                    sanitize_field(raw_tier, 32)
                 )),
             ),
         };
-        let str_vec = |obj: &Value, key: &str| -> Vec<String> {
+        let str_vec = |obj: &Value, key: &str, max_items: usize, max_chars: usize| -> Vec<String> {
             obj.get(key)
                 .and_then(Value::as_array)
                 .map(|arr| {
                     arr.iter()
                         .filter_map(Value::as_str)
-                        .map(str::trim)
+                        .map(|s| sanitize_field(s, max_chars))
                         .filter(|s| !s.is_empty())
-                        .map(str::to_string)
+                        .take(max_items)
                         .collect()
                 })
                 .unwrap_or_default()
         };
-        let mut reasons = str_vec(vc, "elevation_reasons");
+        let mut reasons = str_vec(vc, "elevation_reasons", 16, 256);
         if reasons.is_empty() {
-            reasons = str_vec(v, "elevation_reasons");
+            reasons = str_vec(v, "elevation_reasons", 16, 256);
         }
         if let Some(note) = clamp_note {
-            if !reasons.iter().any(|r| r == &note) {
+            if !reasons.iter().any(|r| r == &note) && reasons.len() < 16 {
                 reasons.push(note);
             }
         }
-        let oracles = str_vec(vc, "required_oracles");
+        let oracles = str_vec(vc, "required_oracles", 16, 128);
         let defaults = CriticBlockingScope::for_tier(&tier);
         let scope = match vc.get("critic_blocking_scope") {
             Some(s) if s.as_object().is_some() => CriticBlockingScope {
@@ -339,24 +346,50 @@ impl VerificationContract {
     /// Canonical Markdown block injected identically into `builder`, `runner`,
     /// and `critic`/`reviewer` cards so every role judges against one shared contract.
     pub fn render_card_block(&self) -> String {
+        let defang_list = |items: &[String], max_items: usize, max_chars: usize, sep: &str| {
+            items
+                .iter()
+                .map(|s| {
+                    let single = single_line(s, max_chars, "");
+                    crate::velum::fence::defang_prompt_sentinels(
+                        &crate::velum::fence::defang_stored_data(&single),
+                    )
+                })
+                .filter(|s| !s.is_empty())
+                .take(max_items)
+                .collect::<Vec<_>>()
+                .join(sep)
+        };
         let reasons = if self.elevation_reasons.is_empty() {
             "none".to_string()
         } else {
-            self.elevation_reasons.join("; ")
+            let joined = defang_list(&self.elevation_reasons, 16, 256, "; ");
+            if joined.is_empty() {
+                "none".to_string()
+            } else {
+                joined
+            }
         };
         let oracles = if self.required_oracles.is_empty() {
             "none declared".to_string()
         } else {
-            self.required_oracles.join(", ")
+            let joined = defang_list(&self.required_oracles, 16, 128, ", ");
+            if joined.is_empty() {
+                "none declared".to_string()
+            } else {
+                joined
+            }
         };
+        let tier = crate::velum::fence::defang_prompt_sentinels(
+            &crate::velum::fence::defang_stored_data(&single_line(&self.risk_tier, 16, "R3")),
+        );
         let s = &self.critic_blocking_scope;
         format!(
             "## Verification Contract (Chisel)\n\
-             - risk_tier: {}\n\
+             - risk_tier: {tier}\n\
              - elevation_reasons: {reasons}\n\
              - required_oracles: {oracles}\n\
              - critic_blocking_scope: enforce_full_sanitizer_matrix={}, enforce_adversarial_gate_redteam={}, enforce_zero_silent_p2={}, max_remediation_cycles={}",
-            self.risk_tier,
             s.enforce_full_sanitizer_matrix,
             s.enforce_adversarial_gate_redteam,
             s.enforce_zero_silent_p2,

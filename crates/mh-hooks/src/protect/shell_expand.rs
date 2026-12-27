@@ -1,11 +1,14 @@
 //! Compound shell-wrapper expansion (`cmd /c`, `powershell`, `sh -c`, `iex`,
 //! `Start-Process`, `forfiles`, `find -exec`, `xargs`) with fail-closed depth cap (MH2-2).
 
-use super::shell_lex::{cmd_stem, parse_segments, Segment, Tok};
+use super::shell_lex::{
+    cmd_stem, expand_home_prefix, parse_segments, strip_posix_backslash_escapes, Segment, Tok,
+};
 use super::shell_ps::{
     extract_iex_command, extract_ps_encoded, extract_shell_inline_command,
     extract_start_process_command, PsEncoded,
 };
+use std::path::{Path, PathBuf};
 
 /// Maximum nested shell wrapper expansion depth; deeper nesting fails closed.
 pub(super) const MAX_EXPAND_DEPTH: usize = 3;
@@ -26,12 +29,136 @@ fn is_ps_type_cast(tok: &str) -> bool {
     tok.starts_with('[') && tok.ends_with(']') && tok.len() >= 3 && !tok.contains("::")
 }
 
+/// Compute the effective working directory for `seg` after honoring any
+/// leading `env -C <dir>` / `env --chdir=<dir>` (or `sudo -D <dir>`) prefix
+/// tokens skipped by [`command_index`], expanding shell variables via `vars`.
+pub(super) fn env_prefix_effective_cwd(
+    base: &Path,
+    seg: &Segment,
+    ci: usize,
+    vars: &super::shell_vars::VarTable,
+) -> PathBuf {
+    let mut dir = base.to_path_buf();
+    let prefix = &seg.tokens[..ci.min(seg.tokens.len())];
+    let mut i = 0;
+    while i < prefix.len() {
+        let stem = cmd_stem(&prefix[i].text);
+        if stem == "env" {
+            i += 1;
+            while i < prefix.len() {
+                let raw = prefix[i].text.trim();
+                if raw == "--" {
+                    i += 1;
+                    break;
+                }
+                if matches!(raw, "-C" | "--chdir") {
+                    if let Some(next) = prefix.get(i + 1) {
+                        let exp = vars.expand(next.text.trim());
+                        let v = if next.unquoted_backslash {
+                            strip_posix_backslash_escapes(&exp).unwrap_or(exp)
+                        } else {
+                            exp
+                        };
+                        let p = PathBuf::from(expand_home_prefix(&v));
+                        dir = if p.is_absolute() { p } else { dir.join(p) };
+                    }
+                    i += 2;
+                    continue;
+                }
+                if let Some(val) = raw
+                    .strip_prefix("--chdir=")
+                    .or_else(|| raw.strip_prefix("-C").filter(|s| !s.is_empty()))
+                {
+                    let exp = vars.expand(val.trim());
+                    let v = if prefix[i].unquoted_backslash {
+                        strip_posix_backslash_escapes(&exp).unwrap_or(exp)
+                    } else {
+                        exp
+                    };
+                    let p = PathBuf::from(expand_home_prefix(&v));
+                    dir = if p.is_absolute() { p } else { dir.join(p) };
+                    i += 1;
+                    continue;
+                }
+                if matches!(raw, "-u" | "--unset") {
+                    i += 2;
+                    continue;
+                }
+                if raw.starts_with('-') || is_env_assignment(raw) {
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+            continue;
+        }
+        if stem == "sudo" {
+            i += 1;
+            while i < prefix.len() {
+                let raw = prefix[i].text.trim();
+                if raw == "--" {
+                    i += 1;
+                    break;
+                }
+                if matches!(raw, "-D" | "--chdir") {
+                    if let Some(next) = prefix.get(i + 1) {
+                        let exp = vars.expand(next.text.trim());
+                        let v = if next.unquoted_backslash {
+                            strip_posix_backslash_escapes(&exp).unwrap_or(exp)
+                        } else {
+                            exp
+                        };
+                        let p = PathBuf::from(expand_home_prefix(&v));
+                        dir = if p.is_absolute() { p } else { dir.join(p) };
+                    }
+                    i += 2;
+                    continue;
+                }
+                if let Some(val) = raw
+                    .strip_prefix("--chdir=")
+                    .or_else(|| raw.strip_prefix("-D").filter(|s| !s.is_empty()))
+                {
+                    let exp = vars.expand(val.trim());
+                    let v = if prefix[i].unquoted_backslash {
+                        strip_posix_backslash_escapes(&exp).unwrap_or(exp)
+                    } else {
+                        exp
+                    };
+                    let p = PathBuf::from(expand_home_prefix(&v));
+                    dir = if p.is_absolute() { p } else { dir.join(p) };
+                    i += 1;
+                    continue;
+                }
+                if matches!(
+                    raw,
+                    "-u" | "-g" | "-C" | "-h" | "-p" | "-r" | "-t" | "-T" | "-U"
+                ) {
+                    i += 2;
+                    continue;
+                }
+                if raw.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    dir
+}
+
 /// Index of the actual command token in `seg`, case-insensitively skipping
 /// wrapper prefixes & flags (`call`, `start /b`, `env -i/-u`, `sudo`, `timeout`,
 /// `nohup`, `nice`, `exec`, `command`, `VAR=a/b`, PS `$var =` / `[void]`).
 pub(super) fn command_index(seg: &Segment) -> Option<usize> {
     let mut i = 0;
     while i < seg.tokens.len() {
+        if seg.tokens[i].after_redir || seg.tokens[i].after_stdin_redir {
+            i += 1;
+            continue;
+        }
         let t = seg.tokens[i].text.trim();
         if t.is_empty() {
             i += 1;
@@ -52,8 +179,13 @@ pub(super) fn command_index(seg: &Segment) -> Option<usize> {
         }
         let stem = cmd_stem(t);
         match stem.as_str() {
-            "." | "source" | "call" | "nohup" | "time" | "setsid" | "then" | "do" | "else"
-            | "!" => {
+            "." | "source" => {
+                i += 1;
+                if seg.tokens.get(i).is_some_and(|tok| tok.text.trim() == "--") {
+                    i += 1;
+                }
+            }
+            "call" | "nohup" | "time" | "setsid" | "then" | "do" | "else" | "!" => {
                 i += 1;
             }
             "command" | "builtin" | "exec" => {
@@ -539,6 +671,7 @@ fn extract_wrapper_inner(seg: &Segment, prev: Option<&Segment>) -> Option<String
             (!joined.is_empty()).then(|| joined.join(" "))
         }
         "env" => extract_env_split_string(rest),
+        "zip" => extract_zip_test_command(rest),
         "bilanx" => extract_bilanx_cli_cmds(rest),
         "praxis" | "chisel" => extract_subcmd_run_cmd(rest),
         "iex" | "invoke-expression" => extract_iex_command(rest),
@@ -563,8 +696,9 @@ fn extract_wrapper_inner(seg: &Segment, prev: Option<&Segment>) -> Option<String
                     .map(|body| {
                         let flag = if matches!(
                             other,
-                            "node" | "deno" | "bun" | "ruby" | "perl" | "osascript"
-                        ) {
+                            "node" | "deno" | "bun" | "ruby" | "perl" | "osascript" | "lua"
+                        ) || other.starts_with("lua")
+                        {
                             "-e"
                         } else if other == "php" {
                             "-r"
@@ -579,12 +713,57 @@ fn extract_wrapper_inner(seg: &Segment, prev: Option<&Segment>) -> Option<String
     }
 }
 
+fn extract_zip_test_command(rest: &[Tok]) -> Option<String> {
+    let mut i = 0;
+    while i < rest.len() {
+        let arg = rest[i].text.trim();
+        if arg == "--" {
+            break;
+        }
+        if matches!(arg, "-TT" | "--unzip-command") {
+            return rest
+                .get(i + 1)
+                .map(|t| t.text.trim().to_string())
+                .filter(|s| !s.is_empty());
+        }
+        if let Some(val) = arg
+            .strip_prefix("--unzip-command=")
+            .or_else(|| arg.strip_prefix("-TT"))
+            .filter(|s| !s.is_empty())
+        {
+            return Some(val.trim().to_string());
+        }
+        i += 1;
+    }
+    None
+}
+
 fn extract_env_split_string(rest: &[Tok]) -> Option<String> {
+    let mut chdir: Option<String> = None;
     let mut i = 0;
     while i < rest.len() {
         let arg = rest[i].text.trim();
         if arg == "--" {
             return None;
+        }
+        if matches!(arg, "-C" | "--chdir") {
+            if let Some(next) = rest.get(i + 1) {
+                let v = next.text.trim();
+                if !v.is_empty() {
+                    chdir = Some(v.to_string());
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg
+            .strip_prefix("--chdir=")
+            .or_else(|| arg.strip_prefix("-C"))
+            .filter(|s| !s.is_empty())
+        {
+            chdir = Some(val.trim().to_string());
+            i += 1;
+            continue;
         }
         if matches!(arg, "-S" | "--split-string") {
             let payload = rest.get(i + 1).map(|t| t.text.trim()).unwrap_or("");
@@ -598,7 +777,14 @@ fn extract_env_split_string(rest: &[Tok]) -> Option<String> {
                 parts.push(payload);
             }
             parts.extend(tail);
-            return (!parts.is_empty()).then(|| parts.join(" "));
+            if parts.is_empty() {
+                return None;
+            }
+            let joined = parts.join(" ");
+            return Some(match chdir {
+                Some(dir) => format!("(cd {} && {joined})", shell_quote_tok(&dir)),
+                None => joined,
+            });
         }
         if let Some(val) = arg
             .strip_prefix("--split-string=")
@@ -612,9 +798,13 @@ fn extract_env_split_string(rest: &[Tok]) -> Option<String> {
                     .map(|t| t.text.trim())
                     .filter(|t| !t.is_empty()),
             );
-            return Some(parts.join(" "));
+            let joined = parts.join(" ");
+            return Some(match chdir {
+                Some(dir) => format!("(cd {} && {joined})", shell_quote_tok(&dir)),
+                None => joined,
+            });
         }
-        if matches!(arg, "-u" | "--unset" | "-C" | "--chdir") {
+        if matches!(arg, "-u" | "--unset") {
             i += 2;
         } else {
             i += 1;
@@ -808,7 +998,14 @@ fn extract_posix_substitutions(cmd: &str) -> Vec<String> {
             continue;
         }
         let is_dollar_sub = c == '$' && chars.get(i + 1) == Some(&'(');
-        let is_proc_sub = !in_double && matches!(c, '<' | '>') && chars.get(i + 1) == Some(&'(');
+        let is_zsh_eq_sub = !in_double
+            && c == '='
+            && chars.get(i + 1) == Some(&'(')
+            && (i == 0
+                || chars[i - 1].is_whitespace()
+                || matches!(chars[i - 1], ';' | '&' | '|' | '(' | '{'));
+        let is_proc_sub = (!in_double && matches!(c, '<' | '>') && chars.get(i + 1) == Some(&'('))
+            || is_zsh_eq_sub;
         if is_dollar_sub || is_proc_sub {
             let start = i + 2;
             let mut j = start;
@@ -988,8 +1185,9 @@ fn wrap_heredoc_target(head: &str, body: &str) -> Option<String> {
         if super::shell_script::is_script_interpreter(&stem) {
             let flag = if matches!(
                 stem.as_str(),
-                "node" | "deno" | "bun" | "ruby" | "perl" | "osascript"
-            ) {
+                "node" | "deno" | "bun" | "ruby" | "perl" | "osascript" | "lua"
+            ) || stem.starts_with("lua")
+            {
                 "-e"
             } else if stem == "php" {
                 "-r"
@@ -1030,7 +1228,15 @@ pub(super) fn expand_segments(cmd: &str, depth: usize) -> (Vec<Segment>, bool) {
         if depth >= MAX_EXPAND_DEPTH {
             depth_exceeded = true;
         } else {
-            let (nested, nested_over) = expand_segments(&sub, depth + 1);
+            let (mut nested, nested_over) = expand_segments(&sub, depth + 1);
+            // Isolate command/process substitutions so a `cd` inside one cannot
+            // leak into subsequent substitutions or outer segments.
+            for seg in &mut nested {
+                seg.subshell_depth += 1;
+            }
+            if let Some(first) = nested.first_mut() {
+                first.min_depth_before = 0;
+            }
             out.extend(nested);
             depth_exceeded |= nested_over;
         }

@@ -30,11 +30,13 @@ fn tmp_spec_locked_repo(tag: &str) -> PathBuf {
     std::fs::create_dir_all(dir.join(".sigillum")).unwrap();
     std::fs::create_dir_all(dir.join("specs")).unwrap();
     std::fs::create_dir_all(dir.join("src")).unwrap();
-    std::fs::write(dir.join("specs/auth.spec.md"), "# Auth Spec\n").unwrap();
+    let spec_bytes = b"# Auth Spec\n";
+    std::fs::write(dir.join("specs/auth.spec.md"), spec_bytes).unwrap();
     std::fs::write(dir.join("src/ok.rs"), "fn ok() {}\n").unwrap();
+    let stamp = mh_core::velum::stamp::hash(spec_bytes, mh_core::velum::stamp::Scheme::C1).unwrap();
     std::fs::write(
         dir.join(".sigillum/spec-lock.manifest"),
-        "# sigillum-spec-lock-v1\nsha256-c1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  specs/auth.spec.md\n",
+        format!("# sigillum-spec-lock-v1\n{stamp}  specs/auth.spec.md\n"),
     )
     .unwrap();
     dir

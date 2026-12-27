@@ -93,8 +93,8 @@ pub(super) fn reader_loop(core: Arc<Core>, conn: Arc<Conn>, stdout: impl Read) {
     let mut r = BufReader::with_capacity(64 * 1024, stdout);
     let mut buf = Vec::new();
     loop {
-        if r.buffer().is_empty() {
-            // Nothing half-read: the next read may wait for the server.
+        if r.buffer().is_empty() && !conn.closed.load(Ordering::SeqCst) {
+            // Nothing half-read and connection still open: the next read may wait for the server.
             conn.stdout_busy.store(false, Ordering::SeqCst);
         }
         match read_line_capped(&mut r, &mut buf, MAX_LINE, false, Some(&conn.stdout_busy)) {

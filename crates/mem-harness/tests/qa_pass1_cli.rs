@@ -79,6 +79,9 @@ fn write_self_mcp_config(
                             "MEM_HARNESS_PROJECT",
                             Value::str(inner_repo.to_string_lossy()),
                         ),
+                        // Emulate a normal non-lead backend (hiding inner `harness_measure`
+                        // so `schema_cache::load` anti-smuggling accepts the cached tools).
+                        ("MEM_HARNESS_SUBAGENT", Value::str("1")),
                     ]),
                 ),
             ];

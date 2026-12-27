@@ -21,7 +21,8 @@ impl Shared {
             let msg = if name == "harness_measure" {
                 "harness_measure is for the lead only and does not show a sub-agent figures about itself.".to_string()
             } else {
-                format!("{name} is strictly lead-only and cannot be invoked by a sub-agent.")
+                let shown = mh_core::text::summary(name, 256);
+                format!("{shown} is strictly lead-only and cannot be invoked by a sub-agent.")
             };
             let bname = match &target {
                 Target::Backend(i, _) => self.backends()[*i].name(),
@@ -51,10 +52,13 @@ impl Shared {
                 let run = self.natives[i].run.clone();
                 match catch_unwind(AssertUnwindSafe(|| run(arguments))) {
                     Ok(r) => native(r),
-                    Err(_) => Reply::Result(text::text_result(
-                        format!("{name} failed: the harness tool panicked"),
-                        true,
-                    )),
+                    Err(_) => {
+                        let shown = mh_core::text::summary(name, 256);
+                        Reply::Result(text::text_result(
+                            format!("{shown} failed: the harness tool panicked"),
+                            true,
+                        ))
+                    }
                 }
             }
             Target::Backend(i, tool) => {

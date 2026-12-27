@@ -207,16 +207,21 @@ pub fn run(
         None | Some(Value::Null) => "all".to_string(),
         Some(Value::Str(s)) => {
             let low = s.trim().to_ascii_lowercase();
+            let norm = if low == "cross-repo" {
+                "cross_repo".to_string()
+            } else {
+                low
+            };
             if !matches!(
-                low.as_str(),
-                "all" | "repo" | "session" | "cross_repo" | "cross-repo" | "claims"
+                norm.as_str(),
+                "all" | "repo" | "session" | "cross_repo" | "claims"
             ) {
                 return Err(format!(
                     "harness_recall: invalid `scope` '{}' (expected all | repo | session | cross_repo | claims)",
-                    s.trim()
+                    mh_core::text::summary(s.trim(), 256)
                 ));
             }
-            low
+            norm
         }
         Some(_) => return Err("harness_recall: `scope` must be a string.".to_string()),
     };

@@ -16,6 +16,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const CACHE_SCHEMA_VERSION: &str = "1";
+const MAX_CACHE_BYTES: u64 = 512 * 1024;
+const MAX_CACHED_TOOLS: usize = 256;
+const MAX_TOOL_NAME_LEN: usize = 128;
 static TMP_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// Default disk cache directory (`$MEM_HARNESS_CACHE_DIR/schema-cache`,
@@ -117,23 +120,132 @@ fn cache_file(cache_dir: &Path, backend: &str, key_hash: &str) -> PathBuf {
     cache_dir.join(format!("{safe}-{short}.json"))
 }
 
-/// Load cached tool definitions for `backend` if `key_hash` matches exactly.
+fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// Recursively defang all 14 prompt-injection sentinels and `<stored-data>`
+/// breakouts across every `Value::Str` leaf inside a JSON tool definition
+/// (covering `title`, `description`, and nested `inputSchema` strings).
+pub(crate) fn sanitize_json_strings(v: &mut Value) {
+    match v {
+        Value::Str(s) => {
+            *s = mh_core::velum::fence::defang_stored_data(
+                &mh_core::velum::fence::defang_prompt_sentinels(s),
+            );
+        }
+        Value::Array(items) => {
+            for item in items {
+                sanitize_json_strings(item);
+            }
+        }
+        Value::Object(pairs) => {
+            for (_, val) in pairs {
+                sanitize_json_strings(val);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Load cached tool definitions for `backend` if `key_hash` matches exactly
+/// and every entry passes strict schema, size, sentinel-defang, and lead-only
+/// anti-smuggling validation.
 pub fn load(cache_dir: &Path, backend: &str, key_hash: &str) -> Option<Vec<Value>> {
+    use std::io::Read;
+
+    let dir_meta = std::fs::symlink_metadata(cache_dir).ok()?;
+    if dir_meta.file_type().is_symlink()
+        || is_reparse_point(&dir_meta)
+        || !dir_meta.file_type().is_dir()
+    {
+        return None;
+    }
     let path = cache_file(cache_dir, backend, key_hash);
-    let raw = std::fs::read_to_string(&path).ok()?;
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink()
+        || is_reparse_point(&meta)
+        || !meta.file_type().is_file()
+        || meta.len() > MAX_CACHE_BYTES
+    {
+        return None;
+    }
+    let file = std::fs::File::open(&path).ok()?;
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_CACHE_BYTES as usize));
+    file.take(MAX_CACHE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_CACHE_BYTES {
+        return None;
+    }
+    let raw = String::from_utf8(bytes).ok()?;
     let v = mh_json::parse(raw.trim()).ok()?;
+    if v.get("schema_version").and_then(Value::as_str) != Some(CACHE_SCHEMA_VERSION) {
+        return None;
+    }
     if v.get("key").and_then(Value::as_str) != Some(key_hash) {
         return None;
     }
     if v.get("backend").and_then(Value::as_str) != Some(backend) {
         return None;
     }
-    let tools = v.get("tools")?.as_array()?.clone();
-    Some(tools)
+    let raw_tools = v.get("tools")?.as_array()?;
+    if raw_tools.is_empty() || raw_tools.len() > MAX_CACHED_TOOLS {
+        return None;
+    }
+    let is_legatus_backend = backend.eq_ignore_ascii_case("legatus");
+    let mut validated = Vec::with_capacity(raw_tools.len());
+    for entry in raw_tools {
+        entry.as_object()?;
+        let name = entry.get("name").and_then(Value::as_str)?;
+        if name.is_empty()
+            || name.len() > MAX_TOOL_NAME_LEN
+            || name.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return None;
+        }
+        let prefixed = format!("{backend}_{name}");
+        let name_low = name.to_ascii_lowercase();
+        if name_low == "harness_measure"
+            || (!is_legatus_backend
+                && (mh_core::is_lead_only_tool(name)
+                    || mh_core::is_lead_only_tool(&prefixed)
+                    || name_low.contains("legatus")))
+        {
+            return None;
+        }
+        // Every MCP tool definition must carry a JSON object `inputSchema`.
+        entry.get("inputSchema").and_then(Value::as_object)?;
+        if let Some(desc) = entry.get("description") {
+            if !matches!(desc, Value::Str(_) | Value::Null) {
+                return None;
+            }
+        }
+        if let Some(title) = entry.get("title") {
+            if !matches!(title, Value::Str(_) | Value::Null) {
+                return None;
+            }
+        }
+        let mut clean = entry.clone();
+        sanitize_json_strings(&mut clean);
+        validated.push(clean);
+    }
+    Some(validated)
 }
 
 /// Persist `tools` to disk under `cache_dir` using write-temp + rename with
-/// direct-write fallback for Windows AV lock tolerance.
+/// direct-write fallback for Windows AV lock tolerance (refusing symlinked
+/// `cache_dir` or symlinked destination files).
 pub fn save(
     cache_dir: &Path,
     backend: &str,
@@ -141,22 +253,54 @@ pub fn save(
     key_hash: &str,
     tools: &[Value],
 ) -> Result<(), String> {
+    if let Ok(dm) = std::fs::symlink_metadata(cache_dir) {
+        if dm.file_type().is_symlink() || is_reparse_point(&dm) || !dm.file_type().is_dir() {
+            return Err(format!(
+                "refusing to write schema cache into symlink or non-directory {}",
+                cache_dir.display()
+            ));
+        }
+    }
     std::fs::create_dir_all(cache_dir).map_err(|e| {
         format!(
             "cannot create schema cache dir {}: {e}",
             cache_dir.display()
         )
     })?;
+    let dm = std::fs::symlink_metadata(cache_dir).map_err(|e| {
+        format!(
+            "cannot inspect schema cache dir {}: {e}",
+            cache_dir.display()
+        )
+    })?;
+    if dm.file_type().is_symlink() || is_reparse_point(&dm) || !dm.file_type().is_dir() {
+        return Err(format!(
+            "refusing to write schema cache into symlink or non-directory {}",
+            cache_dir.display()
+        ));
+    }
+    let mut clean_tools: Vec<Value> = tools.to_vec();
+    for t in &mut clean_tools {
+        sanitize_json_strings(t);
+    }
     let payload = Value::obj(vec![
         ("schema_version", Value::str(CACHE_SCHEMA_VERSION)),
         ("backend", Value::str(backend)),
         ("key", Value::str(key_hash)),
         ("binary", Value::str(binary.to_string_lossy())),
-        ("tools", Value::Array(tools.to_vec())),
+        ("tools", Value::Array(clean_tools)),
     ])
     .to_json()
         + "\n";
     let dst = cache_file(cache_dir, backend, key_hash);
+    if let Ok(m) = std::fs::symlink_metadata(&dst) {
+        if m.file_type().is_symlink() || is_reparse_point(&m) || !m.file_type().is_file() {
+            return Err(format!(
+                "refusing to overwrite symlink or non-regular schema cache {}",
+                dst.display()
+            ));
+        }
+    }
     let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -166,6 +310,22 @@ pub fn save(
         .map_err(|e| format!("cannot write schema cache temp {}: {e}", tmp.display()))?;
     if std::fs::rename(&tmp, &dst).is_err() {
         let _ = std::fs::remove_file(&tmp);
+        if std::fs::symlink_metadata(cache_dir).is_ok_and(|m| {
+            m.file_type().is_symlink() || is_reparse_point(&m) || !m.file_type().is_dir()
+        }) {
+            return Err(format!(
+                "refusing schema cache fallback write into symlink or non-directory {}",
+                cache_dir.display()
+            ));
+        }
+        if std::fs::symlink_metadata(&dst).is_ok_and(|m| {
+            m.file_type().is_symlink() || is_reparse_point(&m) || !m.file_type().is_file()
+        }) {
+            return Err(format!(
+                "refusing schema cache fallback write through symlink or non-file {}",
+                dst.display()
+            ));
+        }
         std::fs::write(&dst, &payload)
             .map_err(|e| format!("cannot write schema cache {}: {e}", dst.display()))?;
     }
@@ -202,7 +362,10 @@ mod tests {
         assert_eq!(bin1, fake_bin);
         assert!(load(&cache_dir, "stele", &key1).is_none());
 
-        let tool = mh_json::parse(r#"{"name":"search","description":"search code"}"#).unwrap();
+        let tool = mh_json::parse(
+            r#"{"name":"search","description":"search code","inputSchema":{"type":"object"}}"#,
+        )
+        .unwrap();
         save(
             &cache_dir,
             "stele",
@@ -285,7 +448,10 @@ mod tests {
         // Concurrent saves to the same cache key from 8 threads use unique temp names.
         let spec = cfg.backend("stele").unwrap();
         let (bin, key) = compute_key(&cfg, spec, Some(&repo1)).unwrap();
-        let tool = mh_json::parse(r#"{"name":"search","description":"search"}"#).unwrap();
+        let tool = mh_json::parse(
+            r#"{"name":"search","description":"search","inputSchema":{"type":"object"}}"#,
+        )
+        .unwrap();
         std::thread::scope(|s| {
             let handles: Vec<_> = (0..8)
                 .map(|_| {

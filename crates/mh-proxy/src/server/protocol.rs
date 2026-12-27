@@ -125,7 +125,7 @@ impl Shared {
             other => self.send_error(
                 id,
                 METHOD_NOT_FOUND,
-                format!("method not found: {other}"),
+                format!("method not found: {}", mh_core::text::summary(other, 256)),
                 None,
             ),
         }
@@ -335,7 +335,8 @@ impl Shared {
             let msg = if name == "harness_measure" {
                 "harness_measure is for the lead only and does not show a sub-agent figures about itself.".to_string()
             } else {
-                format!("{name} is strictly lead-only and cannot be invoked by a sub-agent.")
+                let shown = mh_core::text::summary(name, 256);
+                format!("{shown} is strictly lead-only and cannot be invoked by a sub-agent.")
             };
             let bname = self
                 .owner_of(name)
@@ -415,9 +416,10 @@ impl Shared {
                 }
             }))
             .unwrap_or_else(|p| {
+                let shown = mh_core::text::summary(&name, 256);
                 Reply::Result(text::text_result(
                     format!(
-                        "{name} failed: the harness panicked: {}",
+                        "{shown} failed: the harness panicked: {}",
                         panic_text(p.as_ref())
                     ),
                     true,

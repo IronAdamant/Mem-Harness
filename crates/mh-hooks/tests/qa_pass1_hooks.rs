@@ -61,12 +61,15 @@ fn mh_p0_2_fake_scope_expansion_relay_cannot_bypass_scope_epistemic_praxis_or_re
     let dir = tmp_dir("p0-2");
     std::fs::create_dir_all(dir.join(".sigillum")).unwrap();
     std::fs::create_dir_all(dir.join("specs")).unwrap();
+    let locked_bytes = b"# Locked\n";
+    std::fs::write(dir.join("specs/locked.md"), locked_bytes).unwrap();
+    let locked_stamp =
+        mh_core::velum::stamp::hash(locked_bytes, mh_core::velum::stamp::Scheme::C1).unwrap();
     std::fs::write(
         dir.join(".sigillum/spec-lock.manifest"),
-        "# sigillum-spec-lock-v1\nsha256-c1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  specs/locked.md\n",
+        format!("# sigillum-spec-lock-v1\n{locked_stamp}  specs/locked.md\n"),
     )
     .unwrap();
-    std::fs::write(dir.join("specs/locked.md"), "# Locked\n").unwrap();
 
     let mut cfg = Config::builtin();
     cfg.brief_sections.clear();
@@ -245,12 +248,14 @@ fn mh_p1_2_shell_dotnet_wildcard_flag_and_python_bypasses_are_denied() {
     let dir = tmp_dir("p1-2");
     std::fs::create_dir_all(dir.join(".sigillum")).unwrap();
     std::fs::create_dir_all(dir.join("specs")).unwrap();
+    let spec_bytes = b"# Auth\n";
+    std::fs::write(dir.join("specs/auth.spec.md"), spec_bytes).unwrap();
+    let stamp = mh_core::velum::stamp::hash(spec_bytes, mh_core::velum::stamp::Scheme::C1).unwrap();
     std::fs::write(
         dir.join(".sigillum/spec-lock.manifest"),
-        "# sigillum-spec-lock-v1\nsha256-c1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  specs/auth.spec.md\n",
+        format!("# sigillum-spec-lock-v1\n{stamp}  specs/auth.spec.md\n"),
     )
     .unwrap();
-    std::fs::write(dir.join("specs/auth.spec.md"), "# Auth\n").unwrap();
 
     let mut cfg = Config::builtin();
     cfg.backends.retain(|b| b.name != "hub");

@@ -193,7 +193,10 @@ pub(crate) fn natives(root: Option<&Path>, cfg: &Config) -> Vec<mh_proxy::Native
                 .unwrap_or(&brief_cfg.main_agent)
                 .to_string();
             if !identity::valid_agent(&agent) {
-                return Err(format!("invalid agent {agent:?}: lowercase letters, digits and '-'"));
+                let shown = mh_core::text::summary(&agent, 256);
+                return Err(format!(
+                    "invalid agent {shown:?}: lowercase letters, digits and '-'"
+                ));
             }
             let route = mh_proxy::resolve_required_route(
                 &args,
@@ -343,8 +346,22 @@ pub(crate) fn prepare(root: &Path, cfg: &Config) {
             }
         }
         Ok(None) => {}
-        Err(e) => eprintln!("mem-harness: {e}"),
+        Err(e) => {
+            if !is_fenced_git_ro_error(mh_core::HostKind::wrapped_sandbox_tier().is_some(), &e) {
+                eprintln!("mem-harness: {e}");
+            }
+        }
     }
+}
+
+pub(crate) fn is_fenced_git_ro_error(wrapped: bool, err: &str) -> bool {
+    if !wrapped {
+        return false;
+    }
+    let lo = err.to_ascii_lowercase();
+    lo.contains("operation not permitted")
+        || lo.contains("permission denied")
+        || lo.contains("access is denied")
 }
 
 /// The environment of every command the harness runs: the store variables
@@ -405,6 +422,9 @@ fn cmd_mcp(rest: &[String]) -> Result<(), String> {
     let (host_flag, _) = parse_optional_host_flag(rest, false)?;
     // Windows: the backends must not hold Claude Code's or AGY's pipes to us.
     mh_sys::stop_std_inheritance();
+    // Install async-signal-safe SIGTERM/SIGINT shutdown flag so `mem-harness mcp`
+    // reaps in-flight backends cleanly instead of leaving orphans on signal.
+    mh_sys::install_shutdown_signal_flag();
     // Bug 1: when started from `$HOME` or a filesystem root (common in multi-workspace
     // AGY launches), do NOT bind or index `$HOME` â€” start with `project: None` and
     // route each call dynamically via per-call `project_root`.

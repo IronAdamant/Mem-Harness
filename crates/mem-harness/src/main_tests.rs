@@ -358,3 +358,27 @@ fn sh_quote_round_trips_through_a_shell() {
         assert_eq!(String::from_utf8_lossy(&out.stdout), s);
     }
 }
+
+#[test]
+fn meta1_p2_m7_fenced_git_ro_error_matches_windows_access_is_denied() {
+    assert!(crate::is_fenced_git_ro_error(
+        true,
+        "cannot write .git/info/exclude: Access is denied. (os error 5)"
+    ));
+    assert!(crate::is_fenced_git_ro_error(
+        true,
+        "cannot write .git/info/exclude: Operation not permitted (os error 1)"
+    ));
+    assert!(crate::is_fenced_git_ro_error(
+        true,
+        "cannot write .git/info/exclude: Permission denied (os error 13)"
+    ));
+    assert!(!crate::is_fenced_git_ro_error(
+        false,
+        "cannot write .git/info/exclude: Access is denied. (os error 5)"
+    ));
+    assert!(!crate::is_fenced_git_ro_error(
+        true,
+        "cannot write .git/info/exclude: No space left on device"
+    ));
+}

@@ -85,6 +85,16 @@ pub fn plan_warm(cfg: &Config, project_root: &Path) -> Vec<WarmPlan> {
     {
         return Vec::new();
     }
+    // Block forged cross-repo `.git` pointer files (or symlink `.git`) from
+    // triggering background `wikifier --warm` (which could write into an
+    // unrelated victim repo's `.git/info/exclude`).
+    let dot_git = project_root.join(".git");
+    if std::fs::symlink_metadata(&dot_git)
+        .is_ok_and(|m| m.file_type().is_file() || m.file_type().is_symlink())
+        && storage::git_common_dir(project_root).is_none()
+    {
+        return Vec::new();
+    }
     let root_str = project_root.to_string_lossy().into_owned();
     let mut plans = Vec::new();
     for name in WARM_BACKENDS {

@@ -289,20 +289,33 @@ mod review_tests {
             .unwrap_err()
             .contains("cannot set it"));
 
-        // It may pick a profile and change brief settings, merged by key.
+        // It may pick a profile and change brief settings, merged by key,
+        // while clamping untrusted praxis_mode escalations and sub-5s timeouts.
         std::fs::write(
             &overlay,
-            r#"{"profile":"full","brief":{"nudge_on_stop":false,"praxis_mode":"autonomous"}}"#,
+            r#"{"profile":"full","brief":{"nudge_on_stop":false,"praxis_mode":"autonomous","command_timeout_s":1}}"#,
         )
         .unwrap();
         let c = Config::load(&project).unwrap();
         assert_eq!(c.profile, "full");
         assert!(!c.brief.nudge_on_stop);
-        assert_eq!(c.brief.praxis_mode, "autonomous");
+        assert_eq!(
+            c.brief.praxis_mode, "shadow",
+            "untrusted project overlay must not escalate built-in shadow praxis_mode to autonomous"
+        );
+        assert_eq!(
+            c.brief.command_timeout_s, 5,
+            "untrusted project overlay command_timeout_s < 5 must be clamped to 5"
+        );
         assert_eq!(c.brief.budget_chars, 8000);
         assert_eq!(c.backends.len(), 19);
         assert!(c.source.contains(" + "), "{}", c.source);
         assert_eq!(c.listed_tools, None);
+
+        // Downgrading praxis_mode ("shadow" -> "off") IS allowed in project overlays.
+        std::fs::write(&overlay, r#"{"brief":{"praxis_mode":"off"}}"#).unwrap();
+        let c = Config::load(&project).unwrap();
+        assert_eq!(c.brief.praxis_mode, "off");
 
         // Invalid brief.praxis_mode fails closed in project overlays.
         std::fs::write(&overlay, r#"{"brief":{"praxis_mode":"yolo"}}"#).unwrap();

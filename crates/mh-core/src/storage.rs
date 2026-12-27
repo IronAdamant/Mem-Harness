@@ -347,34 +347,276 @@ const EXCLUDE_END: &str = "# <<< mem-harness";
 
 /// The git folder shared by every worktree of the repository at or above
 /// `root` (`.git`, or the common folder a worktree's `.git` file points
-/// to). Read from files only; `None` outside git.
+/// to). Read from files only; `None` outside git or on invalid/symlinked gitdirs.
 pub fn git_common_dir(root: &Path) -> Option<PathBuf> {
-    common_dir(root).map(|(dir, _)| dir)
+    common_dir_checked(root).ok().flatten().map(|(dir, _)| dir)
+}
+
+fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn lexically_clean(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {
+                    // Saturate at filesystem root / drive prefix (never emit `/../etc`).
+                }
+                None | Some(Component::ParentDir) => {
+                    out.push(comp.as_os_str());
+                }
+                Some(Component::CurDir) => {}
+            },
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Permit macOS top-level OS symlinks (`/tmp`, `/var`, `/etc` -> `/private/*`)
+/// so linked worktrees referencing `/tmp/...` work cleanly while still rejecting
+/// user-created symlinks anywhere else along the path.
+fn is_macos_os_symlink_prefix(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        matches!(path.to_str(), Some("/tmp" | "/var" | "/etc"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Verify that no intermediate or final path component traversed from `base`
+/// along `raw_target` is a symlink or Windows reparse point. Allows OS prefixes
+/// that are already ancestors of `allowed_prefix` or macOS `/tmp`, `/var`, `/etc`
+/// OS symlinks.
+fn check_no_symlink_along(
+    base: &Path,
+    allowed_prefix: &Path,
+    raw_target: &str,
+) -> Result<(), String> {
+    use std::path::Component;
+    let target_path = Path::new(raw_target);
+    let mut cur = if target_path.is_absolute() {
+        PathBuf::new()
+    } else {
+        base.to_path_buf()
+    };
+    for comp in target_path.components() {
+        match comp {
+            Component::Prefix(p) => cur.push(p.as_os_str()),
+            Component::RootDir => cur.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                match cur.components().next_back() {
+                    Some(Component::Normal(_)) => {
+                        cur.pop();
+                    }
+                    Some(Component::RootDir | Component::Prefix(_)) => {}
+                    None | Some(Component::ParentDir) => cur.push(comp.as_os_str()),
+                    Some(Component::CurDir) => {}
+                }
+                if !allowed_prefix.starts_with(&cur)
+                    && !base.starts_with(&cur)
+                    && !is_macos_os_symlink_prefix(&cur)
+                {
+                    if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                        if is_symlink_or_reparse(&meta) {
+                            return Err(format!(
+                                "refusing to write git exclude through symlink {}",
+                                cur.display()
+                            ));
+                        }
+                    }
+                }
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                if !allowed_prefix.starts_with(&cur)
+                    && !base.starts_with(&cur)
+                    && !is_macos_os_symlink_prefix(&cur)
+                {
+                    if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                        if is_symlink_or_reparse(&meta) {
+                            return Err(format!(
+                                "refusing to write git exclude through symlink {}",
+                                cur.display()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_small_regular_pointer(path: &Path) -> Option<String> {
+    use std::io::Read;
+    const MAX_POINTER_BYTES: u64 = 4096;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if is_symlink_or_reparse(&meta) || !meta.is_file() || meta.len() > MAX_POINTER_BYTES {
+        return None;
+    }
+    let mut buf = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_POINTER_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > MAX_POINTER_BYTES {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+fn valid_gitdir_canonical(path: &Path) -> Option<PathBuf> {
+    let clean = lexically_clean(path);
+    if crate::project::is_refused_root(&clean) {
+        return None;
+    }
+    let sm = std::fs::symlink_metadata(&clean).ok()?;
+    if is_symlink_or_reparse(&sm) || !sm.is_dir() {
+        return None;
+    }
+    // Fail closed if canonicalization fails.
+    let canon = crate::project::canonical(&clean).ok()?;
+    if crate::project::is_refused_root(&canon) {
+        return None;
+    }
+    let head = canon.join("HEAD");
+    let head_meta = std::fs::symlink_metadata(&head).ok()?;
+    if is_symlink_or_reparse(&head_meta) || !head_meta.is_file() {
+        return None;
+    }
+    Some(canon)
 }
 
 /// [`git_common_dir`], and whether `root` is in a linked worktree (its
 /// `.git` file points to a folder with a `commondir`), whose common folder
-/// every worktree of the repository shares.
-fn common_dir(root: &Path) -> Option<(PathBuf, bool)> {
+/// every worktree of the repository shares. Rejects symlinks on `.git` and
+/// every intermediate component, requires a regular non-symlink `HEAD` file,
+/// and enforces worktree `<git>/gitdir` back-pointer ownership.
+fn common_dir_checked(root: &Path) -> Result<Option<(PathBuf, bool)>, String> {
     for dir in root.ancestors() {
         let dot = dir.join(".git");
-        let Ok(m) = std::fs::metadata(&dot) else {
+        let Ok(dot_sm) = std::fs::symlink_metadata(&dot) else {
             continue;
         };
-        if m.is_dir() {
-            return Some((dot, false));
+        if is_symlink_or_reparse(&dot_sm) {
+            return Err(format!(
+                "refusing to write git exclude through symlink {}",
+                dot.display()
+            ));
         }
-        // A worktree or submodule: `gitdir: <path>`, and in that folder a
-        // `commondir` file naming the shared one (relative to it).
-        let text = std::fs::read_to_string(&dot).ok()?;
-        let git = text.lines().find_map(|l| l.strip_prefix("gitdir:"))?.trim();
-        let git = dir.join(git);
-        return Some(match std::fs::read_to_string(git.join("commondir")) {
-            Ok(c) => (git.join(c.trim()), true),
-            Err(_) => (git, false),
-        });
+        if dot_sm.is_dir() {
+            let Some(canon_dot) = valid_gitdir_canonical(&dot) else {
+                return Ok(None);
+            };
+            return Ok(Some((canon_dot, false)));
+        }
+        if !dot_sm.is_file() {
+            return Ok(None);
+        }
+        // A worktree or repo-local `.git` pointer file: `gitdir: <path>`, and
+        // in that folder an optional `commondir` file naming the shared one.
+        let Some(text) = read_small_regular_pointer(&dot) else {
+            return Ok(None);
+        };
+        let Some(raw_git) = text
+            .lines()
+            .find_map(|l| l.strip_prefix("gitdir:"))
+            .map(str::trim)
+        else {
+            return Ok(None);
+        };
+        if raw_git.is_empty() || raw_git.contains('\0') {
+            return Ok(None);
+        }
+        check_no_symlink_along(dir, dir, raw_git)?;
+        let git = lexically_clean(&dir.join(raw_git));
+        let Some(canon_git) = valid_gitdir_canonical(&git) else {
+            return Ok(None);
+        };
+        let Ok(canon_dir) = crate::project::canonical(dir) else {
+            return Ok(None);
+        };
+        let Ok(canon_dot) = crate::project::canonical(&dot) else {
+            return Ok(None);
+        };
+        // Prevent cross-repo arbitrary `gitdir:` writes: canonical `git` must
+        // either lie inside canonical `dir` OR (for linked worktrees) contain a
+        // regular non-symlink `<git>/gitdir` file pointing back to `dir/.git`.
+        let owned_by_dir = if canon_git.starts_with(&canon_dir) {
+            true
+        } else {
+            let back_file = canon_git.join("gitdir");
+            let Some(back_raw) = read_small_regular_pointer(&back_file) else {
+                return Ok(None);
+            };
+            let back_trim = back_raw.trim();
+            if back_trim.is_empty() || back_trim.contains('\0') {
+                return Ok(None);
+            }
+            check_no_symlink_along(&canon_git, dir, back_trim)?;
+            let back_clean = lexically_clean(&canon_git.join(back_trim));
+            let Ok(canon_back) = crate::project::canonical(&back_clean) else {
+                return Ok(None);
+            };
+            canon_back == canon_dot
+        };
+        if !owned_by_dir {
+            return Ok(None);
+        }
+        let commondir_path = canon_git.join("commondir");
+        if let Ok(cd_sm) = std::fs::symlink_metadata(&commondir_path) {
+            if is_symlink_or_reparse(&cd_sm) {
+                return Err(format!(
+                    "refusing to write git exclude through symlink {}",
+                    commondir_path.display()
+                ));
+            }
+            let Some(c) = read_small_regular_pointer(&commondir_path) else {
+                return Ok(None);
+            };
+            let rel = c.trim();
+            if rel.is_empty() || rel.contains('\0') {
+                return Ok(None);
+            }
+            check_no_symlink_along(&canon_git, &canon_git, rel)?;
+            let common = lexically_clean(&canon_git.join(rel));
+            let Some(canon_common) = valid_gitdir_canonical(&common) else {
+                return Ok(None);
+            };
+            if !canon_git.starts_with(&canon_common) {
+                return Ok(None);
+            }
+            return Ok(Some((canon_common, true)));
+        }
+        return Ok(Some((canon_git, false)));
     }
-    None
+    Ok(None)
 }
 
 /// Make sure `<git common dir>/info/exclude` lists `names` (as `name/`
@@ -407,10 +649,21 @@ pub fn ensure_git_exclude_noted(root: &Path, names: &[String]) -> Result<Option<
 /// (changed, the block is new, `root` is a linked worktree, the common git
 /// folder).
 fn write_git_exclude(root: &Path, names: &[String]) -> Result<(bool, bool, bool, PathBuf), String> {
-    let Some((git, shared)) = common_dir(root) else {
+    let Some((git, shared)) = common_dir_checked(root)? else {
         return Ok((false, false, false, PathBuf::new()));
     };
-    let file = git.join("info").join("exclude");
+    let info_dir = git.join("info");
+    let file = info_dir.join("exclude");
+    for p in [&git, &info_dir, &file] {
+        if let Ok(meta) = std::fs::symlink_metadata(p) {
+            if is_symlink_or_reparse(&meta) {
+                return Err(format!(
+                    "refusing to write git exclude through symlink {}",
+                    p.display()
+                ));
+            }
+        }
+    }
     let old = std::fs::read_to_string(&file).unwrap_or_default();
     let added = !old.lines().any(|l| l == EXCLUDE_BEGIN) && !names.is_empty();
     let mut kept: Vec<&str> = Vec::new();

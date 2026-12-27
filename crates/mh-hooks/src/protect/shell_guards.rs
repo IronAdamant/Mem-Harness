@@ -3,11 +3,11 @@
 
 use super::shell_expand::command_index;
 pub(super) use super::shell_git::{
-    git_checkout_is_force, git_clean_is_dry_run_only, git_dangerous_config_reason,
-    git_effective_cwd, git_pathspec_cands, git_reset_is_destructive, git_subcommand_and_tail,
-    segment_dangerous_git_env_assign,
+    git_checkout_is_force, git_clean_is_dry_run_only, git_config_is_write,
+    git_dangerous_config_reason, git_effective_cwd, git_pathspec_cands, git_reset_is_destructive,
+    git_subcommand_and_tail, segment_dangerous_git_env_assign,
 };
-use super::shell_lex::{cmd_stem, expand_home_prefix, Segment, Tok};
+use super::shell_lex::{cmd_stem, expand_home_prefix, strip_posix_backslash_escapes, Segment, Tok};
 use super::{is_sigillum_config_path, matched_protection, norm_abs, spec_lock};
 use mh_core::Config;
 use std::path::{Path, PathBuf};
@@ -269,10 +269,15 @@ pub(super) fn dir_change(seg: &Segment) -> Option<DirChange> {
         {
             continue;
         }
-        return Some(if is_push {
-            DirChange::Pushd(t.to_string())
+        let dir_tok = if tok.unquoted_backslash {
+            strip_posix_backslash_escapes(t).unwrap_or_else(|| t.to_string())
         } else {
-            DirChange::Cd(t.to_string())
+            t.to_string()
+        };
+        return Some(if is_push {
+            DirChange::Pushd(dir_tok)
+        } else {
+            DirChange::Cd(dir_tok)
         });
     }
     if !is_push {
@@ -303,10 +308,13 @@ pub(super) fn token_path_value(tok: &Tok) -> Option<String> {
             let v = rhs.trim();
             return (!v.is_empty()).then(|| expand_home_prefix(v));
         }
-        // Handle attached short output flags like `curl -o.sigillum/spec-lock.manifest` or `wget -Opath`.
+        // Handle attached short output/dir flags like `curl -o.sigillum/spec-lock.manifest`,
+        // `wget -Opath`, `wget -Pguard`, `curl -Kcfg`.
         if let Some(rest) = raw
             .strip_prefix("-o")
             .or_else(|| raw.strip_prefix("-O"))
+            .or_else(|| raw.strip_prefix("-P"))
+            .or_else(|| raw.strip_prefix("-K"))
             .filter(|s| !s.is_empty() && !s.starts_with('-'))
         {
             return Some(expand_home_prefix(rest));

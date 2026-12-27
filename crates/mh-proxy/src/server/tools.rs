@@ -12,15 +12,27 @@ impl Shared {
 
     pub(super) fn run_ask(&self, args: &Value) -> Result<Value, String> {
         let q = Self::string_arg(args, "question")?;
+        let hide_lead_only = mh_core::is_subagent_env();
         let (tools, listed): (HashMap<String, Value>, HashSet<String>) = {
             let st = lock(&self.state);
             (
                 st.catalog
                     .tools
                     .iter()
-                    .filter_map(|t| Some((t.get("name")?.as_str()?.to_string(), t.clone())))
+                    .filter_map(|t| {
+                        let name = t.get("name")?.as_str()?;
+                        if hide_lead_only && mh_core::is_lead_only_tool(name) {
+                            return None;
+                        }
+                        Some((name.to_string(), t.clone()))
+                    })
                     .collect(),
-                st.catalog.listed_names.clone(),
+                st.catalog
+                    .listed_names
+                    .iter()
+                    .filter(|n| !(hide_lead_only && mh_core::is_lead_only_tool(n)))
+                    .cloned()
+                    .collect(),
             )
         };
         Ok(text::text_result(
@@ -116,9 +128,13 @@ impl Shared {
             Target::CodeImpact => {
                 facade::code_impact::run(args, root_str.as_deref(), route.allow_home_root, &invoker)
             }
-            Target::VerifyDiff => {
-                facade::verify_diff::run(args, root_str.as_deref(), route.allow_home_root, &invoker)
-            }
+            Target::VerifyDiff => facade::verify_diff::run_with_cfg(
+                &self.cfg,
+                args,
+                root_str.as_deref(),
+                route.allow_home_root,
+                &invoker,
+            ),
             Target::Remember => {
                 facade::remember::run(args, root_str.as_deref(), route.allow_home_root, &invoker)
             }
@@ -148,9 +164,18 @@ impl Shared {
             .map(|arr| {
                 arr.iter()
                     .filter_map(Value::as_str)
-                    .map(str::trim)
+                    .map(|s| {
+                        let cleaned = mh_core::velum::fence::defang_stored_data(
+                            &mh_core::velum::fence::defang_prompt_sentinels(s),
+                        );
+                        let single: String = cleaned
+                            .chars()
+                            .map(|c| if matches!(c, '\r' | '\n') { ' ' } else { c })
+                            .collect();
+                        mh_core::text::summary(single.trim(), 128)
+                    })
                     .filter(|s| !s.is_empty())
-                    .map(str::to_string)
+                    .take(16)
                     .collect()
             })
             .unwrap_or_default();
@@ -253,7 +278,8 @@ impl Shared {
 
     /// The -32602 message for a name not in the catalog, with hints.
     pub(super) fn unknown_tool(&self, name: &str) -> String {
-        let mut msg = format!("unknown tool {name:?}");
+        let shown = mh_core::text::summary(name, 256);
+        let mut msg = format!("unknown tool {shown:?}");
         let mut prefixes: Vec<&str> = self.backends().iter().map(|b| b.name()).collect();
         prefixes.push("harness");
         let st = lock(&self.state);
@@ -370,21 +396,23 @@ impl Shared {
             c.by.iter().map(|(k, (n, _, _))| (k.clone(), *n)).collect()
         };
         let failures_total: u64 = lock(&self.faults).backends.iter().map(|b| b.errors).sum();
-        let data_dir = route
-            .project_root
-            .as_deref()
-            .and_then(|r| {
-                if self
-                    .project
-                    .as_deref()
-                    .is_some_and(|p| router::same_root(p, r))
-                {
-                    self.data_dir.clone()
-                } else {
-                    inbox::harness_dir(r)
-                }
-            })
-            .or_else(|| self.data_dir.clone());
+        let ready_save_dir = route.project_root.as_deref().and_then(|r| {
+            if self
+                .project
+                .as_deref()
+                .is_some_and(|p| router::same_root(p, r))
+            {
+                self.data_dir.clone().or_else(|| inbox::harness_dir(r))
+            } else {
+                inbox::harness_dir(r)
+            }
+        });
+        let data_dir = ready_save_dir.clone().or_else(|| self.data_dir.clone());
+        if !readiness.is_empty() {
+            if let Some(dir) = ready_save_dir.as_deref() {
+                mh_hooks::start::save_ready(dir, &readiness);
+            }
+        }
         Ok(status::build_status(status::StatusInput {
             cfg: &self.cfg,
             host_profile,

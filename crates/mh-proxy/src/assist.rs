@@ -96,12 +96,19 @@ pub fn ask(
     listed: &dyn Fn(&str) -> bool,
     question: &str,
 ) -> Value {
+    let hide_lead_only = mh_core::is_subagent_env();
+    let reflected_question = mh_core::velum::fence::defang_stored_data(
+        &mh_core::velum::fence::defang_prompt_sentinels(&mh_core::text::summary(question, 256)),
+    );
     let mut out: Vec<Value> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     // An unlisted tool asked for by its name: its schema is the answer.
     for token in question.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')) {
         if out.len() >= ASK_MAX {
             break;
+        }
+        if hide_lead_only && mh_core::is_lead_only_tool(token) {
+            continue;
         }
         let Some(def) = tools.get(token).filter(|_| !listed(token)) else {
             continue;
@@ -181,6 +188,11 @@ pub fn ask(
                 from,
                 pattern,
             } => {
+                if hide_lead_only
+                    && (mh_core::is_lead_only_tool(target) || mh_core::is_lead_only_tool(from))
+                {
+                    continue;
+                }
                 rerouted.push(Value::obj(vec![
                     ("from", Value::str(from.clone())),
                     ("to", Value::str(target.clone())),
@@ -209,6 +221,9 @@ pub fn ask(
                     if out.len() >= ASK_MAX {
                         break 'routes;
                     }
+                    if hide_lead_only && mh_core::is_lead_only_tool(name) {
+                        continue;
+                    }
                     let Some(def) = tools.get(name) else { continue };
                     if !seen.insert(name.clone()) {
                         continue;
@@ -223,11 +238,14 @@ pub fn ask(
         let menu: Vec<Value> = cfg
             .routes
             .iter()
-            .filter(|r| tools.contains_key(&r.tool))
+            .filter(|r| {
+                !(hide_lead_only && mh_core::is_lead_only_tool(&r.tool))
+                    && tools.contains_key(&r.tool)
+            })
             .map(|r| Value::str(format!("{} -> {}", r.question, r.tool)))
             .collect();
         return Value::obj(vec![
-            ("question", Value::str(question)),
+            ("question", Value::str(reflected_question)),
             ("tools", Value::Array(vec![])),
             (
                 "note",
@@ -246,7 +264,7 @@ pub fn ask(
         ]);
     }
     let mut res = Value::obj(vec![
-        ("question", Value::str(question)),
+        ("question", Value::str(reflected_question)),
         ("tools", Value::Array(out)),
     ]);
     if !rerouted.is_empty() {

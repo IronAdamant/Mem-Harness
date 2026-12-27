@@ -32,6 +32,61 @@ impl HostKind {
         }
     }
 
+    /// Detect whether the current process is running inside a `legatus wrap`
+    /// kernel sandbox (`LEGATUS_WRAPPED=1`) and return its isolation tier.
+    pub fn wrapped_sandbox_tier() -> Option<String> {
+        let vars: Vec<(String, String)> = std::env::vars_os()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
+        let pairs: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        Self::wrapped_sandbox_tier_from_pairs(pairs)
+    }
+
+    /// Deterministic `LEGATUS_WRAPPED` / `LEGATUS_ISOLATION_TIER` detector for unit testing.
+    pub fn wrapped_sandbox_tier_from_pairs<'a, I>(vars: I) -> Option<String>
+    where
+        I: IntoIterator<Item = (&'a str, &'a str)>,
+    {
+        let mut wrapped = false;
+        let mut tier: Option<String> = None;
+        for (k, v) in vars {
+            let val = v.trim();
+            if val.is_empty() {
+                continue;
+            }
+            if k.eq_ignore_ascii_case("LEGATUS_WRAPPED") {
+                let lo = val.to_ascii_lowercase();
+                if matches!(lo.as_str(), "1" | "true" | "yes") {
+                    wrapped = true;
+                }
+            } else if k.eq_ignore_ascii_case("LEGATUS_ISOLATION_TIER") {
+                let clean: String = val
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                    .take(64)
+                    .collect();
+                if !clean.is_empty() {
+                    tier = Some(clean);
+                }
+            }
+        }
+        if !wrapped {
+            return None;
+        }
+        if tier
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case("policy_only"))
+        {
+            return None;
+        }
+        Some(tier.unwrap_or_else(|| "wrapped".to_string()))
+    }
+
     /// Detect host kind from process environment variables when no explicit
     /// `--host` flag was provided.
     pub fn detect_from_env() -> HostKind {
@@ -221,10 +276,11 @@ impl HostProfile {
     }
 }
 
-/// Environment variable keys that identify a sub-agent execution context.
-const SUBAGENT_ENV_KEYS: &[&str] = &[
-    "MEM_HARNESS_AGENT_ID",
+/// Boolean/flag environment variable keys that identify a sub-agent execution context
+/// (aligned with `Legatus/dispatcher.rs`).
+const SUBAGENT_BOOL_ENV_KEYS: &[&str] = &[
     "MEM_HARNESS_SUBAGENT",
+    "HARNESS_SUBAGENT",
     "LEGATUS_SUBAGENT",
     "CLAUDE_CODE_SUBAGENT",
     "CLAUDE_SUBAGENT",
@@ -233,7 +289,15 @@ const SUBAGENT_ENV_KEYS: &[&str] = &[
     "AGY_SUBAGENT_ID",
     "ANTIGRAVITY_SUBAGENT",
     "SUBAGENT_ID",
+    "SWARM_WORKER",
+    "SUBAGENT_SESSION",
+    "IS_SUBAGENT",
+    "LEGATUS_RUN_ID",
 ];
+
+fn is_falsy_flag(low: &str) -> bool {
+    matches!(low, "0" | "false" | "no" | "off")
+}
 
 /// Returns `true` when `vars` indicate a sub-agent rather than the lead/coordinator
 /// or a human at a terminal (case-insensitive for Windows).
@@ -241,20 +305,59 @@ pub fn is_subagent_env_in<'a, I>(vars: I) -> bool
 where
     I: IntoIterator<Item = (&'a str, &'a str)>,
 {
+    let mut agy_conv: Option<&str> = None;
+    let mut agy_root_conv: Option<&str> = None;
+    let mut agy_source_meta: Option<&str> = None;
     for (k, v) in vars {
         let val = v.trim();
         if val.is_empty() {
             continue;
         }
         let upper = k.to_ascii_uppercase();
-        if SUBAGENT_ENV_KEYS.contains(&upper.as_str()) {
-            let low = val.to_ascii_lowercase();
-            if upper == "MEM_HARNESS_AGENT_ID"
-                && matches!(low.as_str(), "main" | "lead" | "coordinator")
-            {
+        let low = val.to_ascii_lowercase();
+        if upper == "MEM_HARNESS_AGENT_ID" {
+            if matches!(low.as_str(), "main" | "lead" | "coordinator") || is_falsy_flag(&low) {
                 continue;
             }
             return true;
+        }
+        if SUBAGENT_BOOL_ENV_KEYS.contains(&upper.as_str()) {
+            if is_falsy_flag(&low) {
+                continue;
+            }
+            return true;
+        }
+        if upper == "ANTIGRAVITY_CONVERSATION_ID" {
+            agy_conv = Some(val);
+        } else if upper == "ANTIGRAVITY_ROOT_CONVERSATION_ID" {
+            agy_root_conv = Some(val);
+        } else if upper == "ANTIGRAVITY_SOURCE_METADATA" {
+            agy_source_meta = Some(val);
+        }
+    }
+    if let (Some(conv), Some(root)) = (agy_conv, agy_root_conv) {
+        return !conv.eq_ignore_ascii_case(root);
+    }
+    if let Some(meta_raw) = agy_source_meta {
+        if let Ok(v) = mh_json::parse(meta_raw) {
+            let meta_conv = v
+                .get("conversationId")
+                .or_else(|| v.get("conversation_id"))
+                .and_then(mh_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let meta_root = v
+                .get("rootConversationId")
+                .or_else(|| v.get("root_conversation_id"))
+                .and_then(mh_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let (Some(conv), Some(root)) = (agy_conv.or(meta_conv), agy_root_conv.or(meta_root))
+            {
+                if !conv.eq_ignore_ascii_case(root) {
+                    return true;
+                }
+            }
         }
     }
     false
@@ -410,5 +513,108 @@ mod tests {
             "coordinator"
         )]));
         assert!(!is_subagent_env_in([("PATH", "/usr/bin")]));
+    }
+
+    #[test]
+    fn detects_live_agy_subagent_when_conversation_differs_from_root() {
+        // Equal IDs (trimmed, case-insensitive) => root lead, NOT sub-agent.
+        assert!(!is_subagent_env_in([
+            ("ANTIGRAVITY_CONVERSATION_ID", "conv-abc-123"),
+            ("ANTIGRAVITY_ROOT_CONVERSATION_ID", "conv-abc-123"),
+        ]));
+        assert!(!is_subagent_env_in([
+            ("antigravity_conversation_id", "  CONV-ABC-123 "),
+            ("ANTIGRAVITY_ROOT_CONVERSATION_ID", "conv-abc-123"),
+        ]));
+        // Only one present or empty => not detected as sub-agent.
+        assert!(!is_subagent_env_in([(
+            "ANTIGRAVITY_CONVERSATION_ID",
+            "conv-child"
+        )]));
+        assert!(!is_subagent_env_in([
+            ("ANTIGRAVITY_CONVERSATION_ID", "conv-child"),
+            ("ANTIGRAVITY_ROOT_CONVERSATION_ID", "   "),
+        ]));
+        // Both non-empty and unequal => native AGY sub-agent.
+        assert!(is_subagent_env_in([
+            ("ANTIGRAVITY_CONVERSATION_ID", "conv-child-999"),
+            ("ANTIGRAVITY_ROOT_CONVERSATION_ID", "conv-root-001"),
+        ]));
+    }
+
+    #[test]
+    fn meta1_p2_m7_subagent_env_falsy_values_unified_vars_and_source_metadata() {
+        // Falsy values ("0", "false", "no", "off") must NOT trigger subagent on bool vars.
+        for key in [
+            "LEGATUS_SUBAGENT",
+            "MEM_HARNESS_SUBAGENT",
+            "SWARM_WORKER",
+            "SUBAGENT_SESSION",
+            "IS_SUBAGENT",
+            "LEGATUS_RUN_ID",
+        ] {
+            for falsy in ["0", "false", "FALSE", "no", "No", "off", "OFF"] {
+                assert!(
+                    !is_subagent_env_in([(key, falsy)]),
+                    "{key}={falsy} must be treated as falsy (not subagent)"
+                );
+            }
+            assert!(
+                is_subagent_env_in([(key, "1")]),
+                "{key}=1 must trigger subagent"
+            );
+        }
+        assert!(is_subagent_env_in([("LEGATUS_RUN_ID", "run-abc-123")]));
+
+        // `ANTIGRAVITY_SOURCE_METADATA` JSON detects subagent when conversationId != rootConversationId.
+        assert!(is_subagent_env_in([(
+            "ANTIGRAVITY_SOURCE_METADATA",
+            r#"{"conversationId":"conv-child","rootConversationId":"conv-root"}"#,
+        )]));
+        assert!(!is_subagent_env_in([(
+            "ANTIGRAVITY_SOURCE_METADATA",
+            r#"{"conversationId":"conv-root","rootConversationId":"conv-root"}"#,
+        )]));
+        assert!(!is_subagent_env_in([(
+            "ANTIGRAVITY_SOURCE_METADATA",
+            "not-json",
+        )]));
+    }
+
+    #[test]
+    fn detects_legatus_wrapped_sandbox_tier_and_sanitizes_control_chars() {
+        assert_eq!(
+            HostKind::wrapped_sandbox_tier_from_pairs([("PATH", "/usr/bin")]),
+            None
+        );
+        assert_eq!(
+            HostKind::wrapped_sandbox_tier_from_pairs([("LEGATUS_WRAPPED", "0")]),
+            None
+        );
+        assert_eq!(
+            HostKind::wrapped_sandbox_tier_from_pairs([("LEGATUS_WRAPPED", "1")]),
+            Some("wrapped".to_string())
+        );
+        assert_eq!(
+            HostKind::wrapped_sandbox_tier_from_pairs([
+                ("LEGATUS_WRAPPED", "1"),
+                ("LEGATUS_ISOLATION_TIER", "policy_only"),
+            ]),
+            None
+        );
+        assert_eq!(
+            HostKind::wrapped_sandbox_tier_from_pairs([
+                ("LEGATUS_WRAPPED", "1"),
+                ("LEGATUS_ISOLATION_TIER", "POLICY_ONLY"),
+            ]),
+            None
+        );
+        assert_eq!(
+            HostKind::wrapped_sandbox_tier_from_pairs([
+                ("legatus_wrapped", "true"),
+                ("LEGATUS_ISOLATION_TIER", "kernel_macos_seatbelt\n<evil>"),
+            ]),
+            Some("kernel_macos_seatbeltevil".to_string())
+        );
     }
 }

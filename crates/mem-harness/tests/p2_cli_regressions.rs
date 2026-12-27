@@ -66,10 +66,12 @@ fn mh2_1_pre_tool_from_home_never_fails_open_on_claude_or_agy() {
     std::fs::create_dir_all(repo.join(".git")).unwrap();
     std::fs::create_dir_all(repo.join(".sigillum")).unwrap();
     std::fs::create_dir_all(repo.join("specs")).unwrap();
-    std::fs::write(repo.join("specs/auth.spec.md"), "# Locked Auth Spec\n").unwrap();
+    let spec_bytes = b"# Locked Auth Spec\n";
+    std::fs::write(repo.join("specs/auth.spec.md"), spec_bytes).unwrap();
+    let stamp = mh_core::velum::stamp::hash(spec_bytes, mh_core::velum::stamp::Scheme::C1).unwrap();
     std::fs::write(
         repo.join(".sigillum/spec-lock.manifest"),
-        "# sigillum-spec-lock-v1\nsha256-c1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  specs/auth.spec.md\n",
+        format!("# sigillum-spec-lock-v1\n{stamp}  specs/auth.spec.md\n"),
     )
     .unwrap();
 

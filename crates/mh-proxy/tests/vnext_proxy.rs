@@ -552,3 +552,66 @@ fn non_error_indexing_home_refusal_agy_profile_real_facades_and_anti_smuggling()
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn harness_status_persists_fresh_readiness_into_ready_json() {
+    let dir = tmp_dir("status-ready-save");
+    std::fs::create_dir_all(dir.join(".git")).unwrap();
+    let data_dir = dir.join("_harness");
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    // Seed a stale `ready.json` from an earlier session-start with an old backend entry.
+    let stale = r#"{"at":1000,"backends":[{"backend":"stale_tool","cli":"stale_tool","ready":false,"state":"missing","summary":"stale from session start"}]}"#;
+    std::fs::write(mh_hooks::start::ready_file(&data_dir), stale).unwrap();
+
+    let cfg = Config::from_json(
+        r#"{
+  "version": 1,
+  "backends": [
+    {
+      "name": "alpha",
+      "command": "nonexistent-alpha-bin-mh-test",
+      "ready": { "command": ["nonexistent-alpha-bin-mh-test", "ready"], "timeout_s": 2 }
+    }
+  ]
+}"#,
+        "test",
+    )
+    .unwrap();
+    let backend: Arc<dyn Backend> =
+        CountingBackend::new("alpha", vec![tool_def("ping", true)], None);
+
+    let mut opts = Options::default();
+    opts.project = Some(dir.clone());
+    opts.data_dir = Some(data_dir.clone());
+    opts.retry_timer = false;
+
+    let replies = run_session(
+        cfg,
+        vec![backend],
+        &[
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"harness_status","arguments":{}}}"#,
+        ],
+        opts,
+    );
+    assert!(
+        replies
+            .iter()
+            .any(|r| r.get("id").and_then(Value::as_i64) == Some(2)),
+        "expected harness_status reply: {replies:?}"
+    );
+
+    let loaded = mh_hooks::start::load_ready(&data_dir, mh_hooks::start::READY_MAX_AGE)
+        .expect("harness_status must persist fresh ready.json into data_dir");
+    assert!(
+        loaded.iter().any(|r| r.backend == "alpha"),
+        "fresh ready.json must contain live checked backend `alpha`: {loaded:?}"
+    );
+    assert!(
+        !loaded.iter().any(|r| r.backend == "stale_tool"),
+        "fresh ready.json must replace stale session-start readiness: {loaded:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

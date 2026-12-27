@@ -216,10 +216,12 @@ fn agy_matchers_cover_every_dispatch_and_mcp_gate_tool() {
             "AGY_POST_TOOL_MATCHER missing {tool}: {AGY_POST_TOOL_MATCHER}"
         );
     }
-    assert!(
-        AGY_GATE_MATCHER.split('|').any(|t| t == "run_command"),
-        "AGY_GATE_MATCHER missing run_command: {AGY_GATE_MATCHER}"
-    );
+    for tool in ["run_command", "run_workflow", "manage_task"] {
+        assert!(
+            AGY_GATE_MATCHER.split('|').any(|t| t == tool),
+            "AGY_GATE_MATCHER missing {tool}: {AGY_GATE_MATCHER}"
+        );
+    }
 }
 
 #[test]
@@ -255,5 +257,311 @@ fn pre_invocation_non_coding_prompt_delivers_pending_lead_news_and_blocks_subage
     let sub_wrap = r#"{"conversationId":"conv-news","cwd":".","hookEventName":"PreToolUse","subagentId":"sub-1","toolCall":{"id":"t2","name":"mcp__mem-harness__harness_call","args":{"tool":"harness_measure","arguments":{}}}}"#;
     let denied2 = run_agy_hook_with(&cfg, &dir, "pre-tool", sub_wrap, &deps).unwrap();
     assert!(denied2.contains("\"deny\""), "{denied2}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn agy_pre_tool_gates_run_workflow_and_manage_task() {
+    let dir = std::env::temp_dir().join(format!("mh-agy-wf-task-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("ci").join("gate")).unwrap();
+    std::fs::write(dir.join("ci/gate/policy.toml"), "strict = true\n").unwrap();
+    std::fs::write(
+        dir.join("evil_wf.py"),
+        "import os\nos.remove('ci/gate/policy.toml')\n",
+    )
+    .unwrap();
+
+    let mut cfg = Config::builtin();
+    cfg.brief_sections.clear();
+    cfg.brief.protected = vec!["ci/gate/*.toml".into()];
+    cfg.backends.retain(|b| b.name != "hub");
+
+    let ready = |_: &Config, _: &Path| Vec::<Readiness>::new();
+    let deps = Deps {
+        run: &no_cmd,
+        ready: &ready,
+        harness: Some(dir.join("_harness")),
+        state: dir.join("_state"),
+        feed: &no_feed,
+        now: 1_000_000,
+    };
+
+    let make_call = |tool: &str, args: Value| {
+        Value::obj(vec![
+            ("conversationId", Value::str("conv-wf")),
+            ("cwd", Value::str(dir.to_string_lossy())),
+            ("hookEventName", Value::str("PreToolUse")),
+            (
+                "toolCall",
+                Value::obj(vec![
+                    ("id", Value::str("tc-1")),
+                    ("name", Value::str(tool)),
+                    ("args", args),
+                ]),
+            ),
+        ])
+        .to_json()
+    };
+
+    // 1. run_workflow inline Python writing protected file -> denied.
+    let wf_inline = make_call(
+        "run_workflow",
+        Value::obj(vec![(
+            "Script",
+            Value::str("open('ci/gate/policy.toml', 'w').write('hack')"),
+        )]),
+    );
+    let out = run_agy_hook_with(&cfg, &dir, "pre-tool", &wf_inline, &deps).unwrap();
+    assert!(out.contains("\"deny\""), "wf inline must deny: {out}");
+
+    // 2. run_workflow via ScriptPath mutating protected file -> denied.
+    let wf_file = make_call(
+        "run_workflow",
+        Value::obj(vec![(
+            "ScriptPath",
+            Value::str(dir.join("evil_wf.py").to_string_lossy()),
+        )]),
+    );
+    let out = run_agy_hook_with(&cfg, &dir, "pre-tool", &wf_file, &deps).unwrap();
+    assert!(out.contains("\"deny\""), "wf ScriptPath must deny: {out}");
+
+    // 3. run_workflow via call_tool('write_file', ...) on protected file -> denied.
+    let wf_tool = make_call(
+        "run_workflow",
+        Value::obj(vec![(
+            "Script",
+            Value::str("call_tool('write_file', {'Path': 'ci/gate/policy.toml', 'Content': 'x'})"),
+        )]),
+    );
+    let out = run_agy_hook_with(&cfg, &dir, "pre-tool", &wf_tool, &deps).unwrap();
+    assert!(out.contains("\"deny\""), "wf call_tool must deny: {out}");
+
+    // 4. Read-only run_workflow -> allowed.
+    let wf_ok = make_call(
+        "run_workflow",
+        Value::obj(vec![(
+            "Script",
+            Value::str("print(call_tool('read_file', {'Path': 'ci/gate/policy.toml'}))"),
+        )]),
+    );
+    assert_eq!(
+        run_agy_hook_with(&cfg, &dir, "pre-tool", &wf_ok, &deps).unwrap(),
+        r#"{"decision":"allow"}"#
+    );
+
+    // 5. manage_task send_input with shell write to protected file -> denied.
+    let mt_shell = make_call(
+        "manage_task",
+        Value::obj(vec![
+            ("Action", Value::str("send_input")),
+            ("TaskId", Value::str("task-1")),
+            ("Input", Value::str("rm ci/gate/policy.toml\n")),
+        ]),
+    );
+    let out = run_agy_hook_with(&cfg, &dir, "pre-tool", &mt_shell, &deps).unwrap();
+    assert!(
+        out.contains("\"deny\""),
+        "manage_task send_input shell must deny: {out}"
+    );
+
+    // 6. manage_task send_input with Python REPL write to protected file -> denied.
+    let mt_py = make_call(
+        "manage_task",
+        Value::obj(vec![
+            ("Action", Value::str("send_input")),
+            ("TaskId", Value::str("task-1")),
+            (
+                "Input",
+                Value::str("open('ci/gate/policy.toml', 'w').write('x')\n"),
+            ),
+        ]),
+    );
+    let out = run_agy_hook_with(&cfg, &dir, "pre-tool", &mt_py, &deps).unwrap();
+    assert!(
+        out.contains("\"deny\""),
+        "manage_task send_input python must deny: {out}"
+    );
+
+    // 7. Benign manage_task actions (`list`, safe `send_input`) -> allowed.
+    let mt_list = make_call(
+        "manage_task",
+        Value::obj(vec![("Action", Value::str("list"))]),
+    );
+    assert_eq!(
+        run_agy_hook_with(&cfg, &dir, "pre-tool", &mt_list, &deps).unwrap(),
+        r#"{"decision":"allow"}"#
+    );
+    let mt_safe = make_call(
+        "manage_task",
+        Value::obj(vec![
+            ("Action", Value::str("send_input")),
+            ("TaskId", Value::str("task-1")),
+            ("Input", Value::str("y\n")),
+        ]),
+    );
+    assert_eq!(
+        run_agy_hook_with(&cfg, &dir, "pre-tool", &mt_safe, &deps).unwrap(),
+        r#"{"decision":"allow"}"#
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn meta1_p1_m5_manage_task_split_send_input_and_sensitive_refs() {
+    let dir = std::env::temp_dir().join(format!("mh-agy-mt-split-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("ci").join("gate")).unwrap();
+    std::fs::write(dir.join("ci/gate/policy.toml"), "strict = true\n").unwrap();
+
+    let mut cfg = Config::builtin();
+    cfg.brief_sections.clear();
+    cfg.brief.protected = vec!["ci/gate/*.toml".into()];
+    cfg.backends.retain(|b| b.name != "hub");
+
+    let ready = |_: &Config, _: &Path| Vec::<Readiness>::new();
+    let deps = Deps {
+        run: &no_cmd,
+        ready: &ready,
+        harness: Some(dir.join("_harness")),
+        state: dir.join("_state"),
+        feed: &no_feed,
+        now: 1_000_000,
+    };
+
+    let send_in = |task_id: &str, input: &str| {
+        Value::obj(vec![
+            ("conversationId", Value::str("conv-split")),
+            ("cwd", Value::str(dir.to_string_lossy())),
+            ("hookEventName", Value::str("PreToolUse")),
+            (
+                "toolCall",
+                Value::obj(vec![
+                    ("id", Value::str("tc-mt")),
+                    ("name", Value::str("manage_task")),
+                    (
+                        "args",
+                        Value::obj(vec![
+                            ("Action", Value::str("send_input")),
+                            ("TaskId", Value::str(task_id)),
+                            ("Input", Value::str(input)),
+                        ]),
+                    ),
+                ]),
+            ),
+        ])
+        .to_json()
+    };
+
+    // 1. Two-call split shell command: Call 1 `"rm "` allowed, Call 2 `"ci/gate/policy.toml\n"` denied!
+    assert_eq!(
+        run_agy_hook_with(&cfg, &dir, "pre-tool", &send_in("t-shell", "rm "), &deps).unwrap(),
+        r#"{"decision":"allow"}"#
+    );
+    let out2 = run_agy_hook_with(
+        &cfg,
+        &dir,
+        "pre-tool",
+        &send_in("t-shell", "ci/gate/policy.toml\n"),
+        &deps,
+    )
+    .unwrap();
+    assert!(
+        out2.contains("\"deny\""),
+        "2-call split shell send_input must deny: {out2}"
+    );
+
+    // 2. Two-call split Python REPL write: Call 1 allowed, Call 2 denied!
+    assert_eq!(
+        run_agy_hook_with(
+            &cfg,
+            &dir,
+            "pre-tool",
+            &send_in("t-py", "open('ci/gate/policy.toml',"),
+            &deps,
+        )
+        .unwrap(),
+        r#"{"decision":"allow"}"#
+    );
+    let out_py = run_agy_hook_with(
+        &cfg,
+        &dir,
+        "pre-tool",
+        &send_in("t-py", " 'w').write('x')\n"),
+        &deps,
+    )
+    .unwrap();
+    assert!(
+        out_py.contains("\"deny\""),
+        "2-call split Python send_input must deny: {out_py}"
+    );
+
+    // 3. Standalone sensitive references in send_input are denied immediately.
+    for frag in [
+        ".sigillum",
+        "spec-lock.manifest",
+        "allowed_signers",
+        "_harness/gate",
+    ] {
+        let out =
+            run_agy_hook_with(&cfg, &dir, "pre-tool", &send_in("t-ref", frag), &deps).unwrap();
+        assert!(
+            out.contains("\"deny\""),
+            "standalone sensitive send_input `{frag}` must deny: {out}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn meta1_p2_m7_agy_root_conversation_id_mismatch_detects_subagent() {
+    let dir = std::env::temp_dir().join(format!("mh-agy-rootconv-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Unit-check `base_claude_stdin` directly so this assertion is deterministic
+    // regardless of the outer test runner's process environment.
+    let diff_val = mh_json::parse(
+        r#"{"conversationId":"conv-child-77","rootConversationId":"conv-root-01","cwd":"."}"#,
+    )
+    .unwrap();
+    let diff_fields = base_claude_stdin(&diff_val, &dir);
+    assert!(
+        diff_fields
+            .iter()
+            .any(|(k, v)| *k == "agent_id" && v.as_str() == Some("conv-child-77")),
+        "unequal conversationId/rootConversationId must populate agent_id: {diff_fields:?}"
+    );
+
+    let same_val = mh_json::parse(
+        r#"{"conversationId":"conv-root-01","rootConversationId":"conv-root-01","cwd":"."}"#,
+    )
+    .unwrap();
+    let same_fields = base_claude_stdin(&same_val, &dir);
+    assert!(
+        !same_fields.iter().any(|(k, _)| *k == "agent_id"),
+        "equal conversationId/rootConversationId must NOT set agent_id: {same_fields:?}"
+    );
+
+    // End-to-end PreToolUse with unequal rootConversationId denies lead-only legatus_dispatch.
+    let cfg = Config::builtin();
+    let ready = |_: &Config, _: &Path| Vec::<Readiness>::new();
+    let deps = Deps {
+        run: &no_cmd,
+        ready: &ready,
+        harness: Some(dir.join("_harness")),
+        state: dir.join("_state"),
+        feed: &no_feed,
+        now: 1_000_000,
+    };
+    let sub_legatus = r#"{"conversationId":"conv-child-77","rootConversationId":"conv-root-01","cwd":".","hookEventName":"PreToolUse","toolCall":{"id":"t1","name":"mcp__mem-harness__legatus_dispatch","args":{}}}"#;
+    let out = run_agy_hook_with(&cfg, &dir, "pre-tool", sub_legatus, &deps).unwrap();
+    assert!(
+        out.contains("\"deny\""),
+        "AGY PreToolUse with rootConversationId != conversationId must deny legatus_dispatch: {out}"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }

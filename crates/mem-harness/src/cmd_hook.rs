@@ -91,7 +91,7 @@ pub(crate) fn cmd_hook(rest: &[String]) -> ExitCode {
         Ok(parsed) => parsed,
         Err(e) => {
             eprintln!("mem-harness hook: {e}");
-            return ExitCode::SUCCESS;
+            return ExitCode::from(2);
         }
     };
     const MAX_STDIN_BYTES: usize = 1 << 20;

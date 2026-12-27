@@ -362,8 +362,11 @@ pub fn check_agy_pre_tool_matcher(home: Option<&Path>) -> Option<String> {
         "write_file",
         "edit_file",
         "run_command",
+        "run_workflow",
+        "manage_task",
         "invoke_subagent",
         "call_mcp_tool",
+        ".*harness_verify_diff",
     ] {
         if !parts.contains(&need) && !missing.contains(&need) {
             missing.push(need);
@@ -528,8 +531,11 @@ mod tests {
         for missing in [
             "edit_file",
             "run_command",
+            "run_workflow",
+            "manage_task",
             "invoke_subagent",
             "call_mcp_tool",
+            ".*harness_verify_diff",
         ] {
             assert!(warn.contains(missing), "missing {missing} in: {warn}");
         }

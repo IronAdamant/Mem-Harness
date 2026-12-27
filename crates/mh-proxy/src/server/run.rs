@@ -151,9 +151,66 @@ pub fn run<R: BufRead, W: Write + Send + 'static>(
         None
     };
 
+    let main_done = Arc::new(AtomicBool::new(false));
+    let sigwatch = if mh_backend::shutdown_signal_installed() {
+        let s = shared.clone();
+        let done = main_done.clone();
+        thread::Builder::new()
+            .name("mh-sigwatch".into())
+            .spawn(move || {
+                loop {
+                    if mh_backend::shutdown_requested() {
+                        {
+                            let _st = lock(&s.state);
+                            s.closing.store(true, Ordering::SeqCst);
+                            s.state_cv.notify_all();
+                        }
+                        for (_, _, token) in s.jobs.open() {
+                            token.cancel();
+                        }
+                        s.dynamic_pool.shutdown_all();
+                        let stoppers: Vec<_> = s
+                            .backends()
+                            .iter()
+                            .cloned()
+                            .filter_map(|b| thread::Builder::new().spawn(move || b.shutdown()).ok())
+                            .collect();
+                        for h in stoppers {
+                            let _ = h.join();
+                        }
+                        s.save_usage(true);
+                        // Give the main loop a brief window to notice EINTR/EOF
+                        // and return cleanly; if stdin remains open (e.g. signal
+                        // delivered to a worker thread), exit after all children
+                        // have been cleanly shut down.
+                        let wait_until = Instant::now() + Duration::from_millis(400);
+                        while !done.load(Ordering::SeqCst) && Instant::now() < wait_until {
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                        if !done.load(Ordering::SeqCst) {
+                            std::process::exit(0);
+                        }
+                        break;
+                    }
+                    let st = lock(&s.state);
+                    if s.closing.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let _ = s.state_cv.wait_timeout(st, Duration::from_millis(50));
+                }
+            })
+            .map_err(|e| log(&format!("cannot start the signal watcher: {e}")))
+            .ok()
+    } else {
+        None
+    };
+
     let mut result = Ok(());
     let mut buf = Vec::new();
     loop {
+        if mh_backend::shutdown_requested() {
+            break;
+        }
         match read_line_capped(&mut input, &mut buf, MAX_LINE) {
             Ok(Line::Eof) => break,
             Ok(Line::Read) => {}
@@ -189,7 +246,7 @@ pub fn run<R: BufRead, W: Write + Send + 'static>(
     // in-flight lazy `fetch_for_call` / facade fan-out calls BEFORE flipping
     // `closing = true` and stopping backends so cold-cache piped tool calls
     // finish and flush their replies cleanly.
-    if result.is_ok() {
+    if result.is_ok() && !mh_backend::shutdown_requested() {
         shared.eof.store(true, Ordering::SeqCst);
         let fetch_deadline = Instant::now() + Duration::from_secs(5);
         let mut pending = lock(&shared.pending_fetches);
@@ -281,5 +338,9 @@ pub fn run<R: BufRead, W: Write + Send + 'static>(
         );
     }
     shared.save_usage(true);
+    main_done.store(true, Ordering::SeqCst);
+    if let Some(h) = sigwatch {
+        let _ = h.join();
+    }
     result
 }

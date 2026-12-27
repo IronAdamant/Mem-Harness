@@ -26,6 +26,7 @@ fn ids_are_stable_readable_and_distinct() {
 fn exclude_block_is_added_once_and_replaced() {
     let d = tmp("exclude");
     std::fs::create_dir_all(d.join(".git").join("info")).unwrap();
+    std::fs::write(d.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
     let file = d.join(".git/info/exclude");
     std::fs::write(&file, "# user line\n*.log\n").unwrap();
     let names = vec![".chisel".to_string(), ".trammel/".to_string()];
@@ -55,10 +56,17 @@ fn a_worktree_uses_the_common_git_folder() {
     let common = d.join("main/.git");
     let wt_git = common.join("worktrees/wt");
     std::fs::create_dir_all(&wt_git).unwrap();
+    std::fs::write(common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(wt_git.join("HEAD"), "ref: refs/heads/wt\n").unwrap();
     std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
     let wt = d.join("wt");
     std::fs::create_dir_all(&wt).unwrap();
     std::fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_git.display())).unwrap();
+    std::fs::write(
+        wt_git.join("gitdir"),
+        format!("{}\n", wt.join(".git").display()),
+    )
+    .unwrap();
     let got = git_common_dir(&wt).unwrap().canonicalize().unwrap();
     assert_eq!(got, common.canonicalize().unwrap());
     let _ = std::fs::remove_dir_all(&d);
@@ -70,10 +78,17 @@ fn a_worktree_says_once_that_it_wrote_the_shared_exclude() {
     let common = d.join("main/.git");
     let wt_git = common.join("worktrees/wt");
     std::fs::create_dir_all(&wt_git).unwrap();
+    std::fs::write(common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(wt_git.join("HEAD"), "ref: refs/heads/wt\n").unwrap();
     std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
     let wt = d.join("wt");
     std::fs::create_dir_all(&wt).unwrap();
     std::fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_git.display())).unwrap();
+    std::fs::write(
+        wt_git.join("gitdir"),
+        format!("{}\n", wt.join(".git").display()),
+    )
+    .unwrap();
     let names = vec![".chisel".to_string()];
     let line = ensure_git_exclude_noted(&wt, &names).unwrap().unwrap();
     let file = crate::project::canonical(&common)
@@ -175,5 +190,199 @@ fn swarmnotes_shared_is_not_excluded_from_git_status() {
         !ig_shared.status.success(),
         "durable .swarmnotes/_shared/rule.md must NOT be ignored"
     );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn gitdir_and_commondir_reject_non_git_dirs_and_refused_roots() {
+    let d = tmp("gitdir-hardening");
+
+    // 1. `.git` file pointing to an arbitrary non-git directory (no `HEAD`) is rejected.
+    let fake_target = d.join("not-a-git-dir");
+    std::fs::create_dir_all(&fake_target).unwrap();
+    let repo_a = d.join("repo-a");
+    std::fs::create_dir_all(&repo_a).unwrap();
+    std::fs::write(
+        repo_a.join(".git"),
+        format!("gitdir: {}\n", fake_target.display()),
+    )
+    .unwrap();
+    assert!(git_common_dir(&repo_a).is_none());
+    assert!(!ensure_git_exclude(&repo_a, &[".chisel".to_string()]).unwrap());
+    assert!(!fake_target.join("info").exists());
+
+    // 2. `.git` file pointing to a refused root (`$HOME` / OS system dir) is rejected.
+    let repo_b = d.join("repo-b");
+    std::fs::create_dir_all(&repo_b).unwrap();
+    let sys_target = if cfg!(windows) { r"C:\Windows" } else { "/etc" };
+    std::fs::write(repo_b.join(".git"), format!("gitdir: {sys_target}\n")).unwrap();
+    assert!(git_common_dir(&repo_b).is_none());
+
+    // 3. Worktree `commondir` traversing to a non-git directory (no `HEAD`) is rejected.
+    let repo_c = d.join("repo-c");
+    let wt_git = d.join("wt-git");
+    std::fs::create_dir_all(&repo_c).unwrap();
+    std::fs::create_dir_all(&wt_git).unwrap();
+    std::fs::write(wt_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(wt_git.join("commondir"), "../not-a-git-dir\n").unwrap();
+    std::fs::write(
+        repo_c.join(".git"),
+        format!("gitdir: {}\n", wt_git.display()),
+    )
+    .unwrap();
+    assert!(git_common_dir(&repo_c).is_none());
+    assert!(!ensure_git_exclude(&repo_c, &[".chisel".to_string()]).unwrap());
+    assert!(!fake_target.join("info").exists());
+
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[cfg(unix)]
+#[test]
+fn write_git_exclude_refuses_symlinks_on_git_info_and_exclude() {
+    use std::os::unix::fs::symlink;
+
+    let d = tmp("exclude-symlinks");
+    let victim_dir = d.join("victim-dir");
+    std::fs::create_dir_all(&victim_dir).unwrap();
+    let victim_file = d.join("victim.txt");
+    std::fs::write(&victim_file, "untouched\n").unwrap();
+
+    // 1. `<git>` itself is a symlink.
+    let r_git = d.join("repo-sym-git");
+    std::fs::create_dir_all(&r_git).unwrap();
+    symlink(&victim_dir, r_git.join(".git")).unwrap();
+    let err = ensure_git_exclude(&r_git, &[".chisel".to_string()]).unwrap_err();
+    assert!(
+        err.contains("refusing to write git exclude through symlink"),
+        "{err}"
+    );
+    assert!(!victim_dir.join("info").exists());
+
+    // 2. `<git>/info` is a symlink.
+    let r_info = d.join("repo-sym-info");
+    std::fs::create_dir_all(r_info.join(".git")).unwrap();
+    std::fs::write(r_info.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    symlink(&victim_dir, r_info.join(".git/info")).unwrap();
+    let err = ensure_git_exclude(&r_info, &[".chisel".to_string()]).unwrap_err();
+    assert!(
+        err.contains("refusing to write git exclude through symlink"),
+        "{err}"
+    );
+    assert!(!victim_dir.join("exclude").exists());
+
+    // 3. `<git>/info/exclude` is a symlink.
+    let r_exc = d.join("repo-sym-exclude");
+    std::fs::create_dir_all(r_exc.join(".git/info")).unwrap();
+    std::fs::write(r_exc.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    symlink(&victim_file, r_exc.join(".git/info/exclude")).unwrap();
+    let err = ensure_git_exclude(&r_exc, &[".chisel".to_string()]).unwrap_err();
+    assert!(
+        err.contains("refusing to write git exclude through symlink"),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&victim_file).unwrap(),
+        "untouched\n"
+    );
+
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn meta1_p1_m4_lexically_clean_saturates_root_and_blocks_cross_repo_gitdir() {
+    // 1. `lexically_clean` saturates `..` at filesystem root (never producing `/../etc`).
+    if !cfg!(windows) {
+        assert_eq!(
+            lexically_clean(Path::new("/a/../../etc")),
+            Path::new("/etc")
+        );
+        assert_eq!(
+            lexically_clean(Path::new("/../../../etc/passwd")),
+            Path::new("/etc/passwd")
+        );
+    }
+
+    let d = tmp("meta1-m4");
+
+    // 2. `.git` directory without `HEAD` is rejected.
+    let no_head = d.join("no-head");
+    std::fs::create_dir_all(no_head.join(".git")).unwrap();
+    assert!(git_common_dir(&no_head).is_none());
+    assert!(!ensure_git_exclude(&no_head, &[".chisel".to_string()]).unwrap());
+
+    // 3. Cross-repo arbitrary `gitdir:` pointing to another valid repo's `.git`
+    //    (without a `<git>/gitdir` back-pointer matching attacker's `.git`) is rejected!
+    let victim = d.join("victim");
+    std::fs::create_dir_all(victim.join(".git/info")).unwrap();
+    std::fs::write(victim.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(victim.join(".git/info/exclude"), "# victim\n").unwrap();
+
+    let attacker = d.join("attacker");
+    std::fs::create_dir_all(&attacker).unwrap();
+    std::fs::write(
+        attacker.join(".git"),
+        format!("gitdir: {}\n", victim.join(".git").display()),
+    )
+    .unwrap();
+    assert!(git_common_dir(&attacker).is_none());
+    assert!(!ensure_git_exclude(&attacker, &[".chisel".to_string()]).unwrap());
+    assert_eq!(
+        std::fs::read_to_string(victim.join(".git/info/exclude")).unwrap(),
+        "# victim\n"
+    );
+
+    // 4. Forged `commondir` inside repo-local gitdir attempting to escape to victim repo is rejected.
+    let forged = d.join("forged");
+    let inner_git = forged.join("inner_git");
+    std::fs::create_dir_all(&inner_git).unwrap();
+    std::fs::write(inner_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(
+        inner_git.join("commondir"),
+        format!("{}\n", victim.join(".git").display()),
+    )
+    .unwrap();
+    std::fs::write(forged.join(".git"), "gitdir: inner_git\n").unwrap();
+    assert!(git_common_dir(&forged).is_none());
+    assert!(!ensure_git_exclude(&forged, &[".chisel".to_string()]).unwrap());
+    assert_eq!(
+        std::fs::read_to_string(victim.join(".git/info/exclude")).unwrap(),
+        "# victim\n"
+    );
+
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[cfg(unix)]
+#[test]
+fn meta1_p1_m4_rejects_intermediate_symlink_components_and_symlink_head() {
+    use std::os::unix::fs::symlink;
+
+    let d = tmp("meta1-m4-sym");
+    let victim = d.join("victim");
+    std::fs::create_dir_all(victim.join("real_git/info")).unwrap();
+    std::fs::write(victim.join("real_git/HEAD"), "ref: refs/heads/main\n").unwrap();
+
+    // 1. Intermediate symlink component from `dir` to `gitdir:` target is rejected.
+    let repo = d.join("repo");
+    std::fs::create_dir_all(repo.join("sub")).unwrap();
+    symlink(&victim, repo.join("sub/link")).unwrap();
+    std::fs::write(repo.join(".git"), "gitdir: sub/link/real_git\n").unwrap();
+    assert!(git_common_dir(&repo).is_none());
+    let err = ensure_git_exclude(&repo, &[".chisel".to_string()]).unwrap_err();
+    assert!(
+        err.contains("refusing to write git exclude through symlink"),
+        "{err}"
+    );
+    assert!(!victim.join("real_git/info/exclude").exists());
+
+    // 2. `.git` directory with symlink `HEAD` is rejected.
+    let sym_head = d.join("sym-head");
+    std::fs::create_dir_all(sym_head.join(".git")).unwrap();
+    let real_head = d.join("real_head");
+    std::fs::write(&real_head, "ref: refs/heads/main\n").unwrap();
+    symlink(&real_head, sym_head.join(".git/HEAD")).unwrap();
+    assert!(git_common_dir(&sym_head).is_none());
+
     let _ = std::fs::remove_dir_all(&d);
 }

@@ -471,11 +471,14 @@ impl Catalog {
                     .filter(|s| !s.is_empty())
             })
             .unwrap_or(name);
+        let hide_lead_only = mh_core::is_subagent_env();
         let mut out: Vec<String> = self
             .targets
             .keys()
             .filter(|k| {
-                k.as_str() != name && (k.as_str() == suffix || k.ends_with(&format!("_{suffix}")))
+                !(hide_lead_only && mh_core::is_lead_only_tool(k))
+                    && k.as_str() != name
+                    && (k.as_str() == suffix || k.ends_with(&format!("_{suffix}")))
             })
             .cloned()
             .collect();

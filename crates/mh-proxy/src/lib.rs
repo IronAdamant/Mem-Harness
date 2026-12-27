@@ -22,12 +22,16 @@ mod brief_lint;
 mod catalog;
 mod facade;
 mod jobs;
+#[cfg(test)]
+mod meta2_tests;
 mod router;
 mod schema_cache;
 mod seals;
 mod server;
 mod status;
 mod text;
+#[cfg(test)]
+mod wave2_tests;
 
 use mh_backend::{Backend, BackendStatus, CallError, CancelToken, EventSink};
 use mh_core::{Config, HostKind, HostProfile};

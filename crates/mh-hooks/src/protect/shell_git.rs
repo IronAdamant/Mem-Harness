@@ -3,7 +3,10 @@
 //! subcommand parsing, `-C` cwd tracking, and pathspec extraction
 //! (`C2-RT-6`, `MR2-S-1`, `MR2-L-1`).
 
-use super::shell_lex::{cmd_stem, expand_home_prefix, unescape_subcmd_token, Segment, Tok};
+use super::shell_lex::{
+    cmd_stem, expand_home_prefix, strip_posix_backslash_escapes, unescape_subcmd_token, Segment,
+    Tok,
+};
 use std::path::{Path, PathBuf};
 
 /// Returns `true` when `name` is a code-executing or config-injecting `GIT_*`
@@ -110,9 +113,151 @@ fn is_dangerous_git_config_key(raw_pair: &str) -> Option<String> {
     blocked.then_some(key)
 }
 
-/// Block `git -c <k>=<v>`, `git -c<k>=<v>`, `--config-env`, and `--exec-path=...`
-/// overrides that execute arbitrary code or load untrusted config files
-/// (`C2-RT-6`, `MR2-S-1`).
+/// Returns `true` when `git config <tail>` modifies config (rather than purely
+/// querying with `--get`/`--list` or a single key lookup).
+pub(super) fn git_config_is_write(tail: &[Tok]) -> bool {
+    let mut has_readonly_flag = false;
+    let mut has_write_flag = false;
+    let mut pos: Vec<&str> = Vec::new();
+    let mut after_dd = false;
+    let mut i = 0;
+    while i < tail.len() {
+        if tail[i].after_redir || tail[i].after_stdin_redir {
+            i += 1;
+            continue;
+        }
+        let t = tail[i].text.trim();
+        if t.is_empty() {
+            i += 1;
+            continue;
+        }
+        if !after_dd && t == "--" {
+            after_dd = true;
+            i += 1;
+            continue;
+        }
+        if !after_dd && t.starts_with('-') {
+            let low = t.to_ascii_lowercase();
+            if matches!(
+                low.as_str(),
+                "--get"
+                    | "--get-all"
+                    | "--get-regexp"
+                    | "--get-urlmatch"
+                    | "--list"
+                    | "-l"
+                    | "--get-color"
+                    | "--get-colorbool"
+            ) {
+                has_readonly_flag = true;
+                i += 1;
+                continue;
+            }
+            if matches!(
+                low.as_str(),
+                "--add"
+                    | "--replace-all"
+                    | "--unset"
+                    | "--unset-all"
+                    | "--rename-section"
+                    | "--remove-section"
+                    | "--edit"
+                    | "-e"
+            ) {
+                has_write_flag = true;
+                i += 1;
+                continue;
+            }
+            if matches!(
+                low.as_str(),
+                "-f" | "--file" | "--blob" | "--type" | "--default" | "--value"
+            ) {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        pos.push(t);
+        i += 1;
+    }
+    if has_write_flag {
+        return true;
+    }
+    // Git 2.46+ subcommands: `git config set|unset|rename-section|remove-section|edit`.
+    if let Some(first) = pos.first().map(|s| s.to_ascii_lowercase()) {
+        if matches!(
+            first.as_str(),
+            "set" | "unset" | "rename-section" | "remove-section" | "edit"
+        ) {
+            return true;
+        }
+        if matches!(first.as_str(), "get" | "list") {
+            return false;
+        }
+    }
+    if has_readonly_flag {
+        return false;
+    }
+    pos.len() >= 2
+}
+
+fn git_config_dangerous_key(tail: &[Tok]) -> Option<String> {
+    if !git_config_is_write(tail) {
+        return None;
+    }
+    let mut after_dd = false;
+    let mut i = 0;
+    let mut first_pos = true;
+    while i < tail.len() {
+        if tail[i].after_redir || tail[i].after_stdin_redir {
+            i += 1;
+            continue;
+        }
+        let t = tail[i].text.trim();
+        if t.is_empty() {
+            i += 1;
+            continue;
+        }
+        if !after_dd && t == "--" {
+            after_dd = true;
+            i += 1;
+            continue;
+        }
+        if !after_dd && t.starts_with('-') {
+            let low = t.to_ascii_lowercase();
+            if matches!(
+                low.as_str(),
+                "-f" | "--file" | "--blob" | "--type" | "--default" | "--value"
+            ) {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if first_pos
+            && matches!(
+                t.to_ascii_lowercase().as_str(),
+                "set" | "unset" | "rename-section" | "remove-section" | "edit"
+            )
+        {
+            first_pos = false;
+            i += 1;
+            continue;
+        }
+        first_pos = false;
+        if let Some(k) = is_dangerous_git_config_key(t) {
+            return Some(k);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Block `git -c <k>=<v>`, `git -c<k>=<v>`, `--config-env`, `--exec-path=...`,
+/// and `git config <dangerous-key> <val>` overrides that execute arbitrary code
+/// or load untrusted config files (`C2-RT-6`, `MR2-S-1`).
 pub(super) fn git_dangerous_config_reason(args: &[Tok]) -> Option<String> {
     let mut i = 0usize;
     while i < args.len() {
@@ -180,6 +325,15 @@ pub(super) fn git_dangerous_config_reason(args: &[Tok]) -> Option<String> {
         }
         break;
     }
+    if let Some((sub, tail)) = git_subcommand_and_tail(args) {
+        if sub == "config" {
+            if let Some(k) = git_config_dangerous_key(tail) {
+                return Some(format!(
+                    "git `config {k}` mutation is blocked by built-in protection (code-execution config key)."
+                ));
+            }
+        }
+    }
     None
 }
 
@@ -211,21 +365,37 @@ pub(super) fn git_subcommand_and_tail(args: &[Tok]) -> Option<(String, &[Tok])> 
     None
 }
 
-pub(super) fn git_effective_cwd(base: &Path, args: &[Tok]) -> PathBuf {
+pub(super) fn git_effective_cwd(
+    base: &Path,
+    args: &[Tok],
+    vars: &super::shell_vars::VarTable,
+) -> PathBuf {
     let mut dir = base.to_path_buf();
     let mut i = 0;
     while i < args.len() {
         let t = args[i].text.as_str();
         if t == "-C" {
             if let Some(next) = args.get(i + 1) {
-                let p = PathBuf::from(expand_home_prefix(next.text.trim()));
+                let exp = vars.expand(next.text.trim());
+                let v = if next.unquoted_backslash {
+                    strip_posix_backslash_escapes(&exp).unwrap_or(exp)
+                } else {
+                    exp
+                };
+                let p = PathBuf::from(expand_home_prefix(&v));
                 dir = if p.is_absolute() { p } else { dir.join(p) };
             }
             i += 2;
             continue;
         }
         if let Some(inline) = t.strip_prefix("-C").filter(|s| !s.is_empty()) {
-            let p = PathBuf::from(expand_home_prefix(inline.trim()));
+            let exp = vars.expand(inline.trim());
+            let v = if args[i].unquoted_backslash {
+                strip_posix_backslash_escapes(&exp).unwrap_or(exp)
+            } else {
+                exp
+            };
+            let p = PathBuf::from(expand_home_prefix(&v));
             dir = if p.is_absolute() { p } else { dir.join(p) };
             i += 1;
             continue;
@@ -288,6 +458,37 @@ pub(super) fn git_checkout_is_force(tail: &[Tok]) -> bool {
 /// Extract pathspec candidates from a `git` subcommand tail (`clean`, `checkout`,
 /// `checkout-index`, `restore`, `rm`, `mv`), skipping non-path option values.
 pub(super) fn git_pathspec_cands(sub: &str, tail: &[Tok]) -> Vec<String> {
+    if sub == "config" {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < tail.len() {
+            let t = tail[i].text.trim();
+            if t == "--" {
+                break;
+            }
+            if matches!(t, "-f" | "--file") {
+                if let Some(next) = tail.get(i + 1) {
+                    let v = next.text.trim();
+                    if !v.is_empty() {
+                        out.push(expand_home_prefix(v));
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(v) = t
+                .strip_prefix("--file=")
+                .or_else(|| t.strip_prefix("-f").filter(|s| !s.is_empty()))
+            {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    out.push(expand_home_prefix(trimmed));
+                }
+            }
+            i += 1;
+        }
+        return out;
+    }
     if sub == "checkout" {
         if let Some(dd) = tail.iter().position(|t| t.text.trim() == "--") {
             return tail[dd + 1..]

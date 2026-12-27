@@ -17,11 +17,12 @@ fn tmp_repo(tag: &str) -> PathBuf {
     std::fs::create_dir_all(dir.join(".git")).unwrap();
     std::fs::create_dir_all(dir.join(".sigillum")).unwrap();
     std::fs::create_dir_all(dir.join("specs")).unwrap();
-    std::fs::write(dir.join("specs/auth.spec.md"), "# Auth spec\n").unwrap();
-    let h = "b".repeat(64);
+    let spec_bytes = b"# Auth spec\n";
+    std::fs::write(dir.join("specs/auth.spec.md"), spec_bytes).unwrap();
+    let stamp = mh_core::velum::stamp::hash(spec_bytes, mh_core::velum::stamp::Scheme::C1).unwrap();
     std::fs::write(
         dir.join(".sigillum/spec-lock.manifest"),
-        format!("# sigillum-spec-lock-v1\nsha256-c1:{h}  specs/auth.spec.md\n"),
+        format!("# sigillum-spec-lock-v1\n{stamp}  specs/auth.spec.md\n"),
     )
     .unwrap();
     dir

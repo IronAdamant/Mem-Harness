@@ -2,14 +2,15 @@
 //! extracted from [`super::shell`] for modularity (`MH2-2`).
 
 use super::shell_bulk::{
-    find_delete_targets, git_is_write_subcommand, is_archive_or_patch_write,
-    is_inplace_editor_write,
+    find_delete_targets, git_is_write_subcommand, is_archive_or_patch_dir_mutation,
+    is_archive_or_patch_write, is_inplace_editor_write,
 };
 use super::shell_expand::command_index;
 use super::shell_guards as guards;
 use super::shell_lex::{cmd_stem, Segment, Tok};
 use super::shell_script::{
-    is_script_interpreter, script_code_is_dir_mut, script_code_is_write, script_inline_code_for,
+    is_script_interpreter, script_code_is_dir_mut_for, script_code_is_write_for,
+    script_inline_code_for,
 };
 
 fn has_dotnet_open_write_mode(args: &[Tok]) -> bool {
@@ -225,48 +226,97 @@ pub(super) fn segment_is_write(seg: &Segment) -> bool {
         "ditto",
         "cpio",
         "pax",
-        "bsdtar",
         "ed",
         "ex",
         "sponge",
         "shred",
         "sqlite3",
         "plutil",
+        "textutil",
+        "plistbuddy",
         "chflags",
         "xattr",
         "grm",
         "gmv",
         "gcp",
         "gsed",
-        "gtar",
         "gdd",
         "gln",
         "ginstall",
         "gtouch",
         "gtruncate",
+        "gzip",
+        "gunzip",
+        "bzip2",
+        "bunzip2",
+        "xz",
+        "unxz",
+        "zstd",
+        "vim",
+        "vi",
+        "nvim",
+        "csplit",
+        "split",
     ];
+    let is_defaults_write = stem == "defaults" && {
+        let sub = args
+            .iter()
+            .filter(|t| !t.after_redir && !t.after_stdin_redir)
+            .map(|t| t.text.trim().to_ascii_lowercase())
+            .find(|s| !s.is_empty() && !s.starts_with('-'));
+        !matches!(
+            sub.as_deref(),
+            Some("read" | "read-type" | "domains" | "find" | "help")
+        )
+    };
     let is_http_file_write = (stem == "curl"
         && args.iter().any(|t| {
             let s = t.text.trim();
-            matches!(s, "-o" | "--output" | "-O" | "--remote-name")
-                || s.starts_with("-o")
+            matches!(
+                s,
+                "-o" | "--output" | "-O" | "--remote-name" | "-K" | "--config" | "--output-dir"
+            ) || s.starts_with("-o")
                 || s.starts_with("--output=")
+                || s.starts_with("-K")
+                || s.starts_with("--config=")
+                || s.starts_with("--output-dir=")
         }))
         || (stem == "wget"
             && args.iter().any(|t| {
                 let s = t.text.trim();
-                matches!(s, "-O" | "--output-document")
+                matches!(s, "-O" | "--output-document" | "-P" | "--directory-prefix")
                     || s.starts_with("-O")
                     || s.starts_with("--output-document=")
+                    || s.starts_with("-P")
+                    || s.starts_with("--directory-prefix=")
             }));
     let is_sort_output = stem == "sort"
         && args.iter().any(|t| {
             let s = t.text.trim();
             matches!(s, "-o" | "--output") || s.starts_with("-o") || s.starts_with("--output=")
         });
+    let is_dash_o_file_write = matches!(
+        stem.as_str(),
+        "base64" | "gbase64" | "cc" | "clang" | "clang++" | "gcc" | "g++" | "c++" | "rustc"
+    ) && args.iter().any(|t| {
+        let s = t.text.trim();
+        matches!(s, "-o" | "--output") || s.starts_with("-o") || s.starts_with("--output=")
+    });
+    let is_openssl_out_write = stem == "openssl"
+        && args.iter().any(|t| {
+            let s = t.text.trim();
+            let low = s.to_ascii_lowercase();
+            low == "-out"
+                || low.starts_with("-out=")
+                || low.starts_with("-out:")
+                || (low.starts_with("-out") && s.len() > 4)
+        });
     if WRITE_CMDS.contains(&stem.as_str())
+        || is_defaults_write
         || is_http_file_write
         || is_sort_output
+        || is_dash_o_file_write
+        || is_openssl_out_write
         || is_inplace_editor_write(&stem, args)
         || is_archive_or_patch_write(&stem, args)
         || (stem == "find" && find_delete_targets(args).is_some())
@@ -275,7 +325,7 @@ pub(super) fn segment_is_write(seg: &Segment) -> bool {
     }
     if is_script_interpreter(&stem) {
         if let Some(code) = script_inline_code_for(&stem, args) {
-            if script_code_is_write(&code.to_ascii_lowercase()) {
+            if script_code_is_write_for(&stem, &code.to_ascii_lowercase()) {
                 return true;
             }
         }
@@ -302,12 +352,24 @@ pub(super) fn segment_is_dir_mutation(raw_cmd: &str, stem: &str, args: &[Tok]) -
     }
     if is_script_interpreter(stem)
         && script_inline_code_for(stem, args)
-            .is_some_and(|c| script_code_is_dir_mut(&c.to_ascii_lowercase()))
+            .is_some_and(|c| script_code_is_dir_mut_for(stem, &c.to_ascii_lowercase()))
     {
         return true;
     }
-    if is_archive_or_patch_write(stem, args)
+    if is_archive_or_patch_dir_mutation(stem, args)
         || (stem == "find" && find_delete_targets(args).is_some())
+        || (stem == "wget"
+            && args.iter().any(|t| {
+                let s = t.text.trim();
+                matches!(s, "-P" | "--directory-prefix")
+                    || s.starts_with("-P")
+                    || s.starts_with("--directory-prefix=")
+            }))
+        || (stem == "curl"
+            && args.iter().any(|t| {
+                let s = t.text.trim();
+                s == "--output-dir" || s.starts_with("--output-dir=")
+            }))
     {
         return true;
     }
@@ -318,6 +380,15 @@ pub(super) fn segment_is_dir_mutation(raw_cmd: &str, stem: &str, args: &[Tok]) -
                 || (s.starts_with('-')
                     && !s.starts_with("--")
                     && (s[1..].contains('r') || s[1..].contains('R') || s[1..].contains('a')))
+        })
+    {
+        return true;
+    }
+    if matches!(stem, "gzip" | "gunzip" | "zstd")
+        && args.iter().take_while(|t| t.text != "--").any(|t| {
+            let s = t.text.as_str();
+            s == "--recursive"
+                || (s.starts_with('-') && !s.starts_with("--") && s[1..].contains('r'))
         })
     {
         return true;

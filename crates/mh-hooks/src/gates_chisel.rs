@@ -63,16 +63,34 @@ fn bare_tool_name(name: &str) -> String {
     n.to_string()
 }
 
-fn find_obj_field_norm<'a>(obj: &'a Value, wanted_norm: &[&str]) -> Option<&'a Value> {
-    let pairs = obj.as_object()?;
-    for want in wanted_norm {
-        for (k, v) in pairs {
-            if k.eq_ignore_ascii_case(want) || crate::gates::normalize_tool_name(k) == *want {
-                return Some(v);
+fn find_obj_field_norm_unique<'a>(
+    obj: &'a Value,
+    wanted_norm: &[&str],
+) -> Result<Option<&'a Value>, String> {
+    let Some(pairs) = obj.as_object() else {
+        return Ok(None);
+    };
+    let mut matched_keys: Vec<&str> = Vec::new();
+    let mut first_val: Option<&'a Value> = None;
+    for (k, v) in pairs {
+        let kn = crate::gates::normalize_tool_name(k);
+        if wanted_norm
+            .iter()
+            .any(|want| k.eq_ignore_ascii_case(want) || kn == *want)
+        {
+            matched_keys.push(k.as_str());
+            if first_val.is_none() {
+                first_val = Some(v);
             }
         }
     }
-    None
+    if matched_keys.len() > 1 {
+        return Err(format!(
+            "PreToolUse hook refused ambiguous duplicate/case-variant wrapper keys ({}) (fail-closed).",
+            matched_keys.join(", ")
+        ));
+    }
+    Ok(first_val)
 }
 
 fn parse_maybe_json(v: &Value) -> Value {
@@ -116,16 +134,17 @@ pub fn unwrap_tool_call_checked(v: &Value) -> Result<(String, Option<Value>), St
         let Some(obj) = input.as_ref().filter(|i| i.as_object().is_some()) else {
             return Ok((bare, input));
         };
-        let inner_name = find_obj_field_norm(obj, keys)
+        let inner_name = find_obj_field_norm_unique(obj, keys)?
             .and_then(Value::as_str)
             .map(unquote_json_str)
             .filter(|s| !s.is_empty());
         let Some(next_name) = inner_name else {
             return Ok((bare, input));
         };
-        let next_input = find_obj_field_norm(obj, &["arguments", "args", "tool_input", "input"])
-            .filter(|val| !val.is_null())
-            .map(parse_maybe_json);
+        let next_input =
+            find_obj_field_norm_unique(obj, &["arguments", "args", "tool_input", "input"])?
+                .filter(|val| !val.is_null())
+                .map(parse_maybe_json);
         name = next_name;
         input = next_input;
     }

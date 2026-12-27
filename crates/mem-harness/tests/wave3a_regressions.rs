@@ -61,9 +61,13 @@ fn init_repo(dir: &Path) {
 
 fn write_spec_lock(dir: &Path) {
     fs::create_dir_all(dir.join(".sigillum")).unwrap();
+    fs::create_dir_all(dir.join("specs")).unwrap();
+    let spec_bytes = b"# Locked Spec\n";
+    fs::write(dir.join("specs/a.spec.md"), spec_bytes).unwrap();
+    let stamp = mh_core::velum::stamp::hash(spec_bytes, mh_core::velum::stamp::Scheme::C1).unwrap();
     fs::write(
         dir.join(".sigillum/spec-lock.manifest"),
-        "# sigillum-spec-lock-v1\nsha256-c1:0000000000000000000000000000000000000000000000000000000000000000  specs/a.spec.md\n",
+        format!("# sigillum-spec-lock-v1\n{stamp}  specs/a.spec.md\n"),
     )
     .unwrap();
 }

@@ -178,15 +178,17 @@ fn setup_section(
     }
     lines.extend(refused);
     // C2-CB-2: surface damaged `.sigillum/spec-lock.manifest` in default text
-    // `compose_brief` (without duplicating if `more` already carries it).
+    // `compose_brief` (without duplicating if `more` already carries it),
+    // sanitizing untrusted error text against 14-tag prompt sentinels and
+    // `<stored-data>` breakouts.
     let sl = crate::protect::spec_lock::summary(project);
     if sl.damaged && !more.iter().any(|l| l.contains("Spec-Lock ERROR")) {
-        lines.push(format!(
-            "- Spec-Lock ERROR (damaged): {}",
-            sl.error
-                .as_deref()
-                .unwrap_or("corrupt `.sigillum/spec-lock.manifest`")
-        ));
+        let raw_err = sl
+            .error
+            .as_deref()
+            .unwrap_or("corrupt `.sigillum/spec-lock.manifest`");
+        let safe_err = one_line(raw_err, MAX_ERROR, "harness_status");
+        lines.push(format!("- Spec-Lock ERROR (damaged): {safe_err}"));
     }
     lines.extend(more.iter().cloned());
     lines.extend(crate::start::place_lines(cfg));

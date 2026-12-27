@@ -45,11 +45,10 @@ fn is_valid_sha256_c1_stamp(stamp: &str) -> bool {
         .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-/// Strictly validate `.sigillum/spec-lock.manifest`: requires `# sigillum-spec-lock-v1`
-/// header on the first non-empty line and `sha256-c1:<64 hex> <rel_path>` entries
-/// (`C1-CB-7`). Returns `(valid_paths, optional_damage_reason)`.
-pub fn parse_spec_lock_manifest_checked(text: &str) -> (Vec<String>, Option<String>) {
-    let mut out = Vec::new();
+/// Parse `.sigillum/spec-lock.manifest` into `(stamp, rel_path)` pairs and an
+/// optional format damage reason.
+fn parse_spec_lock_entries_checked(text: &str) -> (Vec<(String, String)>, Option<String>) {
+    let mut out: Vec<(String, String)> = Vec::new();
     let mut saw_header = false;
     let mut bad_lines: Vec<usize> = Vec::new();
     for (idx, raw) in text.lines().enumerate() {
@@ -91,8 +90,8 @@ pub fn parse_spec_lock_manifest_checked(text: &str) -> (Vec<String>, Option<Stri
             bad_lines.push(idx + 1);
             continue;
         }
-        if !out.contains(&rel) {
-            out.push(rel);
+        if !out.iter().any(|(_, p)| p == &rel) {
+            out.push((stamp.to_string(), rel));
         }
     }
     if !saw_header {
@@ -111,6 +110,178 @@ pub fn parse_spec_lock_manifest_checked(text: &str) -> (Vec<String>, Option<Stri
     (out, err)
 }
 
+/// Strictly validate `.sigillum/spec-lock.manifest`: requires `# sigillum-spec-lock-v1`
+/// header on the first non-empty line and `sha256-c1:<64 hex> <rel_path>` entries
+/// (`C1-CB-7`). Returns `(valid_paths, optional_damage_reason)`.
+pub fn parse_spec_lock_manifest_checked(text: &str) -> (Vec<String>, Option<String>) {
+    let (entries, err) = parse_spec_lock_entries_checked(text);
+    (entries.into_iter().map(|(_, p)| p).collect(), err)
+}
+
+fn is_windows_reparse_point(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// Verify every locked path's on-disk `sha256-c1` hash via embedded
+/// `mh_core::velum::stamp`, walking every relative component inside `project`
+/// to reject symlinked/reparse intermediate directories or leaf files,
+/// confirming canonical containment inside `project`, checking per-file size
+/// before opening, and enforcing an aggregate 64 MiB read budget.
+pub fn verify_spec_lock_entries(project: &Path, entries: &[(String, String)]) -> Option<String> {
+    use std::io::Read;
+    const MAX_LOCKED_FILE_BYTES: u64 = 16 * 1024 * 1024;
+    const MAX_TOTAL_LOCKED_BYTES: u64 = 64 * 1024 * 1024;
+
+    if entries.is_empty() {
+        return None;
+    }
+    // Canonicalize `project` itself once (resolving any OS-level `/tmp`, `/var`,
+    // `/etc` macOS prefix symlinks on the root ONLY — never inside `rel`).
+    let canon_project = match std::fs::canonicalize(project) {
+        Ok(c) => c,
+        Err(e) => {
+            return Some(format!(
+                "project root `{}` cannot be canonicalized for spec-lock verification: {e}",
+                project.display()
+            ));
+        }
+    };
+    // Pass 1: validate every component of every entry (symlink/reparse rejection,
+    // canonical containment, per-file 16 MiB cap, and aggregate 64 MiB metadata
+    // budget) BEFORE opening or reading any file on disk.
+    let mut validated: Vec<(&str, &str, std::path::PathBuf)> = Vec::with_capacity(entries.len());
+    let mut total_meta_bytes: u64 = 0;
+
+    for (stamp_str, rel) in entries {
+        let comps: Vec<_> = Path::new(rel).components().collect();
+        if comps.is_empty() {
+            return Some(format!("locked file `{rel}` has an empty path"));
+        }
+        let mut cur = canon_project.clone();
+        for (idx, comp) in comps.iter().enumerate() {
+            let std::path::Component::Normal(part) = comp else {
+                return Some(format!(
+                    "locked file `{rel}` contains disallowed path component"
+                ));
+            };
+            cur.push(part);
+            let meta = match std::fs::symlink_metadata(&cur) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Some(format!("locked file `{rel}` is missing on disk"));
+                }
+                Err(e) => {
+                    return Some(format!("locked file `{rel}` cannot be inspected: {e}"));
+                }
+            };
+            if meta.file_type().is_symlink() || is_windows_reparse_point(&meta) {
+                return Some(format!(
+                    "locked file `{rel}` traverses symlink or reparse component `{}`",
+                    part.to_string_lossy()
+                ));
+            }
+            let is_last = idx + 1 == comps.len();
+            if !is_last {
+                if !meta.file_type().is_dir() {
+                    return Some(format!(
+                        "locked file `{rel}` has non-directory intermediate component `{}`",
+                        part.to_string_lossy()
+                    ));
+                }
+                continue;
+            }
+            if !meta.file_type().is_file() {
+                return Some(format!(
+                    "locked file `{rel}` is a symlink or non-regular file"
+                ));
+            }
+            if meta.len() > MAX_LOCKED_FILE_BYTES {
+                return Some(format!(
+                    "locked file `{rel}` exceeds 16 MiB verification limit ({} bytes)",
+                    meta.len()
+                ));
+            }
+            total_meta_bytes = total_meta_bytes.saturating_add(meta.len());
+            if total_meta_bytes > MAX_TOTAL_LOCKED_BYTES {
+                return Some(format!(
+                    "spec-lock aggregate verification budget exceeded (>{} MiB) at `{rel}`",
+                    MAX_TOTAL_LOCKED_BYTES / (1024 * 1024)
+                ));
+            }
+        }
+        let canon_full = match std::fs::canonicalize(&cur) {
+            Ok(c) => c,
+            Err(e) => {
+                return Some(format!("locked file `{rel}` cannot be canonicalized: {e}"));
+            }
+        };
+        if !canon_full.starts_with(&canon_project) {
+            return Some(format!("locked file `{rel}` resolves outside project root"));
+        }
+        validated.push((stamp_str.as_str(), rel.as_str(), canon_full));
+    }
+
+    // Pass 2: bounded read + sha256-c1 verification enforcing actual read budget.
+    let mut total_read_bytes: u64 = 0;
+    for (stamp_str, rel, canon_full) in validated {
+        let file = match std::fs::File::open(&canon_full) {
+            Ok(f) => f,
+            Err(e) => {
+                return Some(format!("locked file `{rel}` is unreadable: {e}"));
+            }
+        };
+        let remaining = MAX_TOTAL_LOCKED_BYTES.saturating_sub(total_read_bytes);
+        let read_cap = MAX_LOCKED_FILE_BYTES.min(remaining);
+        let mut buf = Vec::new();
+        if let Err(e) = file.take(read_cap + 1).read_to_end(&mut buf) {
+            return Some(format!("locked file `{rel}` could not be read: {e}"));
+        }
+        if buf.len() as u64 > MAX_LOCKED_FILE_BYTES {
+            return Some(format!(
+                "locked file `{rel}` exceeds 16 MiB verification limit"
+            ));
+        }
+        total_read_bytes = total_read_bytes.saturating_add(buf.len() as u64);
+        if total_read_bytes > MAX_TOTAL_LOCKED_BYTES {
+            return Some(format!(
+                "spec-lock aggregate verification budget exceeded (>{} MiB) at `{rel}`",
+                MAX_TOTAL_LOCKED_BYTES / (1024 * 1024)
+            ));
+        }
+        let expected = match mh_core::velum::stamp::Stamp::parse(stamp_str) {
+            Ok(s) => s,
+            Err(e) => {
+                return Some(format!("locked file `{rel}` has invalid stamp: {e}"));
+            }
+        };
+        match mh_core::velum::stamp::verify(&buf, &expected) {
+            Ok(verdict) if verdict.matches => {}
+            Ok(verdict) => {
+                return Some(format!(
+                    "locked file `{rel}` hash mismatch (expected {stamp_str}, got {})",
+                    verdict.actual
+                ));
+            }
+            Err(e) => {
+                return Some(format!(
+                    "locked file `{rel}` failed sha256-c1 canonicalisation: {e}"
+                ));
+            }
+        }
+    }
+    None
+}
+
 /// Parse `<project>/.sigillum/spec-lock.manifest` and return normalized
 /// repo-relative locked file paths.
 ///
@@ -122,12 +293,25 @@ pub fn parse_spec_lock_manifest_checked(text: &str) -> (Vec<String>, Option<Stri
 /// Rejects path escapes (`..`) and absolute paths fail-closed.
 fn read_manifest_regular_bounded(manifest: &Path) -> Result<Option<String>, String> {
     use std::io::Read;
+    if let Some(parent) = manifest.parent() {
+        if let Ok(pm) = std::fs::symlink_metadata(parent) {
+            if pm.file_type().is_symlink() || is_windows_reparse_point(&pm) {
+                return Err(
+                    "`.sigillum` directory is a symlink or reparse point; refusing fail-closed"
+                        .into(),
+                );
+            }
+        }
+    }
     let meta = match std::fs::symlink_metadata(manifest) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("cannot stat `.sigillum/spec-lock.manifest`: {e}")),
     };
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    if meta.file_type().is_symlink()
+        || is_windows_reparse_point(&meta)
+        || !meta.file_type().is_file()
+    {
         return Err(
             "`.sigillum/spec-lock.manifest` is a symlink or non-regular file (FIFO/device); refusing fail-closed"
                 .into(),
@@ -169,8 +353,9 @@ pub fn summary(project: &Path) -> SpecLockSummary {
     {
         Ok(None) => (false, 0, false, None),
         Ok(Some(text)) => {
-            let (paths, err) = parse_spec_lock_manifest_checked(&text);
-            (true, paths.len(), err.is_some(), err)
+            let (entries, parse_err) = parse_spec_lock_entries_checked(&text);
+            let err = parse_err.or_else(|| verify_spec_lock_entries(project, &entries));
+            (true, entries.len(), err.is_some(), err)
         }
         Err(e) => (true, 0, true, Some(e)),
     };

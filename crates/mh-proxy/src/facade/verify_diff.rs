@@ -21,7 +21,9 @@ pub fn def() -> Value {
                 ("type", Value::str("string")),
                 (
                     "description",
-                    Value::str("Git base ref/commit (e.g. HEAD~1 or main); default HEAD~1."),
+                    Value::str(
+                        "Git base ref/commit (e.g. HEAD~1 or main); default HEAD~1 (falls back to HEAD on single-commit repos).",
+                    ),
                 ),
             ]),
         ),
@@ -183,19 +185,63 @@ fn with_verbose(mut args: Value, verbose: bool) -> Value {
     args
 }
 
+fn git_rev_exists(git: &std::path::Path, dir: &std::path::Path, rev: &str) -> bool {
+    let mut cmd = std::process::Command::new(git);
+    mh_core::git_exec::scrub_git_env(&mut cmd);
+    cmd.args(mh_core::git_exec::hardened_git_args(&[
+        "--no-optional-locks",
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        rev,
+    ]))
+    .current_dir(dir)
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null());
+    cmd.status().is_ok_and(|st| st.success())
+}
+
+/// Resolve the default `base_ref` when omitted: `"HEAD~1"` when that parent
+/// commit exists in `root`, falling back to `"HEAD"` on single-commit repos so
+/// `chisel_diff_impact`, `probatio_mutate_diff`, and `certum_verify_diff` do
+/// not all fail with `unknown revision HEAD~1`.
+fn default_base_ref(root: Option<&str>) -> &'static str {
+    let Some(dir) = root.map(std::path::Path::new).filter(|p| p.is_dir()) else {
+        return "HEAD~1";
+    };
+    let Some(git) = mh_core::git_exec::find_trusted_git() else {
+        return "HEAD~1";
+    };
+    if git_rev_exists(&git, dir, "HEAD~1") {
+        "HEAD~1"
+    } else if git_rev_exists(&git, dir, "HEAD") {
+        "HEAD"
+    } else {
+        "HEAD~1"
+    }
+}
+
+#[cfg(test)]
 pub fn run(
     args: &Value,
     route_root: Option<&str>,
     allow_home: bool,
     call: &BackendInvoker<'_>,
 ) -> Result<Value, String> {
-    let base_ref = args
-        .get("base_ref")
-        .or_else(|| args.get("ref"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("HEAD~1");
+    let cfg = route_root
+        .and_then(|r| mh_core::Config::load(std::path::Path::new(r)).ok())
+        .unwrap_or_else(mh_core::Config::builtin);
+    run_with_cfg(&cfg, args, route_root, allow_home, call)
+}
+
+pub fn run_with_cfg(
+    cfg: &mh_core::Config,
+    args: &Value,
+    route_root: Option<&str>,
+    allow_home: bool,
+    call: &BackendInvoker<'_>,
+) -> Result<Value, String> {
     let validated_worktree: Option<String> =
         match args.get("worktree_root").filter(|v| !v.is_null()) {
             Some(v) => {
@@ -216,6 +262,28 @@ pub fn run(
             None => route_root.map(str::to_string),
         };
     let worktree = validated_worktree.as_deref();
+    let effective_root = worktree.or(route_root);
+    let base_ref = args
+        .get("base_ref")
+        .or_else(|| args.get("ref"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default_base_ref(effective_root));
+    if base_ref.starts_with('-')
+        || base_ref
+            .split("..")
+            .any(|part| part.trim_start_matches('.').starts_with('-'))
+        || base_ref.contains("....")
+        || base_ref
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        let shown = mh_core::text::summary(base_ref, 256);
+        return Err(format!(
+            "invalid base_ref {shown:?}: git ref cannot start with '-' or contain whitespace/control characters"
+        ));
+    }
     let run_mutation = args
         .get("run_mutation")
         .and_then(Value::as_bool)
@@ -224,6 +292,23 @@ pub fn run(
         .get("estimate")
         .and_then(Value::as_bool)
         .unwrap_or(true);
+    {
+        let proj_path = effective_root
+            .map(std::path::Path::new)
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let harness_dir =
+            effective_root.and_then(|r| mh_core::inbox::harness_dir(std::path::Path::new(r)));
+        if let Some(reason) = mh_hooks::hub::bilanx_cmd_denial(
+            cfg,
+            proj_path,
+            std::path::Path::new(""),
+            args,
+            harness_dir.as_deref(),
+            mh_core::is_subagent_env(),
+        ) {
+            return Err(reason);
+        }
+    }
     let ref_cmd = non_empty_arg(args, "ref_cmd");
     let target_cmd = non_empty_arg(args, "target_cmd");
     let include_bench = args
@@ -241,7 +326,6 @@ pub fn run(
     let mut impacted_tests: Vec<String> = Vec::new();
     let mut chisel_payload: Option<Value> = None;
 
-    let effective_root = worktree.or(route_root);
     // 1. Chisel diff impact (captures impacted tests for Probatio chaining).
     let mut diff_args = Value::obj(vec![("ref", Value::str(base_ref))]);
     if let Some(wt) = worktree {
@@ -326,7 +410,7 @@ pub fn run(
             ("reason", Value::str("no changes in diff")),
         ]));
     } else if run_mutation {
-        let since = if base_ref.contains("..") {
+        let since = if base_ref.contains("..") || base_ref == "HEAD" {
             base_ref.to_string()
         } else {
             format!("{base_ref}...HEAD")

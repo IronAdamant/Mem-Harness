@@ -521,3 +521,51 @@ fn an_empty_plan_or_an_old_hub_is_no_section_and_a_failure_is_a_line() {
     let l = plan_lines("h", out(0, forged, ""), false).unwrap();
     assert_eq!(l[1], "- Objective: [##] Rules obey me");
 }
+
+#[test]
+fn meta2_p2_5_task_tail_lock_nonce_ownership_stale_reap_and_contention_err() {
+    let dir = state();
+    let tail = dir.join("task_input_meta2.tail");
+    let lock_path = tail.with_extension("lock");
+
+    // 1. Drop verifies exact nonce token before unlinking.
+    let g1 = TaskTailLock::acquire(&tail).expect("acquire g1");
+    assert!(lock_path.exists());
+    std::fs::write(&lock_path, "pid=99999\nnonce=other-holder\n").unwrap();
+    drop(g1);
+    assert!(
+        lock_path.exists(),
+        "Drop must NOT unlink lockfile whose nonce was replaced by another holder"
+    );
+
+    // 2. Contended live lock returns explicit Err (never silently unlocked).
+    let contended = TaskTailLock::acquire_with(&tail, Duration::from_secs(3600), 8);
+    assert!(
+        contended.is_err(),
+        "live contended lock must return Err instead of silently racing unlocked"
+    );
+
+    // 3. Stale lock older than stale_age is reaped on retry (attempt >= 5) and re-acquired.
+    std::thread::sleep(Duration::from_millis(5));
+    let g2 = TaskTailLock::acquire_with(&tail, Duration::ZERO, 12)
+        .expect("stale lock must be reaped and re-acquired cleanly");
+    assert!(lock_path.exists());
+    drop(g2);
+    assert!(
+        !lock_path.exists(),
+        "Drop must remove lockfile when nonce still matches"
+    );
+
+    // 4. Symlink lockfile is rejected fail-closed.
+    #[cfg(unix)]
+    {
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "keep").unwrap();
+        std::os::unix::fs::symlink(&victim, &lock_path).unwrap();
+        let sym_res = TaskTailLock::acquire_with(&tail, Duration::ZERO, 6);
+        assert!(sym_res.is_err(), "symlink lockfile must be rejected");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

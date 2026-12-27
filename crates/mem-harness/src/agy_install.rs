@@ -6,7 +6,7 @@ use std::path::Path;
 const AGY_RULES_MD: &str = "\
 # Mem-Harness (AGY Integration)
 
-You have the `mem-harness` MCP server connected (`--host agy`), fronting nineteen std-only Rust agent tools (14 core + 5 optional Phase 5, sharing embedded `Velum v0.3.6`) with single-owner deduplication, lazy-spawn + disk schema caching, dynamic per-call `project_root` routing, and externalized per-project stores.
+You have the `mem-harness` MCP server connected (`--host agy`), fronting nineteen std-only Rust agent tools (14 core + 5 optional Phase 5, sharing embedded `Velum v0.3.7`) with single-owner deduplication, lazy-spawn + disk schema caching, dynamic per-call `project_root` routing, and externalized per-project stores.
 
 ## Core Harness & Composite Facade Commands
 - **Readiness & active tools**: `harness_status` returns a compact `<2 KB` 5-state health summary (`UNINDEXED | INDEXING | READY_EMPTY | READY | ERROR` + `NOT_INSTALLED`); pass `verbose: true` for full backend diagnostics, allow-lists, and `tool_ledger`.
@@ -35,7 +35,7 @@ You have the `mem-harness` MCP server connected (`--host agy`), fronting ninetee
 - **Cross-project bitemporal semantic memory, rooms, docs & personal skills**: `mnema_*`
 - **Macro architecture knowledge graph, Leiden communities, Brandes God Nodes & cross-modal SQL/Terraform/COBOL impact**: `atlas_*`
 - **External-RSI lesson lifecycle, reusable verification oracles & survivor-driven minimal test-plan**: `praxis_*`
-- **Optional Phase 5 backends**: `certum_*` (formal verification & contract guard), `limes_*` (trust-boundary & TCB axiom ledger), `bilanx_*` (differential equivalence & property/fuzz oracle), `fabrica_*` (declarative offline toolchain probe, baseline manager & SecOps/SPDX auditor), and `legatus_*` (**strictly lead-only** stratified cross-model headless dispatcher & Lethal-Trifecta sandbox runner; blocked for sub-agents).
+- **Optional Phase 5 backends**: `certum_*` (formal verification & contract guard), `limes_*` (trust-boundary & TCB axiom ledger), `bilanx_*` (differential equivalence & property/fuzz oracle), `fabrica_*` (declarative offline toolchain probe, cross-OS `fabrica_preflight` CI checker, baseline manager & SecOps/SPDX auditor), and `legatus_*` (**strictly lead-only** stratified cross-model headless dispatcher & OS-native kernel write-fence / Lethal-Trifecta sandbox runner; interactive macOS/Linux/Windows sessions can be fenced via `legatus wrap --rw <project> --preset agy,mem-harness -- agy --no-server` (`probatio_mutate_diff` falls back cleanly without touching `.git`; add `--allow-git-write` only when you need `git commit` / branch writes inside the session while keeping `.git/hooks`, `.git/config`, `.git/config.worktree`, `.git/modules`, and `.sigillum` kernel-locked; blocked for sub-agents).
 
 ## AGY Notes
 - Supported AGY lifecycle hooks (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop`) run native `mem-harness hook --host agy` directly, skipping `$HOME` across `workspacePaths[]`, pre-warming installed indexers non-blockingly, and delivering queued hints/news at `PreInvocation` (`mem-harness hook --host agy pre-compact|post-compact|subagent-start|subagent-stop` remain available via CLI for compatibility).
@@ -206,11 +206,17 @@ mod tests {
         // and dispatch entry must cover all DISPATCH_TOOLS.
         let pre = mh.get("PreToolUse").and_then(Value::as_array).unwrap();
         let edit_matcher = pre[0].get("matcher").and_then(Value::as_str).unwrap();
-        assert!(
-            edit_matcher.split('|').any(|t| t == "run_command"),
-            "AGY PreToolUse matcher missing run_command: {edit_matcher}"
-        );
+        for tool in ["run_command", "run_workflow", "manage_task"] {
+            assert!(
+                edit_matcher.split('|').any(|t| t == tool),
+                "AGY PreToolUse matcher missing {tool}: {edit_matcher}"
+            );
+        }
         let rules = std::fs::read_to_string(dir.join("rules").join("AGENTS.md")).unwrap();
+        assert!(
+            rules.contains("--allow-git-write"),
+            "AGY rules/AGENTS.md must mention --allow-git-write next to legatus wrap tip"
+        );
         for forbidden in [
             "legacy cards",
             "Contract 1",

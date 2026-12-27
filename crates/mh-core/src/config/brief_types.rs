@@ -33,8 +33,9 @@ impl Templates {
     ) -> Result<(String, Vec<String>), String> {
         let Some(lines) = self.texts.get(kind) else {
             let kinds: Vec<&str> = self.texts.keys().map(String::as_str).collect();
+            let shown_kind: String = kind.chars().take(256).collect();
             return Err(format!(
-                "unknown template {kind:?}; kinds: {}",
+                "unknown template {shown_kind:?}; kinds: {}",
                 kinds.join(", ")
             ));
         };
@@ -76,10 +77,21 @@ impl Templates {
         if kind == "coordinator" && coordinator_non_ic {
             text.push_str("\n- Non-IC mode active: direct file-write tools (Write, Edit, MultiEdit, NotebookEdit) are stripped and denied by PreToolUse; delegate all code edits to builder subagents.");
         }
-        let packs: Vec<&str> = domain_packs
+        let packs: Vec<String> = domain_packs
             .iter()
-            .map(|p| p.trim())
+            .map(|p| {
+                let single: String = p
+                    .chars()
+                    .map(|c| if c.is_control() { ' ' } else { c })
+                    .collect();
+                let trimmed = single.split_whitespace().collect::<Vec<_>>().join(" ");
+                let capped: String = trimmed.chars().take(128).collect();
+                crate::velum::fence::defang_prompt_sentinels(
+                    &crate::velum::fence::defang_stored_data(&capped),
+                )
+            })
             .filter(|p| !p.is_empty())
+            .take(16)
             .collect();
         if !packs.is_empty() && on("relatum_get") {
             text.push_str("\n\n## Domain Packs (Relatum)\n- Load each attached domain playbook section verbatim via relatum_get before acting: ");

@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+pub use mh_sys::{shutdown_requested, shutdown_signal_installed};
 pub mod stdio;
 
 /// Set by the proxy when the client cancels a call; a backend checks it

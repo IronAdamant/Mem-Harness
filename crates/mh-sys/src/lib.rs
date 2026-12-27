@@ -18,16 +18,86 @@
 mod file_id;
 pub use file_id::{file_identity, os_home_dir, same_file};
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Once;
+
+/// `SIGINT`: interrupt signal. 2 on every Unix this builds for.
+pub const SIGINT: i32 = 2;
 /// `SIGTERM`: ask a process to exit. 15 on every Unix this builds for.
 pub const SIGTERM: i32 = 15;
 /// `SIGKILL`: end a process. 9 on every Unix this builds for.
 pub const SIGKILL: i32 = 9;
+
+static SHUTDOWN_FLAG: AtomicBool = AtomicBool::new(false);
+static SIGNAL_INSTALLED: AtomicBool = AtomicBool::new(false);
+static INSTALL_ONCE: Once = Once::new();
+
+#[cfg(unix)]
+extern "C" fn handle_shutdown_signal(_sig: i32) {
+    // Async-signal-safe: single atomic store on a lock-free AtomicBool.
+    SHUTDOWN_FLAG.store(true, Ordering::SeqCst);
+}
+
+#[cfg(windows)]
+extern "system" fn handle_console_ctrl(ctrl_type: u32) -> win::BOOL {
+    // CTRL_C_EVENT (0), CTRL_BREAK_EVENT (1), CTRL_CLOSE_EVENT (2),
+    // CTRL_LOGOFF_EVENT (5), CTRL_SHUTDOWN_EVENT (6).
+    if matches!(ctrl_type, 0 | 1 | 2 | 5 | 6) {
+        SHUTDOWN_FLAG.store(true, Ordering::SeqCst);
+        1
+    } else {
+        0
+    }
+}
+
+/// Install a process-wide async-signal-safe handler for `SIGTERM` and `SIGINT`
+/// (or Windows console control events) that sets a static [`AtomicBool`] flag
+/// instead of terminating immediately, allowing `mem-harness mcp` to reap all
+/// active backend children cleanly. Safe to call multiple times.
+pub fn install_shutdown_signal_flag() -> &'static AtomicBool {
+    INSTALL_ONCE.call_once(|| {
+        #[cfg(unix)]
+        {
+            // SAFETY: `handle_shutdown_signal` only performs an async-signal-safe
+            // atomic store. `siginterrupt(..., 1)` clears `SA_RESTART` so blocking
+            // reads on stdin wake immediately with `EINTR` on SIGTERM/SIGINT.
+            unsafe {
+                let _ = ffi::signal(SIGTERM, handle_shutdown_signal);
+                let _ = ffi::siginterrupt(SIGTERM, 1);
+                let _ = ffi::signal(SIGINT, handle_shutdown_signal);
+                let _ = ffi::siginterrupt(SIGINT, 1);
+            }
+        }
+        #[cfg(windows)]
+        {
+            // SAFETY: `handle_console_ctrl` is an `extern "system"` handler matching
+            // `PHANDLER_ROUTINE` that only performs an atomic store.
+            unsafe {
+                let _ = win::SetConsoleCtrlHandler(handle_console_ctrl, 1);
+            }
+        }
+        SIGNAL_INSTALLED.store(true, Ordering::SeqCst);
+    });
+    &SHUTDOWN_FLAG
+}
+
+/// Returns `true` once a shutdown signal (`SIGTERM`/`SIGINT`) has been caught.
+pub fn shutdown_requested() -> bool {
+    SHUTDOWN_FLAG.load(Ordering::SeqCst)
+}
+
+/// Returns `true` if [`install_shutdown_signal_flag`] has been installed in this process.
+pub fn shutdown_signal_installed() -> bool {
+    SIGNAL_INSTALLED.load(Ordering::SeqCst)
+}
 
 #[cfg(unix)]
 mod ffi {
     extern "C" {
         // int kill(pid_t pid, int sig); pid_t is a 32-bit int on Linux and macOS.
         pub fn kill(pid: i32, sig: i32) -> i32;
+        pub fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+        pub fn siginterrupt(sig: i32, flag: i32) -> i32;
     }
     #[cfg(target_os = "linux")]
     extern "C" {
@@ -116,6 +186,7 @@ mod win {
         pub fn CloseHandle(handle: HANDLE) -> BOOL;
         pub fn GetStdHandle(which: u32) -> HANDLE;
         pub fn SetHandleInformation(handle: HANDLE, mask: u32, flags: u32) -> BOOL;
+        pub fn SetConsoleCtrlHandler(handler: extern "system" fn(u32) -> BOOL, add: BOOL) -> BOOL;
     }
 }
 

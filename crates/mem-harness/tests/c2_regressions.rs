@@ -151,10 +151,13 @@ fn c2_rt9_host_auto_pre_tool_emits_agy_deny_exit_0_on_oversized_and_overdepth_ag
 fn c2_cb4_cli_pre_tool_exits_2_on_claude_swapped_types_and_denies_stringified_args() {
     let repo = tmp_repo("cb4");
     std::fs::create_dir_all(repo.join(".sigillum")).unwrap();
-    let h = "a".repeat(64);
+    std::fs::create_dir_all(repo.join("specs")).unwrap();
+    let spec_bytes = b"# Auth spec\n";
+    std::fs::write(repo.join("specs/auth.spec.md"), spec_bytes).unwrap();
+    let stamp = mh_core::velum::stamp::hash(spec_bytes, mh_core::velum::stamp::Scheme::C1).unwrap();
     std::fs::write(
         repo.join(".sigillum/spec-lock.manifest"),
-        format!("# sigillum-spec-lock-v1\nsha256-c1:{h}  specs/auth.spec.md\n"),
+        format!("# sigillum-spec-lock-v1\n{stamp}  specs/auth.spec.md\n"),
     )
     .unwrap();
 

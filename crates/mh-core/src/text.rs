@@ -216,88 +216,13 @@ pub fn whole_lines(text: &str, max: usize, more: &dyn Fn(usize) -> String) -> St
     }
 }
 
-const PROMPT_SENTINEL_TAGS: &[&[u8]] = &[
-    b"untrusted_source",
-    b"system",
-    b"instructions",
-    b"tool_output",
-];
-
-fn is_prompt_sentinel_at(content: &str, lt_pos: usize) -> bool {
-    use crate::velum::unicode::is_invisible;
-    let mut chars = content[lt_pos + 1..].chars();
-    let mut next_ch = loop {
-        match chars.next() {
-            Some('<') => return false,
-            Some(c) if is_invisible(c) || c.is_ascii_whitespace() => continue,
-            other => break other,
-        }
-    };
-    if next_ch == Some('/') {
-        next_ch = loop {
-            match chars.next() {
-                Some('<') => return false,
-                Some(c) if is_invisible(c) || c.is_ascii_whitespace() => continue,
-                other => break other,
-            }
-        };
-    }
-    let mut buf = [0u8; 24];
-    let mut len = 0usize;
-    let mut cur = next_ch;
-    while let Some(c) = cur {
-        if c == '<' {
-            return false;
-        }
-        if is_invisible(c) {
-            cur = chars.next();
-            continue;
-        }
-        if c.is_ascii_alphanumeric() || c == '_' {
-            if len >= buf.len() {
-                return false;
-            }
-            buf[len] = (c as u8).to_ascii_lowercase();
-            len += 1;
-            cur = chars.next();
-        } else {
-            break;
-        }
-    }
-    let tag = &buf[..len];
-    if !PROMPT_SENTINEL_TAGS.contains(&tag) {
-        return false;
-    }
-    match cur {
-        None => true,
-        Some(c) => c == '>' || c == '/' || c.is_ascii_whitespace() || tag == b"untrusted_source",
-    }
-}
-
-/// Defang embedded `<system>`, `</system>`, `<instructions>`, `</instructions>`,
-/// `<untrusted_source`, and `</untrusted_source` sentinels (case-insensitive,
-/// resilient to invisible-char splitting) by inserting U+200B after `<`.
+/// Defang all 14 embedded prompt-injection and host control sentinel tags
+/// (`<untrusted_source>`, `<system>`, `<system_message>`, `<user_request>`,
+/// `<user_rules>`, `<instructions>`, `<tool_output>`, `<assistant>`,
+/// `<developer>`, plus hyphenated forms, combining marks, invisible splits,
+/// and fullwidth `<`) via Velum's full sentinel defanger.
 pub fn defang_prompt_sentinels(content: &str) -> String {
-    if !content.contains('<') {
-        return content.to_string();
-    }
-    let bytes = content.as_bytes();
-    let mut out = String::with_capacity(bytes.len() + 16);
-    let mut last = 0usize;
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b'<' && is_prompt_sentinel_at(content, i) {
-            out.push_str(&content[last..=i]);
-            if !content[i + 1..].starts_with('\u{200B}') {
-                out.push('\u{200B}');
-            }
-            last = i + 1;
-        }
-    }
-    if last == 0 {
-        return content.to_string();
-    }
-    out.push_str(&content[last..]);
-    out
+    crate::velum::fence::defang_prompt_sentinels(content)
 }
 
 /// Neutralize inline `stored-data` tag breakouts and defang outer prompt

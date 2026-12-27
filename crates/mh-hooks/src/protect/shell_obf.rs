@@ -106,6 +106,11 @@ pub(super) fn script_obfuscation_reason(code: &str) -> Option<String> {
 /// Fail closed on dynamic obfuscation in non-encoded shell segments
 /// (`FromBase64String`, `[char]` + `-join`, `base64 -d`, `eval $(...)`).
 pub(super) fn shell_obfuscation_reason(seg: &Segment) -> Option<String> {
+    if seg.has_ansic_obf {
+        return Some(
+            "obfuscated or malformed POSIX $'...' ANSI-C escape is blocked by built-in protection; pass plain readable commands.".into(),
+        );
+    }
     let joined = seg
         .tokens
         .iter()
@@ -131,9 +136,13 @@ pub(super) fn shell_obfuscation_reason(seg: &Segment) -> Option<String> {
             );
         }
         if matches!(stem.as_str(), "base64" | "gbase64")
-            && seg.tokens[ci + 1..]
-                .iter()
-                .any(|t| matches!(t.text.trim(), "-d" | "-D" | "--decode"))
+            && seg.tokens[ci + 1..].iter().any(|t| {
+                let s = t.text.trim();
+                matches!(s, "-d" | "-D" | "--decode")
+                    || (s.starts_with('-')
+                        && !s.starts_with("--")
+                        && s[1..].starts_with(['d', 'D']))
+            })
         {
             return Some(
                 "obfuscated `base64 -d` decoding is blocked by built-in protection; pass plain readable commands."
@@ -149,6 +158,34 @@ pub(super) fn shell_obfuscation_reason(seg: &Segment) -> Option<String> {
                 "obfuscated `xxd -r` decoding is blocked by built-in protection; pass plain readable commands."
                     .into(),
             );
+        }
+        if stem == "uudecode" {
+            return Some(
+                "obfuscated `uudecode` decoding is blocked by built-in protection; pass plain readable commands."
+                    .into(),
+            );
+        }
+        if stem == "openssl" {
+            let rest = &seg.tokens[ci + 1..];
+            let sub = rest
+                .iter()
+                .find(|t| !t.after_redir && !t.after_stdin_redir && !t.text.trim().is_empty())
+                .map(|t| t.text.trim().to_ascii_lowercase());
+            let has_decode_flag = rest.iter().any(|t| {
+                let s = t.text.trim().to_ascii_lowercase();
+                matches!(s.as_str(), "-d" | "-decode" | "--decode")
+            });
+            let mentions_b64 = rest.iter().any(|t| {
+                let s = t.text.trim().to_ascii_lowercase();
+                matches!(s.as_str(), "base64" | "-base64" | "-a")
+            });
+            if has_decode_flag && (matches!(sub.as_deref(), Some("base64" | "enc")) || mentions_b64)
+            {
+                return Some(
+                    "obfuscated `openssl` decoding is blocked by built-in protection; pass plain readable commands."
+                        .into(),
+                );
+            }
         }
     }
     None

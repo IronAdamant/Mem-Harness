@@ -84,6 +84,8 @@ impl VarTable {
                 rebuilt.push(Tok {
                     text: inner_cmd,
                     after_redir: seg.tokens[ci].after_redir,
+                    after_stdin_redir: seg.tokens[ci].after_stdin_redir,
+                    unquoted_backslash: seg.tokens[ci].unquoted_backslash,
                 });
                 rebuilt.extend_from_slice(&seg.tokens[ci + k + 1..]);
                 out.tokens = rebuilt;
@@ -102,6 +104,8 @@ impl VarTable {
                 rebuilt.push(Tok {
                     text: self.resolve_alias(&rendered).unwrap_or(rendered),
                     after_redir: seg.tokens[ci].after_redir,
+                    after_stdin_redir: seg.tokens[ci].after_stdin_redir,
+                    unquoted_backslash: seg.tokens[ci].unquoted_backslash,
                 });
                 rebuilt.extend_from_slice(&seg.tokens[ci + 2..]);
                 out.tokens = rebuilt;
@@ -143,6 +147,8 @@ impl VarTable {
             rebuilt.push(Tok {
                 text: resolved_cmd,
                 after_redir: seg.tokens[ci].after_redir,
+                after_stdin_redir: seg.tokens[ci].after_stdin_redir,
+                unquoted_backslash: seg.tokens[ci].unquoted_backslash,
             });
             rebuilt.extend_from_slice(&seg.tokens[ci + end..]);
             out.tokens = rebuilt;

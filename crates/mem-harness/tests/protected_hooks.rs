@@ -199,3 +199,26 @@ fn cli_pre_tool_denies_protected_and_windows_ntfs_aliases_for_claude_and_agy() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_hook_exits_with_code_2_on_unknown_host_or_missing_event() {
+    for args in [
+        &["hook", "--host", "bogus", "pre-tool"][..],
+        &["hook", "--host", "agy"][..],
+        &["hook"][..],
+    ] {
+        let out = Command::new(BIN)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("spawn mem-harness hook");
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit code 2 for `mem-harness {}`, got {:?}; stderr: {}",
+            args.join(" "),
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
